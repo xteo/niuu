@@ -37,6 +37,7 @@ def read_api_key(key_file: str) -> str:
 async def fetch_catalogue(api_key: str) -> list[dict[str, Any]]:
     """The account's models as transport catalogue entries (see ``catalogue_entries``)."""
     from cursor_sdk import AsyncClient, AsyncCursor
+
     from skuld.transports.grok_build import catalogue_entries
 
     async with await AsyncClient.launch_bridge() as client:

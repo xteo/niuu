@@ -666,10 +666,9 @@ class GrokACPTransport(CLITransport):
         elif "cached_token" in methods:
             method_id = "cached_token"
         else:
-            grok_home = os.environ.get("GROK_HOME") or "~/.grok"
             raise RuntimeError(
                 "Grok Build is not signed in on this host "
-                f"(GROK_HOME={grok_home}; the CLI offers only {methods or 'no'} auth methods). "
+                f"(the CLI offers only {methods or 'no'} auth methods). "
                 "Sign in once with `grok login --device-auth` as the user that runs the "
                 "session, or set XAI_API_KEY."
             )
