@@ -362,6 +362,10 @@ def build_app(
 
     app.add_typer(create_guild_commands(settings), name="guild")
 
+    from cli.commands.grok_build import create_grok_build_commands
+
+    app.add_typer(create_grok_build_commands(), name="grok-build")
+
     platform_app = create_platform_commands(registry, settings, manager)
     app.add_typer(platform_app, name="platform")
     _register_lifecycle_aliases(app, platform_app, settings)

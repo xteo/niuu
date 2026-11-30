@@ -815,6 +815,75 @@ class PiRuntimeConfig(BaseModel):
     shutdown_timeout_s: float = Field(default=5, gt=0)
 
 
+class GrokBuildRuntimeConfig(BaseModel):
+    """Grok Build SDK (``cursor-sdk``), for GrokBuildSDKTransport.
+
+    The SDK signs in with a Grok Build API key: a user key (billed to that user's
+    plan) or a team service-account key (billed to the team). Which account a
+    session uses is which key it is given; personal and work keys are separate
+    Forge credentials and never share a host file.
+    """
+
+    api_key: str = Field(
+        default="",
+        description=(
+            "Grok Build API key (CURSOR_API_KEY) for the account this session runs on. "
+            "Normally projected from the session's Grok Build credential as "
+            "SKULD__GROK_BUILD__API_KEY. Secret: never logged."
+        ),
+    )
+    api_key_file: str = Field(
+        default="",
+        description=(
+            "Host file holding the key instead (mode 600, one line), e.g. "
+            "~/.config/grok-build/personal.key. Used only when api_key is empty; a "
+            "configured file that cannot be read is fatal."
+        ),
+    )
+    bridge_command: str = Field(
+        default="",
+        description="cursor-sdk-bridge executable; empty uses the one bundled with cursor-sdk.",
+    )
+    state_root: str = Field(
+        default="",
+        description=(
+            "Bridge state and local agent store (what resume reads); empty uses "
+            "<workspace>/.grok-build."
+        ),
+    )
+    turn_timeout_s: float = Field(
+        default=3600.0,
+        gt=0,
+        description=(
+            "Wall-clock bound for one run. A run still going at this point is cancelled "
+            "and reported as an error naming grok_build.turn_timeout_s; raise it for "
+            "longer unattended runs."
+        ),
+    )
+    bridge_start_timeout_s: float = Field(
+        default=30.0,
+        gt=0,
+        description="Time allowed for the SDK bridge to start and answer its ready line.",
+    )
+
+    @model_validator(mode="after")
+    def _load_api_key_file(self) -> "GrokBuildRuntimeConfig":
+        if self.api_key or not self.api_key_file:
+            return self
+        path = Path(self.api_key_file).expanduser()
+        try:
+            key = path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ValueError(
+                f"grok_build.api_key_file {path} cannot be read ({exc.strerror}); "
+                "fix the path or clear it"
+            ) from exc
+        if not key:
+            raise ValueError(f"grok_build.api_key_file {path} is empty")
+        self.api_key = key
+        return self
+
+
 class AgyRuntimeConfig(BaseModel):
     """Antigravity CLI (``agy``) in tmux, for TmuxAgyTransport.
 
@@ -1085,7 +1154,7 @@ class SkuldSettings(BaseSettings):
     )
 
     session: SkuldSessionConfig = Field(default_factory=SkuldSessionConfig)
-    cli_type: str = Field(default="claude")  # "claude" | "codex" | "grok" | "muse"
+    cli_type: str = Field(default="claude")  # "claude" | "codex" | "grok" | "grok-build" | "muse"
     transport: str = Field(default="sdk")  # claude only: "sdk" | "subprocess"
     transport_adapter: str = Field(default=_DEFAULT_TRANSPORT_ADAPTER)
     skip_permissions: bool = Field(
@@ -1162,6 +1231,7 @@ class SkuldSettings(BaseSettings):
 
     pi: PiRuntimeConfig = Field(default_factory=PiRuntimeConfig)
     agy: AgyRuntimeConfig = Field(default_factory=AgyRuntimeConfig)
+    grok_build: GrokBuildRuntimeConfig = Field(default_factory=GrokBuildRuntimeConfig)
     service_user_id: str = Field(default="skuld-broker")
     service_tenant_id: str = Field(default="default")
     persistence_mount_path: str = Field(default="/volundr/sessions")
@@ -1411,6 +1481,9 @@ class SkuldSettings(BaseSettings):
 
         if self.cli_type == "grok":
             self.transport_adapter = "skuld.transports.grok.GrokACPTransport"
+            return self
+        if self.cli_type == "grok-build":
+            self.transport_adapter = "skuld.transports.grok_build.GrokBuildSDKTransport"
             return self
         if self.cli_type == "muse":
             self.transport_adapter = "skuld.transports.muse.MuseMSPTransport"

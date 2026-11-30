@@ -2482,6 +2482,23 @@ def _default_integration_definitions() -> list[IntegrationDefinitionConfig]:
             file_mounts={"/home/skuld/.grok/auth.json": "auth.json"},
         ),
         IntegrationDefinitionConfig(
+            slug="grok-build-sdk",
+            name="Grok Build (API key)",
+            description=(
+                "A Grok Build API key for Grok Build (SDK) sessions. A user key from "
+                "grok.com/dashboard/api-keys bills that user's plan; a team service-account "
+                "key bills the team. Keep personal and work keys as separate credentials."
+            ),
+            integration_type="ai_provider",
+            model_vendor="grok-build",
+            icon="xai",
+            credential_schema={
+                "required": ["api_key"],
+                "properties": {"api_key": {"label": "API Key", "type": "password"}},
+            },
+            env_from_credentials={"SKULD__GROK_BUILD__API_KEY": "api_key"},
+        ),
+        IntegrationDefinitionConfig(
             slug="antigravity",
             name="Google Antigravity (host sign-in)",
             description=(

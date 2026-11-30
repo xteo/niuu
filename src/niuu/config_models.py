@@ -161,6 +161,25 @@ def default_session_definitions() -> dict[str, SessionDefinitionConfig]:
                 },
             },
         ),
+        "skuldGrokBuild": SessionDefinitionConfig(
+            enabled=True,
+            display_name="Grok Build (SDK)",
+            description=(
+                "Grok Build's agent through its SDK, on the account of the API key you "
+                "choose: Grok, Composer, Gemini (Neon), Claude and the rest of that "
+                "account's models."
+            ),
+            labels=["session", "grok-build"],
+            default_model="grok-build/grok-4.7",
+            compatible_providers=["grok-build"],
+            defaults={
+                "broker": {
+                    "cliType": "grok-build",
+                    "transportAdapter": "skuld.transports.grok_build.GrokBuildSDKTransport",
+                    "agentTeams": False,
+                },
+            },
+        ),
         "skuldGemini": SessionDefinitionConfig(
             enabled=True,
             display_name="Google Antigravity (Gemini)",

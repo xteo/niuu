@@ -307,6 +307,7 @@ broker:
   #   "skuld.transports.sdk.SDKTransport"                       # Claude Code (default)
   #   "skuld.transports.codex.CodexSubprocessTransport"         # OpenAI Codex
   #   "skuld.transports.grok.GrokACPTransport"                  # xAI Grok Build (ACP / Scaldy)
+  #   "skuld.transports.grok_build.GrokBuildSDKTransport"       # Grok Build SDK (key: SKULD__GROK_BUILD__API_KEY)
   #   "skuld.transports.muse.MuseMSPTransport"                  # Meta Muse Code (MSP / Scaldy)
   transportAdapter: "skuld.transports.sdk.SDKTransport"
   # -- CLI executable used by subprocess-based transports.
