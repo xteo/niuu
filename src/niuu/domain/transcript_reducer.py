@@ -867,6 +867,7 @@ def reduce_frames(
     folded_request_ids: set[str] | None = None,
     seen_ids: set[str] | None = None,
     scrape: Any | None = None,
+    place_cards: bool = True,
 ) -> ReduceResult:
     """Batch driver (the REBUILD path): fold an ordered frame list into turns using the SAME
     per-frame transitions the live path drives one at a time.
@@ -876,6 +877,8 @@ def reduce_frames(
     double-folded and the seed double-log (``user`` + ``user_confirmed`` for one human turn)
     dedups to a single user turn. ``scrape`` is an optional ``(rows)->str`` callable for the
     tmux last-resort pane scrape (kept out of niuu to respect the boundary).
+    ``place_cards=False`` leaves present-file cards where they were stored, for a caller
+    that repairs the rows before it projects them again (LEX-2929).
     """
     rows = sorted(frames, key=lambda e: e.seq)
     if not rows:
@@ -1089,7 +1092,9 @@ def reduce_frames(
         or bool(t.get("metadata", {}).get("native_import", {}).get("partial"))
         for t in turns
     )
-    return ReduceResult(turns=project_timeline(turns, session_id), partial=partial)
+    return ReduceResult(
+        turns=project_timeline(turns, session_id, place_cards=place_cards), partial=partial
+    )
 
 
 # --------------------------------------------------------------------------- internal helpers

@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock
 import pytest
 from starlette.websockets import WebSocket
 
+from niuu.domain.text_projection import projection_revision
 from skuld import broker_api
 from skuld.broker import Broker
 from skuld.config import SkuldSettings
@@ -83,8 +84,8 @@ def _new_broker(tmp_path: Path, monkeypatch) -> tuple[Broker, list[dict]]:
     monkeypatch.setattr(broker_api, "upload_presented_file", AsyncMock(return_value=None))
     monkeypatch.setattr(broker_api, "_schedule_presented_retry", lambda *a, **k: None)
     (tmp_path / "staging").mkdir(exist_ok=True)
-    report = tmp_path / "report.pdf"
-    report.write_bytes(b"%PDF-1.4 the report")
+    for name in ("report.pdf", "a.pdf", "b.pdf"):
+        (tmp_path / name).write_bytes(b"%PDF-1.4 " + name.encode())
     return broker, broadcast
 
 
@@ -92,10 +93,8 @@ def _ask(broker: Broker, text: str) -> None:
     broker._append_turn(ConversationTurn(id=f"user-{text}", role="user", content=text))
 
 
-async def _present(tmp_path: Path) -> dict:
-    return await broker_api.present_file(
-        {"path": str(tmp_path / "report.pdf"), "caption": "The report"}
-    )
+async def _present(tmp_path: Path, name: str = "report.pdf") -> dict:
+    return await broker_api.present_file({"path": str(tmp_path / name), "caption": "The report"})
 
 
 def _history(broker: Broker) -> list[dict]:
@@ -416,3 +415,205 @@ async def test_tmux_hook_turn_places_the_card(tmp_path, monkeypatch):
     rebuilt = rebuild_turns(_entries(broker)).turns
     assert _shape(rebuilt) == _shape(history)
     assert _ids(rebuilt) == _ids(history)
+
+
+# --------------------------------------------------------------------------- r2: ids and shape
+
+
+def _revision(broker: Broker) -> str:
+    return projection_revision(_history(broker))
+
+
+def _restarted(tmp_path: Path) -> Broker:
+    restarted = Broker(
+        SkuldSettings(
+            session={"id": "review-session", "workspace_dir": str(tmp_path)},
+            volundr_api_url="http://forge.test",
+        )
+    )
+    restarted._load_conversation_history()
+    return restarted
+
+
+@pytest.mark.asyncio
+async def test_card_last_in_the_turn_keeps_ids_running_finished_and_reloaded(tmp_path, monkeypatch):
+    broker, _ = _new_broker(tmp_path, monkeypatch)
+    _ask(broker, "make the report")
+    await broker._handle_cli_event(_tool_use("t1", "ls ~/shots"))
+    await broker._handle_cli_event(_tool_result("t1", "a.png"))
+    await broker._handle_cli_event(_tool_use("t2", PRESENT_COMMAND))
+    await _present(tmp_path)
+    await broker._handle_cli_event(_tool_result("t2", "presented"))
+    running = _history(broker)
+    running_revision = _revision(broker)
+
+    await broker._handle_cli_event(_result())
+    finished = _history(broker)
+    reloaded = _history(_restarted(tmp_path))
+    rebuilt = rebuild_turns(_entries(broker)).turns
+
+    expected = [
+        ("user", ["make the report"]),
+        ("assistant", ["t1", "result:t1", "t2", "result:t2"]),
+        ("card", ["card"]),
+        ("assistant", []),
+    ]
+    assert _shape(running) == _shape(finished) == _shape(reloaded) == _shape(rebuilt) == expected
+    assert running[1]["id"] == finished[1]["id"] == reloaded[1]["id"] == rebuilt[1]["id"]
+    assert _ids(finished) == _ids(reloaded) == _ids(rebuilt)
+    # The finished turn's id and accounting stay on its last row, even when it is empty.
+    assert finished[3]["metadata"].get("usage") is not None
+    assert "usage" not in finished[1]["metadata"]
+    revisions = {running_revision, _revision(broker), projection_revision(reloaded)}
+    assert revisions == {"text-items-1:0;presented-1"}
+
+
+@pytest.mark.asyncio
+async def test_two_cards_from_one_call_share_the_row_before_them(tmp_path, monkeypatch):
+    broker, _ = _new_broker(tmp_path, monkeypatch)
+    _ask(broker, "both files")
+    await broker._handle_cli_event(_tool_use("loop", "for f in a b; do present-file $f.pdf; done"))
+    await _present(tmp_path, "a.pdf")
+    first = _history(broker)
+    await _present(tmp_path, "b.pdf")
+    both = _history(broker)
+    await broker._handle_cli_event(_tool_result("loop", "ok"))
+    await broker._handle_cli_event(_text("Both are above."))
+    await broker._handle_cli_event(_result())
+    finished = _history(broker)
+
+    assert _shape(finished) == [
+        ("user", ["both files"]),
+        ("assistant", ["loop", "result:loop"]),
+        ("card", ["card"]),
+        ("card", ["card"]),
+        ("assistant", ["Both are above."]),
+    ]
+    assert first[1]["id"] == both[1]["id"] == finished[1]["id"]
+    assert [t["content"] for t in finished if t["metadata"].get("present_file")] == [
+        "The report",
+        "The report",
+    ]
+    assert [t["parts"][0]["input"]["name"] for t in finished[2:4]] == ["a.pdf", "b.pdf"]
+    assert _ids(rebuild_turns(_entries(broker)).turns) == _ids(finished)
+    assert _ids(_history(_restarted(tmp_path))) == _ids(finished)
+
+
+@pytest.mark.asyncio
+async def test_parallel_present_file_calls_each_get_their_card(tmp_path, monkeypatch):
+    broker, _ = _new_broker(tmp_path, monkeypatch)
+    _ask(broker, "two at once")
+    await broker._handle_cli_event(_tool_use("a", "present-file ~/tmp/a.pdf"))
+    await broker._handle_cli_event(_tool_use("b", "present-file ~/tmp/b.pdf"))
+    await _present(tmp_path, "b.pdf")
+    await _present(tmp_path, "a.pdf")
+    await broker._handle_cli_event(_tool_result("b", "ok"))
+    await broker._handle_cli_event(_tool_result("a", "ok"))
+    await broker._handle_cli_event(_text("Both."))
+    await broker._handle_cli_event(_result())
+
+    history = _history(broker)
+    cards = [t for t in history if t["metadata"].get("present_file")]
+    assert [c["metadata"]["present_file_anchor"]["tool_use_id"] for c in cards] == ["a", "b"]
+    assert _shape(history) == [
+        ("user", ["two at once"]),
+        ("assistant", ["a", "result:a"]),
+        ("card", ["card"]),
+        ("assistant", ["b", "result:b"]),
+        ("card", ["card"]),
+        ("assistant", ["Both."]),
+    ]
+    assert _ids(rebuild_turns(_entries(broker)).turns) == _ids(history)
+
+
+@pytest.mark.asyncio
+async def test_present_file_inside_a_subagent(tmp_path, monkeypatch):
+    broker, _ = _new_broker(tmp_path, monkeypatch)
+    _ask(broker, "review and send")
+    task = {
+        "type": "assistant",
+        "message": {
+            "content": [
+                {"type": "tool_use", "id": "task", "name": "Task", "input": {"prompt": "go"}}
+            ]
+        },
+    }
+    inner = _tool_use("inner", PRESENT_COMMAND)
+    inner["message"]["content"][0]["parent_tool_use_id"] = "task"
+    await broker._handle_cli_event(task)
+    await broker._handle_cli_event(inner)
+    await _present(tmp_path)
+    await broker._handle_cli_event(_tool_result("inner", "presented"))
+    await broker._handle_cli_event(_tool_result("task", "reviewed"))
+    await broker._handle_cli_event(_text("Sent."))
+    await broker._handle_cli_event(_result())
+
+    history = _history(broker)
+    assert _shape(history) == [
+        ("user", ["review and send"]),
+        ("assistant", ["task", "inner", "result:inner", "result:task"]),
+        ("card", ["card"]),
+        ("assistant", ["Sent."]),
+    ]
+    assert _ids(rebuild_turns(_entries(broker)).turns) == _ids(history)
+
+
+@pytest.mark.asyncio
+async def test_a_discarded_turn_leaves_the_card_where_it_was(tmp_path, monkeypatch):
+    """A room reply's turn is discarded: its anchored card can no longer be placed."""
+    broker, _ = _new_broker(tmp_path, monkeypatch)
+    _ask(broker, "reply in the room")
+    await broker._handle_cli_event(_tool_use("t1", PRESENT_COMMAND))
+    await _present(tmp_path)
+    assert _revision(broker) == "text-items-1:0;presented-1"
+    broker._discard_pending_assistant_turn()
+
+    history = _history(broker)
+    assert _shape(history) == [("user", ["reply in the room"]), ("card", ["card"])]
+    assert "present_file_placement" not in history[1]["metadata"]
+    # The revision does not flip back when the card cannot be placed.
+    assert _revision(broker) == "text-items-1:0;presented-1"
+
+
+@pytest.mark.asyncio
+async def test_steering_before_the_card_keeps_the_work_before_the_steer(tmp_path, monkeypatch):
+    """A live-steering (Codex) broker: work, a steer, then present-file and more work."""
+    from tests.test_skuld.test_broker_review_regressions import _finish_deliveries, _Ledger
+    from tests.test_skuld.test_codex_ws_transport import _make_transport
+
+    broker, _ = _new_broker(tmp_path, monkeypatch)
+    transport = _make_transport(tmp_path)
+    transport._alive = True
+    transport.start = AsyncMock(side_effect=AssertionError("no provider in this test"))
+    transport._thread_id = "thread"
+    transport._current_turn_id = "native-turn"
+    transport._send_rpc = AsyncMock(return_value={"turnId": "native-turn"})
+    transport.on_event(broker._handle_cli_event)
+    broker._transport = transport
+    broker._finish_pending_assistant_tool_trace_spans = AsyncMock()
+    ledger = _Ledger()
+    async with ledger.client() as client:
+        broker._http_client = client
+        await broker._handle_cli_event(_tool_use("t1", "ls ~/shots"))
+        await broker._handle_cli_event(_tool_result("t1", "a.png"))
+        await broker._dispatch_browser_message({"content": "French", "request_id": "steer-1"})
+        await _finish_deliveries()
+        await broker._handle_cli_event(_tool_use("t2", PRESENT_COMMAND))
+        await _present(tmp_path)
+        await broker._handle_cli_event(_tool_result("t2", "presented"))
+        await broker._handle_cli_event(_text("Voilà."))
+        running = _history(broker)
+        await broker._handle_cli_event(
+            {"type": "result", "turn_id": "native-turn", "result": "", "stop_reason": "end_turn"}
+        )
+    finished = _history(broker)
+    expected = [
+        ("assistant", ["t1", "result:t1"]),
+        ("user", ["French"]),
+        ("assistant", ["t2", "result:t2"]),
+        ("card", ["card"]),
+        ("assistant", ["Voilà."]),
+    ]
+    assert _shape(running) == _shape(finished) == expected
+    assert _ids(running)[:4] == _ids(finished)[:4]
+    assert _ids(rebuild_turns(_entries(broker)).turns) == _ids(finished)

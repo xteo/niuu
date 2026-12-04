@@ -57,13 +57,14 @@ def _user_stamp(turn: dict) -> dict | None:
     return timeline(turn.get("metadata")) if turn.get("role") == "user" else None
 
 
-def _project_run(turns: list[dict], session_id: str) -> list[dict]:
-    boundaries = sorted(stamp["seq"] for t in turns if (stamp := _user_stamp(t)))
-    positioned: list[tuple[int, dict]] = []
-    for turn in turns:
+def _project_run(run: list[tuple[int, dict]], session_id: str) -> list[tuple[int, dict]]:
+    """Project one run of ``(stored index, turn)``; each output row keeps its source index."""
+    boundaries = sorted(stamp["seq"] for _, t in run if (stamp := _user_stamp(t)))
+    positioned: list[tuple[int, int, dict]] = []
+    for source, turn in run:
         user = _user_stamp(turn)
         if user is not None:
-            positioned.append((user["seq"], turn))
+            positioned.append((user["seq"], source, turn))
             continue
         parts = turn["parts"]
         calls = {
@@ -124,28 +125,39 @@ def _project_run(turns: list[dict], session_id: str) -> list[dict]:
             }
             if slot != last_slot:
                 fragment.pop("in_progress", None)
-            positioned.append((anchor["seq"], fragment))
-    return [turn for _, turn in sorted(positioned, key=lambda item: item[0])]
+            positioned.append((anchor["seq"], source, fragment))
+    return [(source, turn) for _, source, turn in sorted(positioned, key=lambda item: item[0])]
 
 
-def project_timeline(turns: list[dict], session_id: str) -> list[dict]:
+def project_timeline(turns: list[dict], session_id: str, *, place_cards: bool = True) -> list[dict]:
     """Stable row IDs across polling, completion and replay; never duplicate items.
-
-    Present-file cards are placed after the steering split, see ``presented_placement``.
 
     Do not cross an unknown/legacy row or split partially timed content. This is
     a derived read/cache projection; native content and the durable event ledger
     are never rewritten.
+
+    Present-file cards (LEX-2929) do not divide a run: they are taken out, the run is
+    projected, and each card goes back before the first row that came after it in
+    stored order. Then, unless ``place_cards`` is False (a caller that still repairs
+    rows and projects again), each card moves to where the agent presented it.
     """
     # Imported here: the placement module builds on this one's stamps.
-    from niuu.domain.presented_placement import is_presented_fragment, place_presented_files
+    from niuu.domain.presented_placement import (
+        is_present_file_turn,
+        is_presented_fragment,
+        place_presented_files,
+    )
 
-    result: list[dict] = []
-    run: list[dict] = []
-    for turn in turns:
+    projected: list[tuple[int, dict]] = []
+    cards: list[tuple[int, dict]] = []
+    run: list[tuple[int, dict]] = []
+    for source, turn in enumerate(turns):
+        if is_present_file_turn(turn):
+            cards.append((source, turn))
+            continue
         parts = turn.get("parts")
-        # A row already cut around a present-file card is final (LEX-2929): projecting it
-        # again would give it this projection's fragment id, the one its sibling has.
+        # A row already cut around a present-file card is final: projecting it again
+        # would give it this projection's fragment id, the one its sibling has.
         eligible = _user_stamp(turn) is not None or (
             turn.get("role") == "assistant"
             and not is_presented_fragment(turn)
@@ -154,14 +166,22 @@ def project_timeline(turns: list[dict], session_id: str) -> list[dict]:
             and all(isinstance(p, dict) and timeline(p) is not None for p in parts)
         )
         if eligible:
-            run.append(turn)
+            run.append((source, turn))
             continue
-        result.extend(_project_run(run, session_id))
+        projected.extend(_project_run(run, session_id))
         run = []
+        projected.append((source, turn))
+    projected.extend(_project_run(run, session_id))
+
+    result: list[dict] = []
+    waiting = 0
+    for source, turn in projected:
+        while waiting < len(cards) and cards[waiting][0] < source:
+            result.append(cards[waiting][1])
+            waiting += 1
         result.append(turn)
-    result.extend(_project_run(run, session_id))
-    # Then each present-file card moves to where the agent presented it (LEX-2929).
-    return place_presented_files(result, session_id)
+    result.extend(card for _, card in cards[waiting:])
+    return place_presented_files(result, session_id) if place_cards else result
 
 
 def resolve_timeline_turn(turns: list[dict], turn_id: str) -> dict | None:

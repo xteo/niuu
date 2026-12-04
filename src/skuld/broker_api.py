@@ -39,7 +39,7 @@ from niuu.domain.presented_files import (
     PRESENTED_FILES_QUOTA_STATUS,
     presented_file_safety_headers,
 )
-from niuu.domain.presented_placement import ANCHOR_KEY, presenting_call_anchor
+from niuu.domain.presented_placement import ANCHOR_KEY, NAMES_KEY, presenting_call_anchor
 from niuu.domain.text_projection import projection_revision
 from niuu.room_access import ROOM_ROLE_HEADER, ROOM_ROLE_RANK, required_role_for_route
 from skuld.control_errors import NativeControlsUnsupportedError
@@ -1231,8 +1231,16 @@ async def present_file(body: dict) -> dict:
         _schedule_presented_retry(file_id, dest, name=name, mime=mime)
     url = (receipt or {}).get("url") or None
 
+    files = list(dict.fromkeys([os.path.basename(os.path.expanduser(raw_path)), safe_source.name]))
     turn = _build_present_file_turn(
-        file_id, name, mime, size, caption, url=url, anchor=_present_file_anchor()
+        file_id,
+        name,
+        mime,
+        size,
+        caption,
+        url=url,
+        names={"files": [item for item in files if item], "title": title},
+        anchor=_present_file_anchor(files, title),
     )
     broker._append_turn(turn)
     await broker._channels.broadcast({"type": "conversation.turn", "turn": turn_record(turn)})
@@ -1249,16 +1257,18 @@ async def present_file(body: dict) -> dict:
     return result
 
 
-def _present_file_anchor() -> dict | None:
+def _present_file_anchor(files: list[str], title: str | None) -> dict | None:
     """Where in the agent's open turn this card is presented (LEX-2929), or ``None``.
 
     The card is recorded now, before the agent's turn ends and is recorded; the anchor
-    (the agent's open tool call, and the log seq the card's row is about to take) lets
-    every read place the card after that call instead of above the whole turn.
+    (the open tool call that presented it, and the log seq the card's row is about to
+    take) lets every read place the card after that call instead of above the whole turn.
     """
     durable = broker._settings.event_log_enabled and bool(broker.volundr_api_url)
     return presenting_call_anchor(
         broker._pending_assistant_parts,
+        files=[item for item in files if item],
+        title=title,
         seq=broker._event_log_seq + 1 if durable else None,
     )
 
@@ -1271,6 +1281,7 @@ def _build_present_file_turn(
     caption: str | None,
     *,
     url: str | None = None,
+    names: dict | None = None,
     anchor: dict | None = None,
 ) -> ConversationTurn:
     """Build a turn shared by live memory, durable log, and broadcast paths."""
@@ -1290,6 +1301,7 @@ def _build_present_file_turn(
             "model": None,
             "usage": {},
             "present_file": True,
+            **({NAMES_KEY: names} if names else {}),
             **({ANCHOR_KEY: anchor} if anchor else {}),
         },
     )

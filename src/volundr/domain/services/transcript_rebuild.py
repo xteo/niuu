@@ -62,15 +62,27 @@ def rebuild_turns(entries: list[SessionLogEntry]) -> RebuildResult:
     rows = sorted(entries, key=lambda e: e.seq)
     if not rows:
         return RebuildResult(turns=[], partial=False)
+    result = _rebuild_unplaced(rows)
+    # Present-file cards are placed once, after every repair (LEX-2929): a repair binds a
+    # stored turn's digest, which splitting the turn around a card would change.
+    return RebuildResult(
+        turns=project_timeline(result.turns, str(rows[0].session_id)), partial=result.partial
+    )
 
+
+def _rebuild_unplaced(rows: list[SessionLogEntry]) -> RebuildResult:
+    """The rebuild with repairs applied and present-file cards still where stored."""
     # Native history is imported as raw replay frames, with an atomic boundary
     # marker. Later live conversation.turn rows cover only the post-import tail;
     # treating those seeds as authoritative for ALL earlier rows would erase
     # the recovered conversation as soon as the resumed agent completes a turn.
     import_marker = next((row for row in rows if row.kind == "history_import"), None)
     if import_marker is not None:
-        imported = reduce_frames([row for row in rows if row.seq < import_marker.seq])
-        live = rebuild_turns([row for row in rows if row.seq > import_marker.seq])
+        imported = reduce_frames(
+            [row for row in rows if row.seq < import_marker.seq], place_cards=False
+        )
+        live_rows = [row for row in rows if row.seq > import_marker.seq]
+        live = _rebuild_unplaced(live_rows) if live_rows else RebuildResult(turns=[])
         metadata = import_marker.payload if isinstance(import_marker.payload, dict) else {}
         return RebuildResult(
             turns=apply_repair_markers([*imported.turns, *live.turns], rows),
@@ -153,6 +165,7 @@ def rebuild_turns(entries: list[SessionLogEntry]) -> RebuildResult:
         folded_request_ids=folded_request_ids,
         seen_ids=seen_ids,
         scrape=None if has_sdk_assistant else _extract_assistant_text,
+        place_cards=False,
     )
     # Explicit verified repairs take precedence over automatic reconstruction,
     # including native item IDs/phases recovered from a separately verified log.
@@ -161,7 +174,8 @@ def rebuild_turns(entries: list[SessionLogEntry]) -> RebuildResult:
     turns = apply_repair_markers(turns, rows)
     turns = repair_legacy_turns(turns, rows)
     return RebuildResult(
-        turns=project_timeline(turns, str(rows[0].session_id)), partial=result.partial
+        turns=project_timeline(turns, str(rows[0].session_id), place_cards=False),
+        partial=result.partial,
     )
 
 

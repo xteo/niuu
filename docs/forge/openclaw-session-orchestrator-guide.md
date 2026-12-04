@@ -1035,16 +1035,20 @@ Typical response shape:
 
 The order of `turns` is the display order; do not sort it by `created_at`, role
 or part type. A present-file card (an assistant turn with `metadata.present_file`
-and one `present_file` tool part) sits where the agent presented it (LEX-2929):
-the agent's turn is served as two rows around the card, the work up to and
-including the tool call that ran `present-file` (with its result), then the rest.
-The rest keeps the turn's id and its usage/cost/status, and while the turn runs it
-is the `in_progress` row (which may have no parts yet). The row before the card has
-its own stable id and `metadata.present_file_fragment`. Cards recorded before this
-are placed the same way when exactly one tool call in the following agent turn ran
-`present-file` with the card's file name; otherwise they stay where they were
-stored. `projection_revision` ends in `;presented-1` once a card has been placed:
-treat a changed revision as a new order and drop any cached rows.
+and one `present_file` tool part) sits where the agent presented it (LEX-2929).
+The agent's turn is served as rows around its cards: for each tool call that
+presented a card, the work up to and including that call (with its result and any
+subagent work under it), then the card(s) it presented; then the rest. The row
+before a card has a stable id derived from the presenting call, the same while the
+turn runs and after it ends, and `metadata.present_file_fragment.call_id`. The rest
+keeps the turn's id and its usage/cost/status, may have no parts, and while the turn
+runs it is the `in_progress` row. A placed card carries
+`metadata.present_file_placement` and never moves again. A card is placed by the call
+the broker recorded when it was presented (`metadata.present_file_anchor`), or, for
+older cards, by the one tool call before the next human turn that ran `present-file`
+with the card's exact file name (or `--title`); otherwise it stays where it was
+stored. `projection_revision` ends in `;presented-1` once a session has an anchored
+or placed card: treat a changed revision as a new order and drop any cached rows.
 
 To read only the newest turns ("what is the session doing?"), pass `tail`:
 
