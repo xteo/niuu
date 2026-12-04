@@ -131,16 +131,24 @@ def _project_run(turns: list[dict], session_id: str) -> list[dict]:
 def project_timeline(turns: list[dict], session_id: str) -> list[dict]:
     """Stable row IDs across polling, completion and replay; never duplicate items.
 
+    Present-file cards are placed after the steering split, see ``presented_placement``.
+
     Do not cross an unknown/legacy row or split partially timed content. This is
     a derived read/cache projection; native content and the durable event ledger
     are never rewritten.
     """
+    # Imported here: the placement module builds on this one's stamps.
+    from niuu.domain.presented_placement import is_presented_fragment, place_presented_files
+
     result: list[dict] = []
     run: list[dict] = []
     for turn in turns:
         parts = turn.get("parts")
+        # A row already cut around a present-file card is final (LEX-2929): projecting it
+        # again would give it this projection's fragment id, the one its sibling has.
         eligible = _user_stamp(turn) is not None or (
             turn.get("role") == "assistant"
+            and not is_presented_fragment(turn)
             and isinstance(parts, list)
             and bool(parts)
             and all(isinstance(p, dict) and timeline(p) is not None for p in parts)
@@ -152,7 +160,8 @@ def project_timeline(turns: list[dict], session_id: str) -> list[dict]:
         run = []
         result.append(turn)
     result.extend(_project_run(run, session_id))
-    return result
+    # Then each present-file card moves to where the agent presented it (LEX-2929).
+    return place_presented_files(result, session_id)
 
 
 def resolve_timeline_turn(turns: list[dict], turn_id: str) -> dict | None:

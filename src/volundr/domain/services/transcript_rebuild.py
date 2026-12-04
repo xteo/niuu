@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from niuu.domain.conversation_timeline import project_timeline, timeline
+from niuu.domain.presented_placement import is_present_file_turn
 from niuu.domain.text_projection import apply_repair_markers, repair_legacy_turns
 from niuu.domain.transcript_reducer import (
     apply_question_closures,
@@ -116,18 +117,26 @@ def rebuild_turns(entries: list[SessionLogEntry]) -> RebuildResult:
     # Gate on ASSISTANT turns: a tmux session can have a USER-seed conversation.turn but scrape-only
     # assistant replies (no SDK assistant turns) — that path MUST still full-reduce + scrape (the
     # load-bearing crash-mid-tmux case), so a bare user seed does not trip the cutoff.
+    # A present-file card is the broker's own turn, logged while the agent's turn is still
+    # open (LEX-2929): it covers none of the agent's frames, so it neither marks the log as
+    # carrying agent turns nor moves the cutoff past the open turn's earlier frames.
+    agent_turn_rows = [
+        r
+        for r in sdk_turn_rows
+        if not (isinstance(r.payload, dict) and is_present_file_turn(r.payload.get("turn")))
+    ]
     has_sdk_assistant = any(
         isinstance(r.payload, dict)
         and isinstance(r.payload.get("turn"), dict)
         and r.payload["turn"].get("role") == "assistant"
-        for r in sdk_turn_rows
+        for r in agent_turn_rows
     )
     # A timed user seed inside an open turn does NOT cover the assistant prefix
     # before it. Untimed legacy seeds retain the historical cutoff unchanged.
     last_sdk_seq = max(
         (
             r.seq
-            for r in sdk_turn_rows
+            for r in agent_turn_rows
             if not (
                 isinstance(r.payload, dict)
                 and isinstance(r.payload.get("turn"), dict)

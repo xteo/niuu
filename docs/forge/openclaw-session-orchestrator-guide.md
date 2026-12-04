@@ -1033,6 +1033,19 @@ Typical response shape:
 }
 ```
 
+The order of `turns` is the display order; do not sort it by `created_at`, role
+or part type. A present-file card (an assistant turn with `metadata.present_file`
+and one `present_file` tool part) sits where the agent presented it (LEX-2929):
+the agent's turn is served as two rows around the card, the work up to and
+including the tool call that ran `present-file` (with its result), then the rest.
+The rest keeps the turn's id and its usage/cost/status, and while the turn runs it
+is the `in_progress` row (which may have no parts yet). The row before the card has
+its own stable id and `metadata.present_file_fragment`. Cards recorded before this
+are placed the same way when exactly one tool call in the following agent turn ran
+`present-file` with the card's file name; otherwise they stay where they were
+stored. `projection_revision` ends in `;presented-1` once a card has been placed:
+treat a changed revision as a new order and drop any cached rows.
+
 To read only the newest turns ("what is the session doing?"), pass `tail`:
 
 ```http
