@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import sys
 import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -548,44 +549,55 @@ def test_stamped_turn_splits_with_its_own_stamps():
 # --------------------------------------------------------------------------- performance
 
 
-def test_projection_stays_fast_with_many_cards():
-    """2,000 cards (300 with anchors that never resolve) in 4,000 rows of 50 parts."""
+def _many_cards(exchanges: int, lost: int, *, anchored: bool = True) -> list[dict]:
+    """Exchanges of a card and a 50-part agent row, then cards whose anchor never resolves."""
     turns: list[dict] = []
-    for exchange in range(1700):
+    for exchange in range(exchanges):
         calls = [_call(f"c{exchange}-{i}", f"echo {i}") for i in range(24)]
         parts = [p for call in calls for p in (call, _res(call["id"]))]
         parts += [_call(f"p{exchange}", f"present-file ~/f{exchange}.pdf"), _txt("ok")]
-        anchor = {"tool_use_id": f"p{exchange}"}
+        anchor = {"tool_use_id": f"p{exchange}"} if anchored else None
         turns.append(_card(f"k{exchange}", f"f{exchange}.pdf", anchor=anchor))
         turns.append(_agent(parts, f"turn-{exchange}"))
-    for lost in range(300):
-        turns.append(_user(f"lost{lost}"))
-        turns.append(_card(f"lost{lost}", "x.pdf", anchor={"tool_use_id": f"gone{lost}"}))
+    for index in range(lost):
+        turns.append(_user(f"lost{index}"))
+        turns.append(_card(f"lost{index}", "x.pdf", anchor={"tool_use_id": f"gone{index}"}))
+    return turns
+
+
+def _fastest(turns: list[dict]) -> float:
+    timings = []
+    for _ in range(3):
+        started = time.perf_counter()
+        project_timeline(turns, SID)
+        timings.append(time.perf_counter() - started)
+    return min(timings)
+
+
+def _traced() -> bool:
+    """Coverage (or a debugger) slows every line several times over."""
+    monitoring = getattr(sys, "monitoring", None)
+    return sys.gettrace() is not None or bool(
+        monitoring and monitoring.get_tool(monitoring.COVERAGE_ID)
+    )
+
+
+def test_projection_stays_fast_with_many_cards():
+    """2,000 cards (300 with anchors that never resolve) in 4,000 rows of 50 parts."""
+    turns = _many_cards(1700, 300)
     assert len(turns) == 4000
     assert sum(1 for t in turns if t["metadata"].get("present_file")) == 2000
-    assert {len(t["parts"]) for t in turns if t["role"] == "assistant" and "k" not in t["id"]} >= {
-        50
-    }
+    legacy = _many_cards(1700, 300, anchored=False)
 
-    timings = []
-    projected = turns
-    for _ in range(3):
-        started = time.perf_counter()
-        projected = project_timeline(turns, SID)
-        timings.append(time.perf_counter() - started)
-    assert min(timings) < 0.15, timings
-    started = time.perf_counter()
-    project_timeline(projected, SID)
-    assert time.perf_counter() - started < 0.15
-    # The same cards stored without anchors (older cards): matched by name, no human turn
-    # between the exchanges to bound the search.
-    legacy = [
-        {**t, "metadata": {k: v for k, v in t["metadata"].items() if k != ANCHOR_KEY}}
-        for t in turns
-    ]
-    timings = []
-    for _ in range(3):
-        started = time.perf_counter()
-        project_timeline(legacy, SID)
-        timings.append(time.perf_counter() - started)
-    assert min(timings) < 0.15, timings
+    full, full_legacy = _fastest(turns), _fastest(legacy)
+    # Linear, not per card per row: four times the conversation costs about four times
+    # as much (a quadratic pass costs sixteen). Holds under coverage and parallel runs.
+    quarter = _fastest(_many_cards(425, 75))
+    quarter_legacy = _fastest(_many_cards(425, 75, anchored=False))
+    assert full < 8 * quarter, (full, quarter)
+    assert full_legacy < 8 * quarter_legacy, (full_legacy, quarter_legacy)
+    # The absolute bound (measured ~80 ms on Thor) only means something untraced.
+    if not _traced():
+        assert full < 0.15 and full_legacy < 0.15, (full, full_legacy)
+        placed = project_timeline(turns, SID)
+        assert _fastest(placed) < 0.15
