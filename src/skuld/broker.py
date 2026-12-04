@@ -4045,7 +4045,12 @@ class Broker(
             part_start = len(acc.parts)
             note_message_id(acc, data)
             self._pending_message_ids = acc.message_ids
-            apply_assistant_blocks(acc, content_blocks, ts=frame_ts)
+            apply_assistant_blocks(
+                acc,
+                content_blocks,
+                ts=frame_ts,
+                parent_tool_use_id=data.get("parent_tool_use_id"),
+            )
             stamp_parts(acc.parts, data, start=part_start)
             self._pending_assistant_content = acc.content
             self._pending_assistant_last_seq = self._event_log_seq

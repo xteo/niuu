@@ -18,9 +18,11 @@ from niuu.domain.presented_placement import (
     presenting_call_anchor,
 )
 from niuu.domain.text_projection import projection_revision, repair_legacy_turn, repair_marker
+from skuld.history_hydration import merge_history_turns
 from tests.test_domain.test_text_projection_repair import captured
 from volundr.domain.models import SessionLogEntry
 from volundr.domain.services.transcript_rebuild import rebuild_turns
+from volundr.session_archive import _project_transcript_payload
 
 SID = "session-1"
 CARD_AT = "2026-12-04T11:00:30+00:00"
@@ -285,14 +287,33 @@ def test_a_placed_card_is_never_matched_again():
 
 
 def test_unresolved_anchor_leaves_the_card_where_it_was():
-    """The anchored turn was discarded (a room reply), or is past the next request."""
+    """The anchored turn was discarded (a room reply), or its call is only before the card."""
     discarded = [_user(), _card(anchor={"tool_use_id": "gone", "seq": 3})]
     assert place_presented_files(discarded, SID) == discarded
-    # The revision counted the anchored card when it was recorded; it does not flip back.
     assert projection_revision(discarded) == "text-items-1:0;presented-1"
-    later = _agent([_call("gone", "present-file x"), _txt("x")])
-    past_request = [_user("a"), _card(anchor={"tool_use_id": "gone"}), _user("b"), later]
-    assert place_presented_files(past_request, SID) == past_request
+    earlier = _agent([_call("gone", "present-file x"), _txt("x")])
+    before_card = [_user("a"), earlier, _card(anchor={"tool_use_id": "gone"})]
+    assert place_presented_files(before_card, SID) == before_card
+
+
+def test_an_anchored_card_is_placed_across_a_human_message():
+    """The human typed while the agent worked: the message is stored before the turn."""
+    turn = _agent([_call("t1", "ls"), _call("t2", "present-file x"), _res("t2"), _txt("Done.")])
+    stored = [_user("a"), _card(anchor={"tool_use_id": "t2"}), _user("also"), turn]
+    assert _rows(place_presented_files(stored, SID)) == [
+        ("user",),
+        ("user",),
+        ("assistant", ["t1", "t2", "t2"]),
+        ("card", "card-1"),
+        ("assistant", ["Done."]),
+    ]
+
+
+def test_the_revision_follows_the_cards_not_their_placement():
+    plain = [_user(), _agent([_txt("hi")])]
+    assert projection_revision(plain) == "text-items-1:0"
+    idle_card = [*plain, _card()]
+    assert projection_revision(project_timeline(idle_card, SID)) == "text-items-1:0;presented-1"
 
 
 def test_two_cards_on_one_call_keep_their_stored_order():
@@ -307,6 +328,65 @@ def test_two_cards_on_one_call_keep_their_stored_order():
         SID,
     )
     assert [row for row in _rows(placed) if row[0] == "card"] == [("card", "c1"), ("card", "c2")]
+
+
+def test_same_file_twice_without_anchors_pairs_cards_and_calls():
+    """Opus r2 case A: the revision and the row before stay put when the second card comes."""
+    one = {
+        **_agent([_call("c1", "present-file ~/tmp/report.pdf")], "in-progress"),
+        "in_progress": True,
+    }
+    first = project_timeline([_user(), _card("k1"), one], SID)
+    two = {
+        **one,
+        "parts": [
+            _call("c1", "present-file ~/tmp/report.pdf"),
+            _res("c1"),
+            _call("c2", "present-file ~/tmp/report.pdf"),
+        ],
+    }
+    second = project_timeline([_user(), _card("k1"), _card("k2"), two], SID)
+    assert _rows(first)[1:3] == [("assistant", ["c1"]), ("card", "k1")]
+    assert _rows(second) == [
+        ("user",),
+        ("assistant", ["c1", "c1"]),
+        ("card", "k1"),
+        ("assistant", ["c2"]),
+        ("card", "k2"),
+        ("assistant", []),
+    ]
+    assert first[1]["id"] == second[1]["id"]
+    assert projection_revision(first) == projection_revision(second)
+    assert projection_revision(second) == "text-items-1:0;presented-1"
+
+
+def test_a_later_turn_presenting_the_same_name_does_not_move_a_card():
+    """Opus r2 case B: no human turn between X and Y, both present report.pdf."""
+    x = _agent([_call("x1", "present-file ~/tmp/report.pdf"), _res("x1"), _txt("X.")], "X")
+    y = _agent([_call("y1", "present-file ~/tmp/report.pdf"), _res("y1"), _txt("Y.")], "Y")
+    before_y = project_timeline([_user(), _card("k1"), x], SID)
+    after_y = project_timeline([_user(), _card("k1"), x, _card("k2"), y], SID)
+    reloaded = project_timeline(copy.deepcopy(after_y), SID)
+    assert after_y[: len(before_y)] == before_y
+    assert _rows(after_y) == [
+        ("user",),
+        ("assistant", ["x1", "x1"]),
+        ("card", "k1"),
+        ("assistant", ["X."]),
+        ("assistant", ["y1", "y1"]),
+        ("card", "k2"),
+        ("assistant", ["Y."]),
+    ]
+    assert reloaded == after_y
+    # A reloaded (placed) cache still merges with a rebuild of the raw rows.
+    assert merge_history_turns(after_y, reloaded) == after_y
+
+
+def test_a_name_match_never_reaches_past_the_turn_open_when_presented():
+    x = _agent([_call("x1", "ls"), _txt("X.")], "X")
+    y = _agent([_call("y1", "present-file ~/tmp/report.pdf"), _txt("Y.")], "Y")
+    stored = [_user(), _card("k1"), x, y]
+    assert place_presented_files(stored, SID) == stored
 
 
 # --------------------------------------------------------------------------- the live anchor
@@ -331,6 +411,23 @@ def test_presenting_call_anchor_chooses_one_call_or_none():
     assert (
         presenting_call_anchor([_call("t1", "ls"), _res("t1")], files=[], title=None, seq=3) is None
     )
+    # A script inside a subagent runs present-file: the open leaf call, not its Task.
+    nested = [
+        _call("task", "Task: publish"),
+        _call("inner", "./publish.sh", parent_tool_use_id="task"),
+    ]
+    assert presenting_call_anchor(nested, files=["a.pdf"], title=None, seq=None) == {
+        "tool_use_id": "inner"
+    }
+    placed = place_presented_files(
+        [
+            _user(),
+            _card(anchor={"tool_use_id": "inner"}),
+            _agent([*nested, _res("inner"), _call("inner2", "ls", parent_tool_use_id="task")]),
+        ],
+        SID,
+    )
+    assert _rows(placed)[1] == ("assistant", ["task", "inner", "inner", "inner2"])
     titled = [_call("t1", "present-file x.bin --title 'Q3 Report'"), _call("t2", "make")]
     assert presenting_call_anchor(titled, files=["x2.bin"], title="Q3 Report", seq=None) == {
         "tool_use_id": "t1"
@@ -530,6 +627,48 @@ def test_a_card_is_not_a_barrier_for_steering():
     assert projection_revision(placed).endswith(";timeline-1;presented-1")
 
 
+def test_an_unanchored_card_stays_below_the_steer_it_came_after():
+    """Codex r2 finding 3: a card found by name, stored after a steer."""
+    turn = _agent(
+        [
+            _stamped(_call("t1", "ls"), 2),
+            _stamped(_res("t1"), 3),
+            _stamped(_call("t2", "present-file ~/tmp/report.pdf"), 5),
+            _stamped(_res("t2"), 8),
+            _stamped(_txt("Done."), 9),
+        ]
+    )
+    stored = [_timed_user("go", 1), _timed_user("steer", 4), _card(), turn]
+    placed = project_timeline(stored, SID)
+    assert _rows(placed) == [
+        ("user",),
+        ("assistant", ["t1", "t1"]),
+        ("user",),
+        ("assistant", ["t2", "t2"]),
+        ("card", "card-1"),
+        ("assistant", ["Done."]),
+    ]
+    # Found nowhere, it still stays below the steer it was stored after.
+    lost = [_timed_user("go", 1), _timed_user("steer", 4), _card(name="other.pdf"), turn]
+    rows = _rows(project_timeline(lost, SID))
+    assert rows.index(("card", "card-1")) > rows.index(("user",), 1)
+
+
+def test_reprojection_keeps_a_timed_continuation_id():
+    """Codex r2 finding 1: a timed continuation after a card-bearing turn."""
+    x = _agent([_stamped(_call("t1", "present-file x"), 2, 2), _stamped(_txt("X."), 3, 2)], "X")
+    y = _agent([_stamped(_txt("Y."), 5, 5)], "Y")
+    stored = [_timed_user("go", 1), _card(anchor={"tool_use_id": "t1", "seq": 4}), x, y]
+    once = project_timeline(stored, SID)
+    twice = project_timeline(copy.deepcopy(once), SID)
+    assert _ids(twice) == _ids(once) and twice == once
+    assert projection_revision(twice) == projection_revision(once)
+    archived = _project_transcript_payload({"turns": copy.deepcopy(once)}, SID)
+    assert _ids(archived["turns"]) == _ids(once)
+    raw = _project_transcript_payload({"turns": copy.deepcopy(stored)}, SID)
+    assert _ids(raw["turns"]) == _ids(once)
+
+
 def test_stamped_turn_splits_with_its_own_stamps():
     turn = _agent(
         [
@@ -565,6 +704,15 @@ def _many_cards(exchanges: int, lost: int, *, anchored: bool = True) -> list[dic
     return turns
 
 
+def _one_row(cards: int) -> list[dict]:
+    calls = [_call(f"p{i}", f"present-file ~/f{i}.pdf") for i in range(cards)] + [_call("x", "ls")]
+    cards_rows = [
+        _card(f"k{i}", f"f{i}.pdf", anchor={"tool_use_id": f"p{i}"}) for i in range(cards)
+    ]
+    named = [_card(f"n{i}", f"f{i}.pdf") for i in range(cards)]
+    return [_user(), *cards_rows, *named, _agent(calls)]
+
+
 def _fastest(turns: list[dict]) -> float:
     timings = []
     for _ in range(3):
@@ -596,6 +744,10 @@ def test_projection_stays_fast_with_many_cards():
     quarter_legacy = _fastest(_many_cards(425, 75, anchored=False))
     assert full < 8 * quarter, (full, quarter)
     assert full_legacy < 8 * quarter_legacy, (full_legacy, quarter_legacy)
+    # Every card on one row: 2,000 cards on a 2,001-call row, then twice as many.
+    one_row, one_row_double = _fastest(_one_row(2000)), _fastest(_one_row(4000))
+    # Linear doubles (measured 2.1); per card per call quadruples (r2 measured 4.0).
+    assert one_row_double < 3 * one_row, (one_row_double, one_row)
     # The absolute bound (measured ~80 ms on Thor) only means something untraced.
     if not _traced():
         assert full < 0.15 and full_legacy < 0.15, (full, full_legacy)

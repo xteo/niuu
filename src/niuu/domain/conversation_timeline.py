@@ -136,10 +136,11 @@ def project_timeline(turns: list[dict], session_id: str, *, place_cards: bool = 
     a derived read/cache projection; native content and the durable event ledger
     are never rewritten.
 
-    Present-file cards (LEX-2929) do not divide a run: they are taken out, the run is
-    projected, and each card goes back before the first row that came after it in
-    stored order. Then, unless ``place_cards`` is False (a caller that still repairs
-    rows and projects again), each card moves to where the agent presented it.
+    Present-file cards and the rows already cut around them (LEX-2929) do not divide a
+    run: they are taken out, the run is projected, and each goes back right after the
+    last row stored before it (so never above a human message it came after). Then,
+    unless ``place_cards`` is False (a caller that still repairs rows and projects
+    again), each card moves to where the agent presented it.
     """
     # Imported here: the placement module builds on this one's stamps.
     from niuu.domain.presented_placement import (
@@ -149,18 +150,15 @@ def project_timeline(turns: list[dict], session_id: str, *, place_cards: bool = 
     )
 
     projected: list[tuple[int, dict]] = []
-    cards: list[tuple[int, dict]] = []
+    held: list[tuple[int, dict]] = []
     run: list[tuple[int, dict]] = []
     for source, turn in enumerate(turns):
-        if is_present_file_turn(turn):
-            cards.append((source, turn))
+        if is_present_file_turn(turn) or is_presented_fragment(turn):
+            held.append((source, turn))
             continue
         parts = turn.get("parts")
-        # A row already cut around a present-file card is final: projecting it again
-        # would give it this projection's fragment id, the one its sibling has.
         eligible = _user_stamp(turn) is not None or (
             turn.get("role") == "assistant"
-            and not is_presented_fragment(turn)
             and isinstance(parts, list)
             and bool(parts)
             and all(isinstance(p, dict) and timeline(p) is not None for p in parts)
@@ -172,16 +170,27 @@ def project_timeline(turns: list[dict], session_id: str, *, place_cards: bool = 
         run = []
         projected.append((source, turn))
     projected.extend(_project_run(run, session_id))
-
-    result: list[dict] = []
-    waiting = 0
-    for source, turn in projected:
-        while waiting < len(cards) and cards[waiting][0] < source:
-            result.append(cards[waiting][1])
-            waiting += 1
-        result.append(turn)
-    result.extend(card for _, card in cards[waiting:])
+    result = _restore_held(projected, held) if held else [turn for _, turn in projected]
     return place_presented_files(result, session_id) if place_cards else result
+
+
+def _restore_held(projected: list[tuple[int, dict]], held: list[tuple[int, dict]]) -> list[dict]:
+    """Put each held row right after the last projected row stored before it."""
+    # after[p] = held rows that go after projected position p (-1: at the start).
+    after: dict[int, list[dict]] = {}
+    by_source = sorted(range(len(projected)), key=lambda position: projected[position][0])
+    latest = -1
+    cursor = 0
+    for source, turn in held:  # stored order
+        while cursor < len(by_source) and projected[by_source[cursor]][0] < source:
+            latest = max(latest, by_source[cursor])
+            cursor += 1
+        after.setdefault(latest, []).append(turn)
+    result = list(after.get(-1, ()))
+    for position, (_, turn) in enumerate(projected):
+        result.append(turn)
+        result.extend(after.get(position, ()))
+    return result
 
 
 def resolve_timeline_turn(turns: list[dict], turn_id: str) -> dict | None:

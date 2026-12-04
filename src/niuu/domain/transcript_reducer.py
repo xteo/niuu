@@ -338,13 +338,20 @@ def is_late_frame(closed_turn_id: str | None, payload: dict) -> bool:
 
 
 def apply_assistant_blocks(
-    acc: TurnAccumulator, content_blocks: list, *, ts: datetime | str | None = None
+    acc: TurnAccumulator,
+    content_blocks: list,
+    *,
+    ts: datetime | str | None = None,
+    parent_tool_use_id: object = None,
 ) -> None:
     """Fold an ``assistant`` frame's content blocks (text / thinking / tool_use) into ``acc``.
 
     Mirrors the live broker's accumulation EXACTLY: text blocks append to both ``parts`` and
     ``content`` (newline-joined), thinking blocks append a capped reasoning part, tool_use
     blocks append a tool card carrying subagent attribution when present.
+
+    ``parent_tool_use_id`` is the frame's own subagent attribution (the SDK puts it on the
+    message, not on its blocks); a tool_use block without its own takes it (LEX-2929).
 
     ``ts`` is the frame's timestamp (D1 per-tool timing): when given, every tool_use part is
     stamped ``started_at``. Optional and omitted-when-absent so every historical caller and
@@ -385,8 +392,11 @@ def apply_assistant_blocks(
                 "name": block.get("name"),
                 "input": block.get("input") or {},
             }
-            if block.get("parent_tool_use_id") is not None:
-                part["parent_tool_use_id"] = block.get("parent_tool_use_id")
+            parent = block.get("parent_tool_use_id")
+            if parent is None and isinstance(parent_tool_use_id, str) and parent_tool_use_id:
+                parent = parent_tool_use_id
+            if parent is not None:
+                part["parent_tool_use_id"] = parent
             if block.get("agent_id") is not None:
                 part["agent_id"] = block.get("agent_id")
             # D1: prefer a transport-stamped start (hook-exact) over the frame ts.
@@ -1001,7 +1011,9 @@ def reduce_frames(
             # live broker passes here as it enqueues the frame, so both planes agree exactly.
             part_start = len(acc.parts)
             note_message_id(acc, p)
-            apply_assistant_blocks(acc, _content_blocks(p), ts=ts)
+            apply_assistant_blocks(
+                acc, _content_blocks(p), ts=ts, parent_tool_use_id=p.get("parent_tool_use_id")
+            )
             stamp_parts(acc.parts, p, start=part_start)
             acc.touch(ts, seq)
             continue

@@ -25,11 +25,15 @@ it again.
 The presenting call is found in one of two ways:
 
 * the anchor the broker records when the card is presented (``present_file_anchor``): the
-  one open tool call that ran ``present-file`` for this file, or else the only open call;
-* otherwise (an older card, or several open calls), the one tool call in the following
-  agent turns, up to the next human turn, whose input runs ``present-file`` and names the
-  card's file exactly (as a path operand, or as ``--title``). No match, or more than one,
-  leaves the card where it was stored.
+  one open tool call that ran ``present-file`` for this file, or else the only open leaf
+  call. The card goes after the first row after it that holds that call, whatever human
+  messages came in between;
+* otherwise (an older card, or no unambiguous call), by name inside the agent turn that
+  was open when the card was presented: the first agent row after the card (a steering
+  message may come between, a new request may not), with all its timeline slices. The one
+  call there whose input runs ``present-file`` and names the card's file exactly (as a
+  path operand, or as ``--title``) places it; several same-name cards and as many such
+  calls pair in stored order. Anything else leaves the card where it was stored.
 """
 
 from __future__ import annotations
@@ -92,20 +96,12 @@ def is_presented_fragment(turn: object) -> bool:
 
 
 def has_presented_placement(turns: list) -> bool:
-    """Whether this projection orders these rows: a card was anchored, or a row was placed.
+    """Whether these rows carry a present-file card, placed or not.
 
-    An anchored card counts from the moment it is recorded, so the answer never goes back
-    to False when its turn is later discarded and the card cannot be placed.
+    The revision suffix follows the cards themselves, not whether one was placed, so it
+    appears once in a session's life (with its first card) and never goes away.
     """
-    for turn in turns:
-        metadata = _metadata(turn)
-        if isinstance(metadata.get(FRAGMENT_KEY), dict) or isinstance(
-            metadata.get(PLACEMENT_KEY), dict
-        ):
-            return True
-        if isinstance(metadata.get(ANCHOR_KEY), dict) and is_present_file_turn(turn):
-            return True
-    return False
+    return any(is_present_file_turn(turn) or is_presented_fragment(turn) for turn in turns)
 
 
 # --------------------------------------------------------------------------- live anchor
@@ -117,7 +113,8 @@ def presenting_call_anchor(
     """The anchor for a card presented now, given the open agent turn's parts.
 
     1. exactly one open call whose input runs ``present-file`` and names this file;
-    2. otherwise exactly one open call of any kind (a script running ``present-file``);
+    2. otherwise exactly one open leaf call of any kind (a script running ``present-file``,
+       maybe inside a subagent): an open call another open call runs under is not counted;
     3. otherwise ``None``: the card is matched by name when read, or stays where it is.
     """
     answered = {
@@ -131,10 +128,13 @@ def presenting_call_anchor(
         if _is_call(part) and part["id"] not in answered and part.get("name") != PRESENT_FILE_TOOL
     ]
     naming = [part for part in open_calls if _names_file(part, files, title)]
+    # A call another open call runs under (a subagent's Task) is not the one presenting.
+    parents = {part.get("parent_tool_use_id") for part in open_calls}
+    leaves = [part for part in open_calls if part["id"] not in parents]
     if len(naming) == 1:
         call = naming[0]
-    elif not naming and len(open_calls) == 1:
-        call = open_calls[0]
+    elif not naming and len(leaves) == 1:
+        call = leaves[0]
     else:
         return None
     anchor: dict[str, Any] = {"tool_use_id": call["id"]}
@@ -157,60 +157,60 @@ def place_presented_files(turns: list[dict], session_id: str) -> list[dict]:
         return turns
 
     anchors: dict[int, str] = {}
-    legacy: list[int] = []
+    named: list[int] = []
     for index in pending:
         anchor = _metadata(turns[index]).get(ANCHOR_KEY)
         call_id = anchor.get("tool_use_id") if isinstance(anchor, dict) else None
         if isinstance(call_id, str) and call_id:
             anchors[index] = call_id
         else:
-            legacy.append(index)
+            named.append(index)
 
-    # One pass: where each anchored call sits, the present-file calls a name match can
-    # use, and the human turns that bound a search.
+    # One pass: where each anchored call sits, and each agent turn's present-file calls by
+    # the names they mention (a turn's timeline slices are one turn).
     wanted = set(anchors.values())
     call_rows: dict[str, list[int]] = {}
-    # Names a present-file call mentions -> its (row, call id), in row order.
-    mentioned: dict[tuple[str, str], list[tuple[int, str]]] = {}
-    awkward: list[tuple[int, dict]] = []
-    human: list[int] = []
-    session_starts: list[int] = []
+    turn_of: dict[int, str] = {}
+    by_name: dict[str, dict[tuple[str, str], list[tuple[int, str]]]] = {}
+    awkward: dict[str, list[tuple[int, dict]]] = {}
     for row_index, turn in enumerate(turns):
-        if not isinstance(turn, dict):
-            continue
-        if turn.get("role") == "user":
-            human.append(row_index)
-            if timeline(turn.get("metadata")) is None:
-                # An untimed human turn starts a new request; a timed one may steer.
-                session_starts.append(row_index)
-            continue
         if not _is_agent_row(turn):
             continue
+        key = _turn_key(turn)
+        turn_of[row_index] = key
         for part in turn["parts"]:
             if not _is_call(part):
                 continue
             if part["id"] in wanted:
                 call_rows.setdefault(part["id"], []).append(row_index)
-            if not legacy or part.get("name") == PRESENT_FILE_TOOL:
+            if not named or part.get("name") == PRESENT_FILE_TOOL:
                 continue
             texts = _present_file_texts(part)
             if not texts:
                 continue
-            awkward.append((row_index, part))
-            for key in _mentions(texts):
-                mentioned.setdefault(key, []).append((row_index, part["id"]))
+            awkward.setdefault(key, []).append((row_index, part))
+            index_of_turn = by_name.setdefault(key, {})
+            for mention in _mentions(texts):
+                index_of_turn.setdefault(mention, []).append((row_index, part["id"]))
 
+    found: dict[int, tuple[int, str]] = {}
+    for index, call_id in anchors.items():
+        # A recorded call id is unique: the first row after the card that holds it, across
+        # any human message sent while the agent worked.
+        row_index = next((row for row in call_rows.get(call_id, ()) if row > index), None)
+        if row_index is not None:
+            found[index] = (row_index, call_id)
+    if named:
+        found.update(_named_targets(turns, named, turn_of, by_name, awkward))
+
+    roots: dict[int, dict[str, str]] = {}
     targets: dict[int, dict[str, list[int]]] = {}
-    for index in pending:
-        found = (
-            _anchored_target(index, anchors[index], call_rows, session_starts, len(turns))
-            if index in anchors
-            else _named_target(index, turns[index], mentioned, awkward, human, len(turns))
-        )
-        if found is None:
-            continue
-        row_index, call_id = found
-        root = _root_call(turns[row_index]["parts"], call_id)
+    for index in sorted(found):
+        row_index, call_id = found[index]
+        parents = roots.get(row_index)
+        if parents is None:
+            parents = roots[row_index] = _parents(turns[row_index]["parts"])
+        root = _root_call(parents, call_id)
         targets.setdefault(row_index, {}).setdefault(root, []).append(index)
 
     if not targets:
@@ -231,51 +231,78 @@ def place_presented_files(turns: list[dict], session_id: str) -> list[dict]:
 # --------------------------------------------------------------------------- matching
 
 
-def _anchored_target(
-    index: int, call_id: str, call_rows: dict[str, list[int]], starts: list[int], end: int
-) -> tuple[int, str] | None:
-    """The first row after the card holding its call, before the next new request."""
-    position = bisect_right(starts, index)
-    stop = starts[position] if position < len(starts) else end
-    for row_index in call_rows.get(call_id, ()):
-        if index < row_index < stop:
-            return row_index, call_id
-    return None
+def _named_targets(
+    turns: list[dict],
+    named: list[int],
+    turn_of: dict[int, str],
+    by_name: dict[str, dict[tuple[str, str], list[tuple[int, str]]]],
+    awkward: dict[str, list[tuple[int, dict]]],
+) -> dict[int, tuple[int, str]]:
+    """Cards without an anchor, matched by name inside the agent turn open when presented.
 
+    That turn is the first agent row after the card (a steering message may come between;
+    a new request may not), with all its timeline slices. One matching call places the
+    card. Several cards of one name and as many matching calls pair in stored order.
+    """
+    # The first agent row after each position, unless a new request comes first.
+    next_agent: dict[int, int] = {}
+    upcoming: int | None = None
+    wanted = set(named)
+    for row_index in range(len(turns) - 1, -1, -1):
+        turn = turns[row_index]
+        if row_index in wanted and upcoming is not None:
+            next_agent[row_index] = upcoming
+        if row_index in turn_of:
+            upcoming = row_index
+        elif isinstance(turn, dict) and turn.get("role") == "user":
+            if timeline(turn.get("metadata")) is None:
+                upcoming = None  # an untimed human turn starts a new request
 
-def _named_target(
-    index: int,
-    card: dict,
-    mentioned: dict[tuple[str, str], list[tuple[int, str]]],
-    awkward: list[tuple[int, dict]],
-    human: list[int],
-    end: int,
-) -> tuple[int, str] | None:
-    """The one call up to the next human turn that ran ``present-file`` for this file."""
-    files, title = _card_names(card)
-    if not files and not title:
-        return None
-    position = bisect_right(human, index)
-    stop = human[position] if position < len(human) else end
-    keys = [("file", name) for name in files] + ([("title", title)] if title else [])
-    found: dict[str, int] = {}
-    for key in keys:
-        if _plain(key[1]):
-            calls = mentioned.get(key, [])
-            first = bisect_right(calls, (index, "\uffff"))
-            for row, call_id in calls[first:]:
-                if row >= stop:
-                    break
-                found.setdefault(call_id, row)
+    groups: dict[tuple[str, tuple[tuple[int, str], ...]], list[int]] = {}
+    for index in named:
+        first = next_agent.get(index)
+        if first is None:
             continue
-        # A name a token cannot hold (spaces, quotes): match it in place.
-        for row, part in awkward:
-            if index < row < stop and _names_file(part, files, title):
-                found.setdefault(part["id"], row)
-    if len(found) != 1:
-        return None
-    ((call_id, row),) = found.items()
-    return row, call_id
+        key = turn_of[first]
+        files, title = _card_names(turns[index])
+        if not files and not title:
+            continue
+        candidates: dict[str, int] = {}
+        mentions = [("file", name) for name in files] + ([("title", title)] if title else [])
+        for mention in mentions:
+            if not _plain(mention[1]):
+                continue
+            for row, call_id in by_name.get(key, {}).get(mention, ()):
+                if row > index:
+                    candidates.setdefault(call_id, row)
+        if any(not _plain(name) for name in files) or (title and not _plain(title)):
+            # A name an operand token cannot hold (spaces, quotes): match it in place.
+            for row, part in awkward.get(key, ()):
+                if row > index and _names_file(part, files, title):
+                    candidates.setdefault(part["id"], row)
+        if candidates:
+            ordered = tuple(sorted((row, call_id) for call_id, row in candidates.items()))
+            groups.setdefault((key, ordered), []).append(index)
+
+    found: dict[int, tuple[int, str]] = {}
+    for (_, calls), cards in groups.items():
+        if len(calls) == 1 and len(cards) == 1:
+            found[cards[0]] = calls[0]
+        elif len(calls) == len(cards):
+            for card, call in zip(sorted(cards), calls, strict=True):
+                found[card] = call
+    return found
+
+
+def _turn_key(row: dict) -> str:
+    """The agent turn a row belongs to: its source turn when it is a display slice."""
+    stamp = timeline(_metadata(row))
+    if stamp and stamp.get("fragment") is True and isinstance(stamp.get("source_turn_id"), str):
+        return stamp["source_turn_id"]
+    fragment = _metadata(row).get(FRAGMENT_KEY)
+    if isinstance(fragment, dict) and isinstance(fragment.get("source_turn_id"), str):
+        return fragment["source_turn_id"]
+    return str(row.get("id"))
 
 
 def _card_names(card: dict) -> tuple[list[str], str | None]:
@@ -500,9 +527,12 @@ def _is_agent_row(row: object) -> bool:
     )
 
 
-def _root_call(parts: list[dict], call_id: str) -> str:
+def _parents(parts: list[dict]) -> dict[str, str | None]:
+    return {part["id"]: part.get("parent_tool_use_id") for part in parts if _is_call(part)}
+
+
+def _root_call(parents: dict[str, str | None], call_id: str) -> str:
     """A call made inside a subagent belongs to the subagent's own call in this row."""
-    parents = {part["id"]: part.get("parent_tool_use_id") for part in parts if _is_call(part)}
     current = call_id
     seen = {current}
     while isinstance(parents.get(current), str) and parents[current] in parents:

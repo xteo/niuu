@@ -526,36 +526,102 @@ async def test_parallel_present_file_calls_each_get_their_card(tmp_path, monkeyp
     assert _ids(rebuild_turns(_entries(broker)).turns) == _ids(history)
 
 
+def _sdk(message: object) -> dict:
+    """A real Claude Agent SDK message, converted as the SDK transport does."""
+    from skuld.transports.sdk import _to_stream_json
+
+    frame = _to_stream_json(message)
+    assert frame is not None
+    return frame
+
+
 @pytest.mark.asyncio
-async def test_present_file_inside_a_subagent(tmp_path, monkeypatch):
+async def test_present_file_inside_a_subagent_from_sdk_frames(tmp_path, monkeypatch):
+    """The SDK puts a subagent's attribution on the message, not on its blocks."""
+    from claude_agent_sdk.types import AssistantMessage, ToolResultBlock, ToolUseBlock, UserMessage
+
+    def call(call_id: str, name: str, payload: dict, parent: str | None = None) -> dict:
+        return _sdk(
+            AssistantMessage(
+                content=[ToolUseBlock(id=call_id, name=name, input=payload)],
+                model="claude-opus-5-5",
+                parent_tool_use_id=parent,
+            )
+        )
+
+    def result(call_id: str, output: str, parent: str | None = None) -> dict:
+        return _sdk(
+            UserMessage(
+                content=[ToolResultBlock(tool_use_id=call_id, content=output)],
+                parent_tool_use_id=parent,
+            )
+        )
+
     broker, _ = _new_broker(tmp_path, monkeypatch)
     _ask(broker, "review and send")
-    task = {
-        "type": "assistant",
-        "message": {
-            "content": [
-                {"type": "tool_use", "id": "task", "name": "Task", "input": {"prompt": "go"}}
-            ]
-        },
-    }
-    inner = _tool_use("inner", PRESENT_COMMAND)
-    inner["message"]["content"][0]["parent_tool_use_id"] = "task"
-    await broker._handle_cli_event(task)
-    await broker._handle_cli_event(inner)
+    await broker._handle_cli_event(call("task", "Task", {"prompt": "review, then send it"}))
+    await broker._handle_cli_event(call("inner", "Bash", {"command": PRESENT_COMMAND}, "task"))
     await _present(tmp_path)
-    await broker._handle_cli_event(_tool_result("inner", "presented"))
-    await broker._handle_cli_event(_tool_result("task", "reviewed"))
+    await broker._handle_cli_event(result("inner", "presented", "task"))
+    await broker._handle_cli_event(call("inner2", "Bash", {"command": "ls"}, "task"))
+    await broker._handle_cli_event(result("inner2", "a.pdf", "task"))
+    await broker._handle_cli_event(result("task", "reviewed"))
     await broker._handle_cli_event(_text("Sent."))
     await broker._handle_cli_event(_result())
 
     history = _history(broker)
+    # The subagent's later work stays with its Task call, above the card.
     assert _shape(history) == [
         ("user", ["review and send"]),
-        ("assistant", ["task", "inner", "result:inner", "result:task"]),
+        ("assistant", ["task", "inner", "result:inner", "inner2", "result:inner2", "result:task"]),
         ("card", ["card"]),
         ("assistant", ["Sent."]),
     ]
     assert _ids(rebuild_turns(_entries(broker)).turns) == _ids(history)
+
+
+@pytest.mark.asyncio
+async def test_a_message_sent_while_the_agent_works_keeps_the_card_placed(tmp_path, monkeypatch):
+    """An interrupt_resume (SDK) broker: present, then the human types, then the turn ends."""
+    from niuu.ports.cli import TransportCapabilities
+    from tests.test_skuld.test_broker_review_regressions import _finish_deliveries, _Ledger
+
+    broker, _ = _new_broker(tmp_path, monkeypatch)
+    broker._transport.capabilities = TransportCapabilities(steering_mode="interrupt_resume")
+    ledger = _Ledger()
+    async with ledger.client() as client:
+        broker._http_client = client
+        _ask(broker, "make the report")
+        await broker._handle_cli_event(_tool_use("t1", "ls ~/shots"))
+        await broker._handle_cli_event(_tool_result("t1", "a.png"))
+        await broker._handle_cli_event(_tool_use("t2", PRESENT_COMMAND))
+        await _present(tmp_path)
+        await broker._handle_cli_event(_tool_result("t2", "presented"))
+        running = _history(broker)
+        await broker._dispatch_browser_message(
+            {"content": "also a summary", "request_id": "mid-turn-1"}
+        )
+        await _finish_deliveries()
+        after_message = _history(broker)
+        await broker._handle_cli_event(_text("Here is the report."))
+        await broker._handle_cli_event(_result())
+    finished = _history(broker)
+    rebuilt = rebuild_turns(_entries(broker)).turns
+
+    before_id = running[1]["id"]
+    assert _shape(running)[1:3] == [
+        ("assistant", ["t1", "result:t1", "t2", "result:t2"]),
+        ("card", ["card"]),
+    ]
+    for rows in (after_message, finished, rebuilt):
+        shape = _shape(rows)
+        at = shape.index(("card", ["card"]))
+        assert shape[at - 1] == ("assistant", ["t1", "result:t1", "t2", "result:t2"])
+        assert rows[at - 1]["id"] == before_id
+        assert ("user", ["also a summary"]) in shape
+        assert projection_revision(rows) == "text-items-1:0;presented-1"
+    assert _shape(finished)[-1] == ("assistant", ["Here is the report."])
+    assert _ids(rebuilt) == _ids(finished)
 
 
 @pytest.mark.asyncio
