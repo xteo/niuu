@@ -1293,6 +1293,7 @@ def create_app(
                 audit_repository=PostgresAuditRepository(pool),
                 presented_file_store=presented_file_store,
                 launch_env_rules=settings.session_launch_env,
+                voice_runner_grants=settings.voice_runner.forge_mcp_grants,
             )
             # Local-process brokers notify the session service when they exit so
             # the DB row is reconciled promptly (pod-status authoritative) rather

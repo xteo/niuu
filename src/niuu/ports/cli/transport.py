@@ -37,6 +37,10 @@ class TransportCapabilities:
     # Native-control cards (a terminal permission menu or question bridged to clients)
     # that can be listed with their menu state and dismissed by an operator.
     native_controls: bool = False
+    # A message that arrives during a turn waits in the transport and runs as its
+    # own turn after the current one ends; a send is acknowledged when the
+    # transport accepts it, not when its turn ends (LEX-3002).
+    queued_turns: bool = False
 
 
 class CLITransport(ABC):

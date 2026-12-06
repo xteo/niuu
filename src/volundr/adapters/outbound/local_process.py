@@ -1882,6 +1882,8 @@ class LocalProcessPodManager(PodManager):
                 "effortConfirmSettleSeconds": "effort_confirm_settle_s",
                 "museBin": "muse_bin",
                 "pi": "pi",
+                # Stream-json Claude settings (the voiceRunner launch spec, LEX-3002).
+                "claudeStream": "claude_stream",
             }.items():
                 value = broker.get(key, broker.get(field))
                 if value is not None:

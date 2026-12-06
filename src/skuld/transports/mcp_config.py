@@ -92,6 +92,31 @@ def require_connected_mcp_servers(statuses: object, required_names: set[str]) ->
         raise RuntimeError("Required MCP server startup failed: " + ", ".join(failures))
 
 
+def mcp_servers_from_claude_config(path: Path) -> list[dict[str, Any]]:
+    """The servers of a Claude MCP config file, as session MCP server dicts.
+
+    The file is Claude's own ``--mcp-config`` shape, ``{"mcpServers": {name:
+    {...}}}``. A missing, unreadable or malformed file raises: it was configured,
+    so starting without its servers would be a silent downgrade.
+    """
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"MCP config file {path} could not be read ({exc}); create it, or clear "
+            "claude_stream.mcp_config_file"
+        ) from exc
+    servers = document.get("mcpServers") if isinstance(document, dict) else None
+    if not isinstance(servers, dict) or not servers:
+        raise RuntimeError(f"MCP config file {path} has no mcpServers entries")
+    entries: list[dict[str, Any]] = []
+    for name, server in servers.items():
+        if not isinstance(server, dict) or not str(name).strip():
+            raise RuntimeError(f"MCP config file {path}: server {name!r} is not an object")
+        entries.append({**server, "name": str(name).strip()})
+    return normalize_mcp_servers(entries)
+
+
 def normalize_mcp_servers(raw_servers: object) -> list[dict[str, Any]]:
     """Return a sanitized list of MCP server config dicts."""
     if not isinstance(raw_servers, list):

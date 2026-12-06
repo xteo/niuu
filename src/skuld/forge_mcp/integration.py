@@ -36,7 +36,11 @@ from skuld.forge_mcp.skill import (
     materialize_codex_skills_root,
 )
 from skuld.session_runtime import SessionRuntime
-from skuld.transports.mcp_config import mcp_server_names, with_default_mcp_servers
+from skuld.transports.mcp_config import (
+    mcp_server_names,
+    mcp_servers_from_claude_config,
+    with_default_mcp_servers,
+)
 from skuld.transports.session_tools import (
     BROKER_TOKEN_FILE_ENV,
     FORGE_DESCRIBE_URL_ENV,
@@ -114,11 +118,24 @@ class ForgeSessionMixin:
         ]
 
     def _effective_mcp_servers(self) -> list[dict[str, Any]]:
-        """Configured servers plus the built-ins (a configured same-name entry wins)."""
-        configured = list(self._settings.mcp_servers)
+        """Configured servers plus the built-ins (a configured same-name entry wins).
+
+        ``claude_stream.mcp_config_file`` adds the servers of a Claude MCP config
+        file in the workspace (the voiceRunner launch spec's ``lexi_runner``).
+        """
+        configured = [*self._settings.mcp_servers, *self._mcp_config_file_servers()]
         if not self._settings.forge_mcp.enabled:
             return configured
         return with_default_mcp_servers(configured, self._builtin_mcp_servers())
+
+    def _mcp_config_file_servers(self) -> list[dict[str, Any]]:
+        configured = self._settings.claude_stream.mcp_config_file.strip()
+        if not configured:
+            return []
+        path = Path(configured)
+        if not path.is_absolute():
+            path = Path(self.workspace_dir) / path
+        return mcp_servers_from_claude_config(path)
 
     def _effective_mcp_server_names(self) -> list[str]:
         return mcp_server_names(self._effective_mcp_servers())

@@ -140,6 +140,19 @@ class TransportLifecycleMixin:
             "dsh_prompt_timeout_s": self._settings.dsh.prompt_timeout_s,
             "model_gateway_url": self._settings.model_gateway.url,
             "model_gateway_token": self._settings.model_gateway.token,
+            # Stream-json Claude (PersistentSubprocess). The read-only MCP boundary is
+            # also understood by the SDK, subprocess and Codex transports; its default
+            # (off) leaves them as they were.
+            "read_only_mcp_only": self._settings.claude_stream.read_only_mcp_only,
+            "allowed_mcp_tools": list(self._settings.claude_stream.allowed_mcp_tools),
+            "setting_sources": self._settings.claude_stream.setting_sources,
+            "fallback_model": self._settings.claude_stream.fallback_model,
+            "replay_user_messages": self._settings.claude_stream.replay_user_messages,
+            "control_timeout_s": self._settings.claude_stream.control_timeout_s,
+            # The broker bounds every delivery attempt (delivery.attempt_timeout_seconds)
+            # and retries it: a send must return once the message is accepted, never
+            # at the end of its turn (LEX-3002).
+            "queued_delivery": True,
         }
 
     def _create_codex_auth_provider(self) -> CodexAuthProviderPort:

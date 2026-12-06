@@ -1788,6 +1788,55 @@ class ToolResultPreviewConfig(BaseModel):
         return self
 
 
+class VoiceRunnerLaunchConfig(BaseModel):
+    """The ``voiceRunner`` launch spec (LEX-3002): Claude on the stream-json
+    transport, read-only and limited to MCP tools.
+
+    A session asks for it with ``workload_config.launch_spec: voiceRunner``; see
+    ``volundr.domain.voice_runner``. The request may override
+    ``allowed_mcp_tools`` and ``mcp_config_file``; the rest is set here.
+    """
+
+    transport_adapter: str = Field(
+        default="skuld.transports.persistent_subprocess.PersistentSubprocessTransport",
+        description="The broker transport a voiceRunner session runs on.",
+    )
+    allowed_mcp_tools: list[str] = Field(
+        default_factory=lambda: ["mcp__lexi_runner__*", "mcp__forge__send_message"],
+        description="Claude --allowedTools rules: the only tools the runner may call.",
+    )
+    mcp_config_file: str = Field(
+        default="lexi-runner.mcp.json",
+        description=(
+            "Claude MCP config file in the session workspace holding the runner's own "
+            "MCP server(s); Forge's MCP is added to it. A missing file fails the start."
+        ),
+    )
+    setting_sources: str = Field(
+        default="project,local",
+        description="Claude --setting-sources: drops the user CLAUDE.md, hooks and MCP config.",
+    )
+    fallback_model: str = Field(
+        default="claude-sonnet-5-5",
+        description="Claude --fallback-model when the session model is overloaded.",
+    )
+    replay_user_messages: bool = Field(
+        default=True,
+        description=(
+            "Claude --replay-user-messages: the echo of each message is the turn-start "
+            "signal (user_consumed with the message's request_id)."
+        ),
+    )
+    reasoning_effort: str = Field(
+        default="medium",
+        description="Claude --effort when the request gives no reasoningEffort.",
+    )
+    forge_mcp_grants: list[ForgeMcpGrant] = Field(
+        default_factory=lambda: [ForgeMcpGrant.MESSAGE],
+        description="Forge MCP grants a voiceRunner session's credential carries.",
+    )
+
+
 class ForgeMcpConfig(BaseModel):
     """Forge MCP credentials and grants.
 
@@ -3524,6 +3573,7 @@ class Settings(BaseSettings):
     artifacts: ArtifactsConfig = Field(default_factory=ArtifactsConfig)
     host_identity: HostIdentityConfig = Field(default_factory=HostIdentityConfig)
     forge_mcp: ForgeMcpConfig = Field(default_factory=ForgeMcpConfig)
+    voice_runner: VoiceRunnerLaunchConfig = Field(default_factory=VoiceRunnerLaunchConfig)
     identity: IdentityConfig = Field(default_factory=IdentityConfig)
     authorization: AuthorizationConfig = Field(default_factory=AuthorizationConfig)
     auth_mode: str = Field(

@@ -493,7 +493,7 @@ def test_capabilities_match_documented_per_mode(mode: str) -> None:
     """Each mode advertises the DOCUMENTED capability semantics (per-mode expected set).
 
     This pins the deliberate per-mode differences (only tmux exposes a terminal;
-    persistent cannot interrupt/steer; sdk steers via interrupt_resume vs tmux's
+    persistent interrupts but cannot steer; sdk steers via interrupt_resume vs tmux's
     native) so a silent capability drift in any single transport fails its cell.
     """
     if mode == SDK:
@@ -509,7 +509,9 @@ def test_capabilities_match_documented_per_mode(mode: str) -> None:
         from skuld.transports.persistent_subprocess import PersistentSubprocessTransport
 
         caps = PersistentSubprocessTransport("/tmp", initial_prompt="").capabilities
-        assert caps.interrupt is False
+        # A stdio control_request interrupts the turn (LEX-3002); still no steering.
+        assert caps.interrupt is True
+        assert caps.queued_turns is False
         assert caps.steer is False
         assert caps.steering_mode == "none"
         assert caps.terminal_output is False

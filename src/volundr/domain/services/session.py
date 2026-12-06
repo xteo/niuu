@@ -81,6 +81,7 @@ from volundr.domain.services.forge_session_launch import (
 )
 from volundr.domain.session_icons import SessionIconImages
 from volundr.domain.session_read_state import SessionReadState, SessionReadStateChange
+from volundr.domain.voice_runner import launch_spec_grant_names
 
 if TYPE_CHECKING:
     from niuu.ports.user_integration import UserIntegrationPort
@@ -194,8 +195,13 @@ class SessionService:
         user_integration: UserIntegrationPort | None = None,
         presented_file_store: PresentedFileStore | None = None,
         launch_env_rules: Mapping[str, LaunchEnvRule] | None = None,
+        voice_runner_grants: Iterable[ForgeMcpGrant | str] = (),
     ):
         self._repository = repository
+        # The Forge MCP grants a voiceRunner launch spec carries (LEX-3002).
+        self._voice_runner_grants = tuple(
+            grant.value for grant in normalize_grants(voice_runner_grants)
+        )
         self._launch_env_rules: dict[str, LaunchEnvRule] = dict(launch_env_rules or {})
         self._reported_orphan_slots: set[str] = set()
         self._presented_file_store = presented_file_store
@@ -1710,7 +1716,9 @@ class SessionService:
         """
         stored = grants_in(session.workload_config, source=f"session {session.id}")
         requested = grants_in(workload_config, source="session request")
-        from_spec = launch_spec_grants(self._launch_spec_for(launch_spec))
+        from_spec = launch_spec_grants(self._launch_spec_for(launch_spec)) | frozenset(
+            normalize_grants(launch_spec_grant_names(workload_config, self._voice_runner_grants))
+        )
         added = (requested | from_spec) - stored
         if principal is not None and principal.token_use == FORGE_SESSION_TOKEN_USE:
             beyond = added - grants_from_scopes(principal.scopes)

@@ -586,6 +586,61 @@ class PresentedDurableConfig(BaseModel):
     )
 
 
+class ClaudeStreamConfig(BaseModel):
+    """Claude on the stream-json transports (PersistentSubprocess), per session.
+
+    Forge's ``voiceRunner`` launch spec sets these (LEX-3002); every other session
+    keeps the defaults, which change nothing.
+    """
+
+    read_only_mcp_only: bool = Field(
+        default=False,
+        description=(
+            "Run Claude with no built-in tools (--tools '', --strict-mcp-config, "
+            "--permission-mode dontAsk): only the session's MCP servers, and of their "
+            "tools only allowed_mcp_tools."
+        ),
+    )
+    allowed_mcp_tools: list[str] = Field(
+        default_factory=list,
+        description="--allowedTools rules in read-only MCP mode (e.g. mcp__lexi_runner__*).",
+    )
+    setting_sources: str = Field(
+        default="",
+        description=(
+            "Claude --setting-sources (e.g. 'project,local' drops the user CLAUDE.md, "
+            "hooks and MCP config). Empty keeps Claude's default."
+        ),
+    )
+    fallback_model: str = Field(
+        default="",
+        description="Claude --fallback-model, used when the main model is overloaded.",
+    )
+    replay_user_messages: bool = Field(
+        default=False,
+        description=(
+            "Claude --replay-user-messages: the CLI echoes each message when it takes it, "
+            "which the transport reports as user_consumed (the turn-start signal)."
+        ),
+    )
+    mcp_config_file: str = Field(
+        default="",
+        description=(
+            "A Claude MCP config file ({'mcpServers': {...}}) whose servers join the "
+            "session's, relative to the workspace or absolute. A configured file that is "
+            "missing or malformed fails the start."
+        ),
+    )
+    control_timeout_s: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            "How long the transport waits for the CLI to answer a stdio control request "
+            "(interrupt). The CLI answers within milliseconds; a miss raises."
+        ),
+    )
+
+
 class DeliveryConfig(BaseModel):
     """Durable inbound-message delivery (SRD FR-5 / INV-7).
 
@@ -1199,6 +1254,7 @@ class SkuldSettings(BaseSettings):
     activity_heartbeat: ActivityHeartbeatConfig = Field(default_factory=ActivityHeartbeatConfig)
     presented_durable: PresentedDurableConfig = Field(default_factory=PresentedDurableConfig)
     delivery: DeliveryConfig = Field(default_factory=DeliveryConfig)
+    claude_stream: ClaudeStreamConfig = Field(default_factory=ClaudeStreamConfig)
     ws_auth: WsAuthConfig = Field(default_factory=WsAuthConfig)
     observation_relay: ObservationRelayConfig = Field(default_factory=ObservationRelayConfig)
     trace_context: TraceContextConfig = Field(default_factory=TraceContextConfig)
