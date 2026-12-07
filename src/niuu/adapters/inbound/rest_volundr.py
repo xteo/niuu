@@ -73,6 +73,7 @@ from niuu.domain.guild_membership import GuildInstance, GuildMembership
 from niuu.domain.message_sender import SENDER_NODE_HEADER
 from niuu.domain.models import InstanceKind, Principal, RegisteredInstance
 from niuu.domain.notifications import notification_image_url, notification_visible_to
+from niuu.domain.open_url import OPEN_URL_REQUEST_ID_PATTERN
 from niuu.domain.presented_files import (
     PRESENTED_FILE_CACHE_POLICIES,
     PRESENTED_FILE_DEFAULT_MAX_BYTES,
@@ -388,6 +389,10 @@ def _ensure_remote_success(response: httpx.Response) -> None:
         detail=_upstream_detail(response)[:1000],
         headers={FORGE_ERROR_CODE_HEADER: code} if code else None,
     )
+
+
+#: A node's answers to an open-url result that carry the request's state (LEX-3033).
+_OPEN_URL_RESULT_STATUSES = frozenset({200, 400, 409, 410})
 
 
 #: A node's refusal of a message while a native control is pending (LEX-1936): passed
@@ -5010,6 +5015,31 @@ def create_volundr_router(
         if not isinstance(payload, dict):
             raise HTTPException(502, "session node answered files/resolve with no record")
         return payload
+
+    @router.post("/sessions/{session_id}/open-url/{request_id}/result")
+    async def post_open_url_result(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        request_id: str = Path(
+            pattern=OPEN_URL_REQUEST_ID_PATTERN, description="open-url request id (ou_…)"
+        ),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """LEX-3033: the app's open-url result, on the session's own node.
+
+        The node's 200, and its 400/409/410 (which carry the request's state), reach the
+        caller whole; any other error as usual."""
+        response = await _proxy_session_file_api(
+            request,
+            principal,
+            session_id,
+            method="POST",
+            path=f"/sessions/{session_id}/open-url/{request_id}/result",
+        )
+        if response.status_code in _OPEN_URL_RESULT_STATUSES:
+            return JSONResponse(response.json(), status_code=response.status_code)
+        _ensure_remote_success(response)
+        raise HTTPException(502, "session node answered open-url result unexpectedly")
 
     @router.get("/sessions/{session_id}/files/presented/{file_id}")
     async def download_presented_file(

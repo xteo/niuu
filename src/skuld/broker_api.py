@@ -61,6 +61,7 @@ from skuld.host_path_links import (
     resolve_link,
 )
 from skuld.native_question_index import NativeTranscriptUnavailableError
+from skuld.open_url import OpenUrlBook, register_open_url_routes
 from skuld.path_security import (
     UnsafePathError,
     resolve_contained_path,
@@ -1038,6 +1039,16 @@ async def restart_service(name: str) -> ServiceStatus:
 
 register_file_routes(app, lambda: broker)
 register_forge_mcp_routes(app, lambda: broker, dependencies=_LOOPBACK_GUARD)
+
+# open-url (LEX-3033): the shim's create/status routes hold the loopback token; the app's
+# result arrives through Forge's proxy and is owner-gated by the room-role middleware.
+open_url_book = OpenUrlBook(lambda: broker)
+register_open_url_routes(
+    app,
+    open_url_book,
+    dependencies=_LOOPBACK_GUARD,
+    max_wait_seconds=lambda: broker._settings.open_url.max_ttl_seconds,
+)
 
 # --------------------------------------------------------------------------- present-file
 #

@@ -586,6 +586,32 @@ class PresentedDurableConfig(BaseModel):
     )
 
 
+class OpenUrlConfig(BaseModel):
+    """``open-url``: how long a request to open a link on the user's device lives (LEX-3033)."""
+
+    default_ttl_seconds: int = Field(
+        default=600,
+        gt=0,
+        description="Lifetime of a request that names no --ttl; it then expires once.",
+    )
+    max_ttl_seconds: int = Field(
+        default=3600,
+        gt=0,
+        description=(
+            "Longest --ttl a session may ask for; a longer one is refused (400 ttl). "
+            "Bounded because an unanswered card must not stay actionable for days."
+        ),
+    )
+    default_wait_seconds: int = Field(
+        default=300,
+        gt=0,
+        description=(
+            "How long `open-url --wait` blocks when it names no seconds; never past the "
+            "request's expiry. A wait that ends unresolved exits 4 and says so."
+        ),
+    )
+
+
 class ClaudeStreamConfig(BaseModel):
     """Claude on the stream-json transports (PersistentSubprocess), per session.
 
@@ -1268,6 +1294,7 @@ class SkuldSettings(BaseSettings):
     )
     activity_heartbeat: ActivityHeartbeatConfig = Field(default_factory=ActivityHeartbeatConfig)
     presented_durable: PresentedDurableConfig = Field(default_factory=PresentedDurableConfig)
+    open_url: OpenUrlConfig = Field(default_factory=OpenUrlConfig)
     delivery: DeliveryConfig = Field(default_factory=DeliveryConfig)
     claude_stream: ClaudeStreamConfig = Field(default_factory=ClaudeStreamConfig)
     ws_auth: WsAuthConfig = Field(default_factory=WsAuthConfig)

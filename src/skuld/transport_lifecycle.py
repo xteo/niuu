@@ -12,7 +12,11 @@ from pathlib import Path
 from niuu.domain.message_sender import SENDER_KEY, text_for_model
 from niuu.ports.cli import CLITransport
 from niuu.utils import import_class, resolve_secret_kwargs
-from skuld.broker_api import _rebuild_presented_registry, _resume_presented_uploads
+from skuld.broker_api import (
+    _rebuild_presented_registry,
+    _resume_presented_uploads,
+    open_url_book,
+)
 from skuld.chronicle_watcher import ChronicleWatcher
 from skuld.codex_auth import CodexAuthProviderPort
 from skuld.conversation_models import ConversationTurn
@@ -299,6 +303,8 @@ class TransportLifecycleMixin:
         self._load_control_state()
         self._load_conversation_history()
         await self._hydrate_conversation_history()
+        # open-url (LEX-3033): pending cards stay pending, overdue ones expire once.
+        await open_url_book.rebuild(self._conversation_turns)
 
         # Evict participants whose heartbeats lapse (room mode only)
         if self._room_bridge is not None:

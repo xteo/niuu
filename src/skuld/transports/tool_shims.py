@@ -12,6 +12,8 @@ from typing import Any
 
 import yaml
 
+from skuld.transports.open_url_shim import OPEN_URL_SHIM
+
 
 def _extract_mimir_mount(mcp_servers: list[dict[str, Any]]) -> tuple[str, str] | None:
     for server in mcp_servers:
@@ -278,6 +280,11 @@ def _install_executable(bin_dir: Path, name: str, script: str) -> None:
     target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+def _install_open_url_shim(bin_dir: Path) -> None:
+    """Write the engine-agnostic ``open-url`` PATH shim into ``bin_dir`` (LEX-3033)."""
+    _install_executable(bin_dir, "open-url", OPEN_URL_SHIM)
+
+
 def _install_forge_describe_shim(bin_dir: Path) -> None:
     """Write the engine-agnostic ``forge-describe`` PATH shim into ``bin_dir``."""
     _install_executable(bin_dir, "forge-describe", _FORGE_DESCRIBE_SHIM)
@@ -310,8 +317,10 @@ def ensure_codex_tool_shims(
     source_root = Path(__file__).resolve().parents[2]
     ravn_config = os.environ.get("RAVN_CONFIG", "").strip()
     mimir_configured = mount is not None or _ravn_config_has_mimir(ravn_config)
-    # Engine-agnostic present-file / forge-describe / forge-icon commands (claude AND codex).
+    # Engine-agnostic present-file / open-url / forge-describe / forge-icon commands (claude
+    # AND codex).
     _install_present_file_shim(bin_dir)
+    _install_open_url_shim(bin_dir)
     _install_forge_describe_shim(bin_dir)
     _install_forge_icon_shim(bin_dir)
 

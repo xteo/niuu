@@ -35,6 +35,7 @@ from skuld.forge_mcp.skill import (
     materialize_claude_plugin,
     materialize_codex_skills_root,
 )
+from skuld.open_url import OPEN_URL_PATH
 from skuld.session_runtime import SessionRuntime
 from skuld.transports.mcp_config import (
     mcp_server_names,
@@ -46,6 +47,7 @@ from skuld.transports.session_tools import (
     BROKER_TOKEN_FILE_ENV,
     FORGE_DESCRIBE_URL_ENV,
     FORGE_ICON_URL_ENV,
+    OPEN_URL_URL_ENV,
     PRESENT_FILE_URL_ENV,
     SessionTools,
     capability_instructions,
@@ -172,6 +174,7 @@ class ForgeSessionMixin:
             runtime_dir=runtime.root,
             env={
                 PRESENT_FILE_URL_ENV: f"{self._loopback_base_url()}/api/present-file",
+                OPEN_URL_URL_ENV: f"{self._loopback_base_url()}{OPEN_URL_PATH}",
                 BROKER_TOKEN_FILE_ENV: str(runtime.token_file),
                 # forge-describe and forge-icon ride the Forge MCP loopback route, served
                 # only when enabled.

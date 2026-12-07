@@ -27,6 +27,7 @@ from skuld.session_runtime import write_private_file
 from skuld.transports.mcp_config import build_claude_mcp_payload
 
 PRESENT_FILE_URL_ENV = "FORGE_PRESENT_FILE_URL"
+OPEN_URL_URL_ENV = "FORGE_OPEN_URL_URL"
 FORGE_DESCRIBE_URL_ENV = "FORGE_DESCRIBE_URL"
 FORGE_ICON_URL_ENV = "FORGE_ICON_URL"
 BROKER_TOKEN_FILE_ENV = "FORGE_BROKER_TOKEN_FILE"
@@ -39,6 +40,13 @@ surfaces the file in the user's app as a tappable card that opens in the file pr
 must be under the session workspace or your home directory: write scratch files to ~/tmp/, not \
 /tmp, which is refused. Use it for finished deliverables the user would want to open — not for \
 routine tool output or intermediate files."""
+
+OPEN_URL_INSTRUCTION = """\
+OPEN A LINK: when the user must see or act on a web page themselves (a login or OAuth consent, a \
+dashboard, a review page), run `open-url <https-url> --reason "…"`. It asks their iPhone or Mac to \
+open it: a card they open with one tap. Add `--wait` when your next step depends on it (a login): \
+it blocks until they open (exit 0) or decline (3) it, or it expires (4). Never for pages you can \
+fetch yourself, and never put secrets in the URL or the reason."""
 
 FORGE_NOTIFY_INSTRUCTION = """\
 NOTIFICATIONS: the `{server}` MCP server's `notify` tool sends the user a notification about this \
@@ -72,8 +80,9 @@ the same. Never generate a new icon every turn."""
 
 
 def capability_instructions(*, forge_mcp_server: str | None) -> str:
-    """Capability text: present-file always; notify, descriptions and icon when the MCP is on."""
-    parts = [PRESENT_FILE_INSTRUCTION]
+    """Capability text: present-file and open-url always; notify, descriptions and icon when
+    the MCP is on."""
+    parts = [PRESENT_FILE_INSTRUCTION, OPEN_URL_INSTRUCTION]
     if forge_mcp_server:
         parts.append(FORGE_NOTIFY_INSTRUCTION.format(server=forge_mcp_server))
         parts.append(SESSION_DESCRIPTION_INSTRUCTION.format(server=forge_mcp_server))

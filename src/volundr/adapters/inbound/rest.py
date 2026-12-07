@@ -35,6 +35,7 @@ from niuu.domain.message_sender import (
     user_sender,
 )
 from niuu.domain.notifications import notification_visible_to
+from niuu.domain.open_url import OPEN_URL_REQUEST_ID_PATTERN
 from niuu.domain.presented_files import (
     PRESENTED_FILE_DURABLE_CACHE,
     PRESENTED_FILE_LIVE_CACHE,
@@ -193,6 +194,10 @@ from volundr.domain.services.permission_auto_approval import (
 from volundr.domain.services.session_participants import SessionParticipantService
 from volundr.domain.session_broker import (
     DEFAULT_OPENSHELL_INTERNAL_GATEWAY_URL,
+    OPEN_URL_FORWARD_STATUSES,
+    OPEN_URL_PASSTHROUGH_STATUSES,
+    OPEN_URL_ROUTE,
+    OPEN_URL_UNSUPPORTED_DETAIL,
     OPENSHELL_SERVICE_HOST_SUFFIX,
     PRESENTED_FILE_FORWARD_STATUSES,
     PRESENTED_FILE_ROUTE,
@@ -2450,6 +2455,8 @@ def create_router(
                 # LEX-2110: POST /sessions/{id}/files/resolve (alias: present_by_path)
                 "resolve_path": True,
                 "present_by_path": True,
+                # LEX-3033: POST /sessions/{id}/open-url/{request_id}/result
+                "open_url": True,
             },
             "notifications_enabled": notifications,
             "projects_enabled": project_service is not None,
@@ -4178,10 +4185,13 @@ def create_router(
         *path_segments: str,
         timeout: float = 30.0,
         forward_statuses: frozenset[int] = frozenset(),
+        passthrough_statuses: frozenset[int] = frozenset(),
         room_role: str | None = None,
     ) -> httpx.Response:
         """Call the session broker's ``/api/<path>``; an error answer becomes 502, except
-        the statuses in *forward_statuses*, which reach the caller with the broker's detail.
+        the statuses in *forward_statuses*, which reach the caller with the broker's detail,
+        and those in *passthrough_statuses*, whose response is returned for the caller to
+        relay whole (a structured error body).
 
         *room_role* is the caller's resolved room role, stamped for the broker's own role
         gate: Forge dials the broker on loopback, where a missing header reads as owner."""
@@ -4222,6 +4232,8 @@ def create_router(
                 response.raise_for_status()
                 return response
         except httpx.HTTPStatusError as e:
+            if e.response.status_code in passthrough_statuses:
+                return e.response
             if e.response.status_code in forward_statuses:
                 raise HTTPException(
                     status_code=e.response.status_code,
@@ -4382,6 +4394,52 @@ def create_router(
         if not isinstance(payload, dict):
             raise HTTPException(502, "session broker answered files/resolve with no record")
         return payload
+
+    @router.post("/sessions/{session_id}/open-url/{request_id}/result", tags=["Sessions"])
+    async def post_open_url_result(
+        request: Request,
+        session_id: UUID = Path(description="Unique session identifier"),
+        request_id: str = Path(
+            pattern=OPEN_URL_REQUEST_ID_PATTERN, description="open-url request id (ou_…)"
+        ),
+    ) -> Response:
+        """Record what the user's device did with a session's open-url card (LEX-3033).
+
+        Body ``{"outcome": "opened"|"declined", "device": "iphone"|"mac"|"ipad",
+        "device_name"?: str}``. The first result wins (200 with the request's state);
+        a later one answers 409 and an expired request 410, both with the state the
+        request kept, so the app can show "Opened on <device>". Unknown id 404, a bad
+        body 400 with a ``code``.
+        """
+        session = await forge.get_session(session_id)
+        if session is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"Session not found: {session_id}")
+        principal = await _optional_principal(request)
+        try:
+            # Acting on the session's card: the same authority as changing the session.
+            await forge.ensure_access(session, principal, "update")
+        except SessionAccessDeniedError as exc:
+            raise HTTPException(403, f"Access denied to session {session_id}") from exc
+        room_role = await _caller_room_role(request, session_id, session=session)
+        try:
+            response = await _proxy_session_api(
+                request,
+                session_id,
+                *OPEN_URL_ROUTE,
+                request_id,
+                "result",
+                forward_statuses=OPEN_URL_FORWARD_STATUSES,
+                passthrough_statuses=OPEN_URL_PASSTHROUGH_STATUSES,
+                room_role=room_role,
+            )
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_404_NOT_FOUND and exc.detail == ROUTE_NOT_FOUND:
+                raise HTTPException(
+                    status.HTTP_501_NOT_IMPLEMENTED,
+                    OPEN_URL_UNSUPPORTED_DETAIL,
+                ) from None
+            raise
+        return JSONResponse(response.json(), status_code=response.status_code)
 
     @router.post("/sessions/{session_id}/files/upload", tags=["Sessions"])
     async def upload_session_files(

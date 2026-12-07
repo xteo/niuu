@@ -26,6 +26,15 @@ PRESENTED_FILE_FORWARD_STATUSES = frozenset({403, 404, 410, 413})
 #: not decodable (422).
 SESSION_LINK_RESOLVE_ROUTE = ("files", "resolve")
 SESSION_LINK_RESOLVE_STATUSES = frozenset({403, 404, 413, 422})
+#: The broker's open-url routes (LEX-3033). A result's 400 (bad body, with a ``code``),
+#: 409 (already resolved) and 410 (expired) carry the request's state and reach the
+#: app whole; 404 (unknown request) reaches it with the broker's detail.
+OPEN_URL_ROUTE = ("open-url",)
+OPEN_URL_PASSTHROUGH_STATUSES = frozenset({400, 409, 410})
+OPEN_URL_FORWARD_STATUSES = frozenset({404})
+OPEN_URL_UNSUPPORTED_DETAIL = (
+    "this session's broker has no open-url routes; restart the session on a current Forge"
+)
 #: What a broker's HTTP framework answers for a route it does not have.
 ROUTE_NOT_FOUND = "Not Found"
 #: A broker older than LEX-2110 has no files/resolve: say so, distinct from a missing file.

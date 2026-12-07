@@ -486,3 +486,92 @@ def test_forge_icon_shim_reaches_forge_through_the_real_broker(broker, forge, tm
     missing = run(str(tmp_path / "workspace" / "absent.png"))
     assert missing.returncode == 1 and "no such file" in missing.stderr
     assert len(forge.icons) == 3
+
+
+def test_open_url_round_trips_through_the_real_broker(broker, forge, tmp_path) -> None:
+    """LEX-3033: the shim's --wait returns 0 once the app's result reaches the broker, and
+    the card, its attention notice and its result all land in Forge's durable log."""
+    import urllib.request
+
+    from skuld.transports.session_tools import BROKER_TOKEN_FILE_ENV, OPEN_URL_URL_ENV
+    from skuld.transports.tool_shims import ensure_codex_tool_shims
+
+    base = f"http://127.0.0.1:{broker['port']}/api/open-url"
+    bin_dir, env = ensure_codex_tool_shims(
+        str(tmp_path / "agent-ws"),
+        session_env={OPEN_URL_URL_ENV: base, BROKER_TOKEN_FILE_ENV: str(broker["token_file"])},
+    )
+    shim = subprocess.Popen(
+        [
+            str(bin_dir / "open-url"),
+            "https://example.com/cb?code=E2ESECRET#frag",
+            "--reason",
+            "LEX-3033 e2e",
+            "--wait",
+            "60",
+        ],
+        env={"PATH": "/usr/bin:/bin", **env},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    def logged_turns() -> list[dict[str, Any]]:
+        with forge.lock:
+            return [e["payload"]["turn"] for e in forge.logged if "turn" in e.get("payload", {})]
+
+    deadline = time.monotonic() + 30
+    card = None
+    while time.monotonic() < deadline and card is None:
+        card = next(
+            (
+                part
+                for turn in logged_turns()
+                for part in turn.get("parts", [])
+                if part.get("name") == "open_url"
+            ),
+            None,
+        )
+        time.sleep(0.1)
+    assert card is not None, "the open_url card never reached Forge's durable log"
+    request_id = card["id"]
+    assert card["input"]["url"] == "https://example.com/cb?code=E2ESECRET#frag"
+    assert card["input"]["session_name"] == "mcp-e2e"
+    notices = [found[1] for found in map(draft_from_log_payload, forge_payloads(forge)) if found]
+    assert any(
+        n.kind == "attention" and n.title == "mcp-e2e wants to open example.com" for n in notices
+    )
+
+    # Forge's proxy POSTs the app's result to the broker (owner role stamped).
+    result = urllib.request.Request(
+        f"{base}/{request_id}/result",
+        data=json.dumps({"outcome": "opened", "device": "mac", "device_name": "Mac mini"}).encode(),
+        headers={"content-type": "application/json", "x-niuu-room-role": "owner"},
+        method="POST",
+    )
+    with urllib.request.urlopen(result, timeout=10) as answer:
+        assert json.loads(answer.read())["status"] == "opened"
+
+    out, err = shim.communicate(timeout=60)
+    assert shim.returncode == 0, err
+    assert json.loads(out)["device"] == "mac"
+
+    deadline = time.monotonic() + 30
+    resolved: list[dict[str, Any]] = []
+    while time.monotonic() < deadline and not resolved:
+        resolved = [
+            json.loads(part["content"])
+            for turn in logged_turns()
+            for part in turn.get("parts", [])
+            if part.get("type") == "tool_result" and part.get("tool_use_id") == request_id
+        ]
+        time.sleep(0.1)
+    assert [r["status"] for r in resolved] == ["opened"]
+    broker_log = broker["log"].read_text()
+    assert request_id in broker_log
+    assert "E2ESECRET" not in broker_log and "frag" not in broker_log
+
+
+def forge_payloads(forge: FakeForge) -> list[dict[str, Any]]:
+    with forge.lock:
+        return [entry["payload"] for entry in forge.logged]

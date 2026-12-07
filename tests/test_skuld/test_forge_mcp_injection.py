@@ -25,6 +25,7 @@ from skuld.transports.session_tools import (
     BROKER_TOKEN_FILE_ENV,
     FORGE_DESCRIBE_URL_ENV,
     FORGE_ICON_URL_ENV,
+    OPEN_URL_URL_ENV,
     PRESENT_FILE_URL_ENV,
     claude_cli_args,
 )
@@ -90,11 +91,13 @@ class TestBrokerComposition:
         tools = kwargs["session_tools"]
         assert tools.env == {
             PRESENT_FILE_URL_ENV: "http://127.0.0.1:18765/api/present-file",
+            OPEN_URL_URL_ENV: "http://127.0.0.1:18765/api/open-url",
             BROKER_TOKEN_FILE_ENV: str(token_file),
             FORGE_DESCRIBE_URL_ENV: "http://127.0.0.1:18765/api/forge-mcp/tools/describe_session",
             FORGE_ICON_URL_ENV: "http://127.0.0.1:18765/api/forge-mcp/tools/set_session_icon",
         }
         assert "notify" in tools.instructions and "present-file" in tools.instructions
+        assert "open-url <https-url>" in tools.instructions
         # Agents are told to keep their session description current, both ways.
         assert "forge-describe --short" in tools.instructions
         assert "`describe_session`" in tools.instructions
