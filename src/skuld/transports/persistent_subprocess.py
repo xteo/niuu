@@ -42,8 +42,9 @@ import logging
 import os
 import uuid
 from collections import deque
+from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from niuu.adapters.cli.runtime import (
@@ -92,6 +93,13 @@ class _QueuedMessage:
     uuid: str
     msg_id: str | None = None
     request_id: str | None = None
+    # Set under the stdin lock once the line is on Claude's stdin: only a
+    # written message can be interrupted.
+    written: bool = False
+    # Set when the turn ended (its ``result``, a watchdog, or Claude exiting).
+    ended: asyncio.Event = field(default_factory=asyncio.Event)
+    # ``run_turn`` waits on this for the turn's own ``result``.
+    result: asyncio.Future | None = None
 
 
 def _format_answer_message(questions: list[dict[str, Any]], answers: object) -> str:
@@ -146,6 +154,7 @@ class PersistentSubprocessTransport(CLITransport):
         replay_user_messages: bool = False,
         queued_delivery: bool = False,
         control_timeout_s: float = 30.0,
+        interrupt_result_timeout_s: float = 30.0,
     ) -> None:
         super().__init__()
         self._model_gateway_url = model_gateway_url
@@ -199,6 +208,10 @@ class PersistentSubprocessTransport(CLITransport):
         self._replay_user_messages = replay_user_messages
         self._queued_delivery = queued_delivery
         self._control_timeout_s = control_timeout_s
+        self._interrupt_result_timeout_s = interrupt_result_timeout_s
+        # Interrupts Claude acknowledged without ending the turn (watchdog hits).
+        self.interrupt_watchdog_hits = 0
+        self._watchdogs: set[asyncio.Task[None]] = set()
         # Queued delivery (LEX-3002): accepted messages wait here until the CLI
         # is between turns; ``_in_turn`` is the one written and not yet ended by
         # a ``result``. ``_accepted_msg_ids`` makes acceptance idempotent per
@@ -273,6 +286,8 @@ class PersistentSubprocessTransport(CLITransport):
         # Nothing queued may reach a stopping process; what was accepted and
         # not finished is reported, never dropped quietly.
         await self._cancel_writer()
+        for task in list(self._watchdogs):
+            task.cancel()
         await self._abandon_turns("the session stopped")
         # Closing stdin signals "no more input" — Claude finishes any
         # in-flight turn (if any) and exits cleanly.
@@ -330,8 +345,27 @@ class PersistentSubprocessTransport(CLITransport):
             finally:
                 self._turn_done = None
 
+    async def run_turn(self, content: str) -> dict | None:
+        """Run one message as its own turn and return that turn's ``result``.
+
+        For callers that need the answer itself (Chronicle's stop summary): with
+        queued delivery ``send_message`` returns on acceptance, so ``last_result``
+        may still be the previous turn's. Raises when the turn does not finish.
+        """
+        if not self._queued_delivery:
+            await self.send_message(content)
+            return self._last_result
+        result: asyncio.Future = asyncio.get_running_loop().create_future()
+        await self._accept_message(content, msg_id=None, request_id=None, result=result)
+        return await result
+
     async def _accept_message(
-        self, content: str, *, msg_id: str | None, request_id: str | None
+        self,
+        content: str,
+        *,
+        msg_id: str | None,
+        request_id: str | None,
+        result: asyncio.Future | None = None,
     ) -> None:
         """Queued delivery: accept a message once and return without waiting.
 
@@ -359,6 +393,7 @@ class PersistentSubprocessTransport(CLITransport):
                     uuid=str(uuid.uuid4()),
                     msg_id=msg_id,
                     request_id=request_id,
+                    result=result,
                 )
             )
             self._queue_wakeup.set()
@@ -372,21 +407,29 @@ class PersistentSubprocessTransport(CLITransport):
                 item = self._queue.popleft()
                 self._in_turn = item
                 try:
-                    await self._write_user_message(item.content, message_uuid=item.uuid)
+                    await self._write_user_message(
+                        item.content, message_uuid=item.uuid, after_write=item
+                    )
                 except Exception as exc:
-                    self._in_turn = None
+                    if self._in_turn is item:
+                        self._in_turn = None
                     logger.error(
                         "PersistentSubprocessTransport: writing message %s failed: %s",
                         item.msg_id or item.uuid,
                         exc,
                     )
-                    await self._emit_undelivered([item], f"writing it to Claude failed: {exc}")
+                    await self._finish_undelivered([item], f"writing it to Claude failed: {exc}")
                     continue
                 logger.info(
                     "PersistentSubprocessTransport: wrote message %s (%d queued)",
                     item.msg_id or item.uuid,
                     len(self._queue),
                 )
+                if not self._replay_user_messages:
+                    # Without the CLI's echo, the write is the turn start: the
+                    # transport writes only between turns, so Claude takes the
+                    # line at once.
+                    await self._emit_consumed(item)
 
     async def _cancel_writer(self) -> None:
         task, self._writer_task = self._writer_task, None
@@ -410,9 +453,17 @@ class PersistentSubprocessTransport(CLITransport):
         queued = list(self._queue)
         self._queue.clear()
         if running is not None:
-            await self._emit_undelivered([running], f"its turn did not finish: {reason}")
+            await self._finish_undelivered([running], f"its turn did not finish: {reason}")
         if queued:
-            await self._emit_undelivered(queued, f"it was never run: {reason}")
+            await self._finish_undelivered(queued, f"it was never run: {reason}")
+
+    async def _finish_undelivered(self, items: list[_QueuedMessage], why: str) -> None:
+        """End these messages as not completed: report them, and fail their waiters."""
+        for item in items:
+            item.ended.set()
+            if item.result is not None and not item.result.done():
+                item.result.set_exception(RuntimeError(f"the message was not completed: {why}"))
+        await self._emit_undelivered(items, why)
 
     async def _emit_undelivered(self, items: list[_QueuedMessage], why: str) -> None:
         messages = [
@@ -426,7 +477,7 @@ class PersistentSubprocessTransport(CLITransport):
             why,
             messages,
         )
-        await self._emit(
+        await self._safe_emit(
             {
                 "type": "error",
                 "code": "message_not_completed",
@@ -435,27 +486,148 @@ class PersistentSubprocessTransport(CLITransport):
             }
         )
 
-    async def interrupt(self) -> None:
+    async def _safe_emit(self, event: dict[str, Any]) -> None:
+        """Emit an event the transport's own state does not depend on.
+
+        The reader and the writer must outlive a failing event callback: a dead
+        reader would leave a live process whose turns never end. The failure is
+        logged at error with the event type.
+        """
+        try:
+            await self._emit(event)
+        except Exception:
+            logger.error(
+                "PersistentSubprocessTransport: on_event handler raised for %s %s",
+                event.get("type"),
+                event.get("code") or event.get("msg_id") or "",
+                exc_info=True,
+            )
+
+    async def _emit_consumed(self, item: _QueuedMessage) -> None:
+        """``user_consumed`` for a message: its turn started (once per message)."""
+        if self._consumed_uuid == item.uuid:
+            return
+        self._consumed_uuid = item.uuid
+        if not item.msg_id:
+            return
+        event: dict[str, Any] = {
+            "type": "user_consumed",
+            "event_type": "claude.user.replayed",
+            "msg_id": item.msg_id,
+        }
+        if item.request_id:
+            event["request_id"] = item.request_id
+        await self._safe_emit(event)
+
+    async def interrupt(self, msg_id: str | None = None, request_id: str | None = None) -> None:
         """Cancel the running turn with a stdio ``control_request`` (``interrupt``).
 
         The CLI ends the turn with a ``result`` (``error_during_execution``),
         which releases the next queued message. Nothing to interrupt without a
         process. Raises when the CLI refuses or does not answer in time.
+
+        With queued delivery the interrupt names its turn: ``msg_id`` and/or
+        ``request_id`` must match the message whose turn is running when the
+        request is written (checked under the stdin lock, so the next message
+        cannot slip in between). An interrupt whose turn already ended, or that
+        arrives between turns, is not written and is reported as
+        ``interrupt_ignored``: it must never cancel the next job. If Claude
+        acknowledges it but sends no ``result`` within
+        ``interrupt_result_timeout_s``, the turn is ended and reported.
         """
         if not self.is_alive:
             return
-        await self._send_control_request({"subtype": "interrupt"})
+        if not self._queued_delivery:
+            await self._send_control_request({"subtype": "interrupt"})
+            return
+        target: _QueuedMessage | None = None
 
-    async def _send_control_request(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Write one ``control_request`` and wait for its ``control_response``."""
+        def running_target() -> bool:
+            nonlocal target
+            item = self._in_turn
+            if item is None or not item.written:
+                return False
+            if msg_id and item.msg_id != msg_id:
+                return False
+            if request_id and item.request_id != request_id:
+                return False
+            target = item
+            return True
+
+        response = await self._send_control_request(
+            {"subtype": "interrupt"}, precondition=running_target
+        )
+        if response is None or target is None:
+            logger.info(
+                "PersistentSubprocessTransport: interrupt for %s not sent: its turn is not running",
+                msg_id or request_id or "the running turn",
+            )
+            event: dict[str, Any] = {
+                "type": "interrupt_ignored",
+                "reason": "the turn it names is not running",
+            }
+            if msg_id:
+                event["msg_id"] = msg_id
+            if request_id:
+                event["request_id"] = request_id
+            await self._safe_emit(event)
+            return
+        task = asyncio.create_task(
+            self._watch_interrupted_turn(target), name="claude-interrupt-watchdog"
+        )
+        self._watchdogs.add(task)
+        task.add_done_callback(self._watchdogs.discard)
+
+    async def _watch_interrupted_turn(self, item: _QueuedMessage) -> None:
+        """End an interrupted turn whose ``result`` never comes (and say so).
+
+        Claude is then in an unknown state: a late ``result`` would be read as
+        the end of the next message's turn. So the process is replaced (with
+        ``--resume``) before the queue moves on; the old one is never read again.
+        """
+        with suppress(TimeoutError):
+            await asyncio.wait_for(item.ended.wait(), timeout=self._interrupt_result_timeout_s)
+            return
+        if self._in_turn is not item:
+            return
+        self.interrupt_watchdog_hits += 1
+        self._in_turn = None
+        self._consumed_uuid = None
+        await self._finish_undelivered(
+            [item],
+            "Claude acknowledged the interrupt but sent no result within "
+            f"claude_stream.interrupt_result_timeout_s={self._interrupt_result_timeout_s}; "
+            "the turn was ended without it and Claude restarted with --resume (raise the "
+            "knob if the CLI is slow)",
+        )
+        async with self._send_lock:
+            old, self._process = self._process, None
+            if old is not None:
+                await _stop_process(old)
+            await self._spawn()
+
+    async def _send_control_request(
+        self,
+        request: dict[str, Any],
+        *,
+        precondition: Callable[[], bool] | None = None,
+    ) -> dict[str, Any] | None:
+        """Write one ``control_request`` and wait for its ``control_response``.
+
+        With ``precondition``, the request is written only if it holds under the
+        stdin lock; ``None`` means it did not and nothing was written.
+        """
         self._control_seq += 1
         req_id = f"req_{self._control_seq}_{os.urandom(4).hex()}"
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending_control[req_id] = fut
         try:
-            await self._write_stdin(
-                {"type": "control_request", "request_id": req_id, "request": request}
+            written = await self._write_stdin(
+                {"type": "control_request", "request_id": req_id, "request": request},
+                precondition=precondition,
             )
+            if not written:
+                return None
             try:
                 return await asyncio.wait_for(fut, timeout=self._control_timeout_s)
             except TimeoutError as exc:
@@ -569,6 +741,13 @@ class PersistentSubprocessTransport(CLITransport):
         return cmd
 
     async def _spawn(self) -> None:
+        if self._queued_delivery and self._in_turn is not None:
+            # The previous process died in a turn and its reader has not cleaned
+            # up yet (it may still be in a callback). That turn is over; the
+            # queue is kept for the new process.
+            running, self._in_turn = self._in_turn, None
+            self._consumed_uuid = None
+            await self._finish_undelivered([running], "its turn did not finish: Claude exited")
         self._reader_error = None
         self._required_mcp_ready = not self._read_only_mcp_only
         cmd = self._build_command()
@@ -608,7 +787,7 @@ class PersistentSubprocessTransport(CLITransport):
             name="claude-stderr-drain",
         )
         self._reader_task = asyncio.create_task(
-            self._read_stdout_loop(),
+            self._read_stdout_loop(process),
             name="claude-stdout-reader",
         )
         if self._queued_delivery:
@@ -617,6 +796,9 @@ class PersistentSubprocessTransport(CLITransport):
                 self._writer_loop(),
                 name="claude-stdin-writer",
             )
+            if self._queue:
+                # Messages kept across a respawn go to the new process.
+                self._queue_wakeup.set()
         # Read-only mode never routes permissions over stdio, so it has no
         # control-protocol peer to register (interrupt works without it).
         if self._ask_user_question_enabled and not self._read_only_mcp_only:
@@ -625,10 +807,23 @@ class PersistentSubprocessTransport(CLITransport):
             # auto-handling them).
             await self._send_initialize()
 
-    async def _write_stdin(self, payload: dict[str, Any]) -> None:
+    async def _write_stdin(
+        self,
+        payload: dict[str, Any],
+        *,
+        precondition: Callable[[], bool] | None = None,
+        after_write: _QueuedMessage | None = None,
+    ) -> bool:
         """Serialize one JSON line to the CLI's stdin. Locked so concurrent
-        writers (turn messages + control responses) never interleave bytes."""
+        writers (turn messages + control responses) never interleave bytes.
+
+        ``precondition`` is checked under the lock (``False``: nothing written);
+        ``after_write`` is the queued message this line carries, marked written
+        before the lock is released.
+        """
         async with self._stdin_lock:
+            if precondition is not None and not precondition():
+                return False
             proc = self._process
             if proc is None or proc.stdin is None or proc.stdin.is_closing():
                 raise RuntimeError("Claude stdin not available")
@@ -637,13 +832,22 @@ class PersistentSubprocessTransport(CLITransport):
                 await proc.stdin.drain()
             except Exception as exc:
                 raise RuntimeError(f"Failed to write to Claude stdin: {exc}") from exc
+            if after_write is not None:
+                after_write.written = True
+            return True
 
-    async def _write_user_message(self, content: str, *, message_uuid: str | None = None) -> None:
+    async def _write_user_message(
+        self,
+        content: str,
+        *,
+        message_uuid: str | None = None,
+        after_write: _QueuedMessage | None = None,
+    ) -> None:
         payload: dict[str, Any] = {"type": "user", "message": {"role": "user", "content": content}}
         if message_uuid:
             # The CLI keeps this uuid on the --replay-user-messages echo.
             payload["uuid"] = message_uuid
-        await self._write_stdin(payload)
+        await self._write_stdin(payload, after_write=after_write)
 
     # ---- Permission control protocol (stream-json) -------------------------
 
@@ -791,7 +995,11 @@ class PersistentSubprocessTransport(CLITransport):
             return
 
         if subtype == "interrupt":
-            await self.interrupt()
+            # The broker passes the target turn's ids from the client's frame.
+            await self.interrupt(
+                msg_id=str(kwargs.get("msg_id") or "") or None,
+                request_id=str(kwargs.get("request_id") or "") or None,
+            )
             return
 
         if subtype == "slash_command":
@@ -806,8 +1014,8 @@ class PersistentSubprocessTransport(CLITransport):
                 name="claude-slash-command",
             )
 
-    async def _read_stdout_loop(self) -> None:
-        """Demultiplex Claude's stdout JSON stream.
+    async def _read_stdout_loop(self, proc: asyncio.subprocess.Process) -> None:
+        """Demultiplex one Claude process's stdout JSON stream.
 
         Three things happen per line:
           - ``system``/``init`` events carry ``session_id``; capture for
@@ -817,14 +1025,18 @@ class PersistentSubprocessTransport(CLITransport):
             emits — broker code path is unchanged).
           - ``result`` events mark the end of a turn — wake the
             ``send_message`` caller blocked on ``self._turn_done``.
+
+        The reader belongs to ``proc``: once Claude was respawned it stops, and
+        its cleanup never touches the new process's turn or queue. A reader
+        that crashes stops its process, so a send respawns Claude instead of
+        writing to a process nobody reads.
         """
-        proc = self._process
-        if proc is None or proc.stdout is None:
+        if proc.stdout is None:
             return
         try:
-            while True:
+            while self._process is proc:
                 raw = await proc.stdout.readline()
-                if not raw:
+                if not raw or self._process is not proc:
                     break
                 text = raw.decode("utf-8", errors="replace").strip()
                 if not text:
@@ -868,6 +1080,7 @@ class PersistentSubprocessTransport(CLITransport):
                     await self._handle_replay(data)
                     continue
                 event = _filter_event(data)
+                ended = await self._start_turn_end(event) if mtype == "result" else None
                 if event is not None:
                     try:
                         await self._emit(event)
@@ -877,39 +1090,74 @@ class PersistentSubprocessTransport(CLITransport):
                             event.get("type"),
                             exc_info=True,
                         )
-                if data.get("type") == "result":
+                if mtype == "result":
                     self._last_result = data
                     if self._turn_done is not None:
                         self._turn_done.set()
-                    self._end_turn()
+                    self._finish_turn_end(ended, data)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._reader_error = exc
-            if self._read_only_mcp_only:
-                await _stop_process(proc)
-            logger.warning(
-                "PersistentSubprocessTransport reader loop crashed",
+            if self._process is proc:
+                self._reader_error = exc
+            logger.error(
+                "PersistentSubprocessTransport reader loop crashed; stopping Claude",
                 exc_info=True,
             )
+            await _stop_process(proc)
         finally:
-            if not self._required_mcp_ready and self._reader_error is None:
-                self._reader_error = RuntimeError(
-                    "Claude did not report required MCP server startup status"
-                )
-            # Process exited unexpectedly — unblock any send_message
-            # waiter so it returns instead of hanging forever.
-            if self._turn_done is not None:
-                self._turn_done.set()
-            if self._in_turn is not None or self._queue:
-                await self._abandon_turns("Claude exited")
+            if self._process is proc:
+                await self._reader_cleanup()
 
-    def _end_turn(self) -> None:
-        """A ``result`` ended the running turn: release the next queued message."""
+    async def _reader_cleanup(self) -> None:
+        """The current process's stdout ended: unblock waiters, report its turns."""
+        if not self._required_mcp_ready and self._reader_error is None:
+            self._reader_error = RuntimeError(
+                "Claude did not report required MCP server startup status"
+            )
+        # Process exited unexpectedly — unblock any send_message
+        # waiter so it returns instead of hanging forever.
+        if self._turn_done is not None:
+            self._turn_done.set()
+        if self._in_turn is not None or self._queue:
+            await self._abandon_turns("Claude exited")
+
+    async def _start_turn_end(self, event: dict | None) -> _QueuedMessage | None:
+        """A ``result`` arrived: detach its message and name it on the frame.
+
+        Detached before the frame is emitted, so neither a respawn nor Claude
+        exiting while the callback runs can report a finished turn as unfinished.
+        A turn whose echo never came gets its ``user_consumed`` now, before its
+        ``result``.
+        """
+        if not self._queued_delivery:
+            return None
+        item, self._in_turn = self._in_turn, None
+        if item is None:
+            return None
+        if self._consumed_uuid != item.uuid:
+            if self._replay_user_messages:
+                logger.warning(
+                    "PersistentSubprocessTransport: no echo for message %s before its result",
+                    item.msg_id or item.uuid,
+                )
+            await self._emit_consumed(item)
+        self._consumed_uuid = None
+        if event is not None:
+            if item.msg_id:
+                event["msg_id"] = item.msg_id
+            if item.request_id:
+                event["request_id"] = item.request_id
+        return item
+
+    def _finish_turn_end(self, item: _QueuedMessage | None, data: dict) -> None:
+        """The ``result`` was handed on: resolve its waiter, release the next message."""
         if not self._queued_delivery:
             return
-        self._in_turn = None
-        self._consumed_uuid = None
+        if item is not None:
+            item.ended.set()
+            if item.result is not None and not item.result.done():
+                item.result.set_result(data)
         self._queue_wakeup.set()
 
     async def _handle_replay(self, data: dict[str, Any]) -> None:
@@ -930,16 +1178,4 @@ class PersistentSubprocessTransport(CLITransport):
                 echoed,
             )
             return
-        if self._consumed_uuid == echoed:
-            return
-        self._consumed_uuid = echoed
-        if not item.msg_id:
-            return
-        event: dict[str, Any] = {
-            "type": "user_consumed",
-            "event_type": "claude.user.replayed",
-            "msg_id": item.msg_id,
-        }
-        if item.request_id:
-            event["request_id"] = item.request_id
-        await self._emit(event)
+        await self._emit_consumed(item)

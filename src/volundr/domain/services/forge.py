@@ -9,7 +9,6 @@ from niuu.forge_mcp.credentials import normalize_grants
 from volundr.domain.services.forge_session_launch import FORGE_MCP_KEY, GRANTS_KEY
 from volundr.domain.session_broker import broker_base_url
 from volundr.domain.session_icons import SessionIconImages
-from volundr.domain.voice_runner import requested_launch_spec
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -138,7 +137,7 @@ class ForgeService:
         principal: Principal | None = None,
     ) -> Session:
         # Refuse a launch spec Forge cannot give before any session row exists.
-        requested_launch_spec(data.workload_config)
+        self._session_service.validate_launch_spec(data.workload_config, data.launch_spec)
         # Refuse an escalating create before a dispatch claim or session row exists.
         coordination = getattr(data, "coordination", None)
         forge_mcp = getattr(data, "forge_mcp", None)
@@ -147,6 +146,7 @@ class ForgeService:
             tuple(forge_mcp.grants) if forge_mcp is not None else (),
             launch_spec=data.launch_spec,
             role=coordination.role if coordination is not None else None,
+            workload_config=data.workload_config,
         )
         if coordination is not None:
             if self._project_service is None:

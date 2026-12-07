@@ -11,6 +11,9 @@ DONE note):
   ``initialize`` needed) and ends the turn with a ``result`` of subtype
   ``error_during_execution``.
 
+With ``FAKE_CLAUDE_SILENT_INTERRUPT=1`` it acknowledges an interrupt and ends the
+turn without any ``result`` (a CLI that drops it; LEX-3002 r1 M2).
+
 Message scripts: ``TOOL <seconds> ...`` calls a sleeping tool for that long,
 anything else answers at once. Every stdin line is appended to
 ``$FAKE_CLAUDE_LOG_DIR/stdin.jsonl`` with its arrival time, and the argv and a
@@ -45,6 +48,7 @@ def text_of(message: dict) -> str:
 class FakeClaude:
     def __init__(self, argv: list[str]) -> None:
         self.replay = "--replay-user-messages" in argv
+        self.silent_interrupt = os.environ.get("FAKE_CLAUDE_SILENT_INTERRUPT") == "1"
         self.pending: deque[dict] = deque()
         self.turn: asyncio.Task | None = None
         self.mcp_servers: list[str] = []
@@ -121,7 +125,8 @@ class FakeClaude:
             )
             emit({"type": "result", "subtype": "success", "is_error": False, "result": answer})
         except asyncio.CancelledError:
-            emit({"type": "result", "subtype": "error_during_execution", "is_error": True})
+            if not self.silent_interrupt:
+                emit({"type": "result", "subtype": "error_during_execution", "is_error": True})
         finally:
             self.turn = None
             self.start_turn()

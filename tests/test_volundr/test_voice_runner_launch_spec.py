@@ -13,13 +13,16 @@ from pathlib import Path
 
 import pytest
 
+from niuu.domain.models import Principal
 from niuu.domain.services.token_scope import (
     FORGE_NOTIFY_SCOPE,
     FORGE_SESSION_MESSAGE_SCOPE,
     FORGE_SESSION_READ_SCOPE,
+    FORGE_SESSION_TOKEN_USE,
 )
 from niuu.forge_mcp.models import ForgeMcpGrant
 from skuld.config import SkuldSettings
+from tests.conftest import MockPodManager
 from tests.support.forge_session import PREFIX, build_forge_app
 from volundr.adapters.outbound.contributors.session_def import SessionDefinitionContributor
 from volundr.adapters.outbound.contributors.voice_runner import (
@@ -27,10 +30,12 @@ from volundr.adapters.outbound.contributors.voice_runner import (
     voice_runner_defaults,
 )
 from volundr.adapters.outbound.local_process import LocalProcessPodManager
-from volundr.config import Settings, VoiceRunnerLaunchConfig
+from volundr.config import SessionContributorConfig, Settings, VoiceRunnerLaunchConfig
 from volundr.domain.models import Session, SessionSpec, SessionStatus
 from volundr.domain.ports import SessionContext, SessionContribution
+from volundr.domain.services.forge_session_launch import ForgeMcpGrantEscalationError
 from volundr.domain.voice_runner import (
+    InvalidLaunchSpecError,
     requested_launch_spec,
     resolve_voice_runner,
 )
@@ -253,3 +258,114 @@ class TestCreateRequest:
         stored = next(iter(forge.sessions._sessions.values()))
         assert stored.workload_config["launch_spec"] == "voiceRunner"
         assert stored.workload_config["forge_mcp"]["grants"] == ["message"]
+
+
+# ---- LEX-3002 review round 1 ------------------------------------------------
+
+
+class TestReviewRound1:
+    def test_voice_runner_is_refused_on_a_backend_that_drops_its_restrictions(self) -> None:
+        """H2: a pod manager that does not carry claudeStream would launch a full-tool agent."""
+        forge = build_forge_app(
+            voice_runner_grants=[ForgeMcpGrant.MESSAGE], pod_manager=MockPodManager()
+        )
+        response = forge.client.post(
+            f"{PREFIX}/sessions",
+            json={"name": "runner", "workload_config": dict(S1_WORKLOAD_CONFIG)},
+        )
+        assert response.status_code == 422, response.text
+        assert "needs the local process runtime" in response.json()["detail"]
+        assert forge.sessions._sessions == {}
+
+    async def test_a_stored_voice_runner_does_not_start_on_such_a_backend(self) -> None:
+        """H2: a restart on a backend that cannot carry it fails before the launch."""
+        forge = build_forge_app(
+            voice_runner_grants=[ForgeMcpGrant.MESSAGE], pod_manager=MockPodManager()
+        )
+        session = await forge.session()
+        with pytest.raises(InvalidLaunchSpecError, match="needs the local process runtime"):
+            await forge.session_service.start_session(
+                session.id, workload_config=dict(S1_WORKLOAD_CONFIG)
+            )
+        assert forge.pod_manager.start_calls == []
+
+    def test_only_the_local_process_manager_carries_the_stream_spec(self) -> None:
+        assert LocalProcessPodManager.carries_claude_stream.fget(None) is True
+        assert MockPodManager().carries_claude_stream is False
+
+    def test_voice_runner_as_the_registry_launch_spec_is_refused(self) -> None:
+        """L1: the top-level launch_spec would start an ordinary full-tool session."""
+        forge = build_forge_app(voice_runner_grants=[ForgeMcpGrant.MESSAGE])
+        response = forge.client.post(
+            f"{PREFIX}/sessions", json={"name": "runner", "launch_spec": "voiceRunner"}
+        )
+        assert response.status_code == 422, response.text
+        assert "workload_config.launch_spec" in response.json()["detail"]
+        assert forge.sessions._sessions == {}
+
+    @pytest.mark.parametrize(
+        "launch_spec",
+        [
+            {"name": "voiceRunner", "allowed_mcp_tools": ["mcp__x__*", ""]},
+            {"name": "voiceRunner", "mcp_config_file": "/etc/passwd"},
+            {"name": "voiceRunner", "mcp_config_file": "../other/lexi-runner.mcp.json"},
+            {"name": "voiceRunner", "mcp_config_file": "~/lexi-runner.mcp.json"},
+        ],
+    )
+    def test_bad_overrides_are_refused_before_a_session_exists(self, launch_spec) -> None:
+        """L2: overrides are checked at create (and the config file stays in the workspace)."""
+        forge = build_forge_app(voice_runner_grants=[ForgeMcpGrant.MESSAGE])
+        response = forge.client.post(
+            f"{PREFIX}/sessions",
+            json={"name": "runner", "workload_config": {"launch_spec": launch_spec}},
+        )
+        assert response.status_code == 422, response.text
+        assert forge.sessions._sessions == {}
+
+    def test_a_session_caller_without_message_cannot_create_a_runner(self) -> None:
+        """L2: the create-time grant check counts the voiceRunner's message grant."""
+        forge = build_forge_app(voice_runner_grants=[ForgeMcpGrant.MESSAGE])
+        caller = Principal(
+            user_id="owner-1",
+            email="",
+            tenant_id="tenant-1",
+            roles=[],
+            token_use=FORGE_SESSION_TOKEN_USE,
+            scopes=(FORGE_NOTIFY_SCOPE, FORGE_SESSION_READ_SCOPE),
+        )
+        with pytest.raises(ForgeMcpGrantEscalationError):
+            forge.session_service.check_forge_mcp_grants(
+                caller, (), launch_spec=None, workload_config=dict(S1_WORKLOAD_CONFIG)
+            )
+        forge.session_service.check_forge_mcp_grants(
+            caller, (), launch_spec=None, workload_config={"reasoningEffort": "high"}
+        )
+
+    def test_the_config_file_default_must_stay_in_the_workspace(self) -> None:
+        with pytest.raises(ValueError, match="inside the session workspace"):
+            VoiceRunnerLaunchConfig(mcp_config_file="/srv/lexi-runner.mcp.json")
+
+    async def test_yaml_kwargs_configure_the_contributor(self) -> None:
+        """M7: session_contributors kwargs arrive as plain mappings."""
+        settings = Settings(
+            session_contributors=[
+                SessionContributorConfig(
+                    adapter="volundr.adapters.outbound.contributors.voice_runner."
+                    "VoiceRunnerContributor",
+                    kwargs={
+                        "voice_runner": {
+                            "fallback_model": "claude-haiku-5-5",
+                            "reasoning_effort": "low",
+                        }
+                    },
+                )
+            ]
+        )
+        (contributor,) = [c for c in _create_contributors(settings) if c.name == "voice_runner"]
+        contribution = await contributor.contribute(
+            _session(), SessionContext(workload_config={"launch_spec": "voiceRunner"})
+        )
+        assert contribution.values["broker"]["claudeStream"]["fallback_model"] == (
+            "claude-haiku-5-5"
+        )
+        assert contribution.values["session"] == {"reasoningEffort": "low"}

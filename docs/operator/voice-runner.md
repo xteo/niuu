@@ -20,9 +20,20 @@ Every other session launches as before.
 ```
 
 `launch_spec` may also be an object, `{"name": "voiceRunner", "allowed_mcp_tools":
-[...], "mcp_config_file": "..."}`. Any other name or key is refused with 422 before
-a session exists. The key lives in `workload_config`, so every restart launches the
-session the same way.
+[...], "mcp_config_file": "..."}`. The key lives in `workload_config`, so every
+restart launches the session the same way.
+
+Refused with 422 before a session exists:
+
+- any other name or key, an empty tool rule, or an `mcp_config_file` outside the
+  workspace (absolute, `~`, or with `..`);
+- `voiceRunner` as the top-level `launch_spec` (that field names a launch-spec
+  registry entry; it would start an ordinary full-tool session);
+- `voiceRunner` on a Forge whose pod manager cannot hand the broker its
+  `claudeStream` values (only the local process manager can; Kubernetes, Helm,
+  Flux and OpenShell would start an unrestricted agent). A stored voiceRunner
+  session fails to start there for the same reason;
+- a caller holding a session credential without the `message` grant (403).
 
 ## What the session gets
 
@@ -31,8 +42,8 @@ session the same way.
 | Transport | `voice_runner.transport_adapter` | `skuld.transports.persistent_subprocess.PersistentSubprocessTransport` |
 | Built-in tools | always | none: `--tools "" --strict-mcp-config --permission-mode dontAsk`, and `ENABLE_TOOL_SEARCH=false` (ToolSearch is gone, so deferred MCP tools would be unreachable) |
 | Tool allowlist | request, else `voice_runner.allowed_mcp_tools` | `mcp__lexi_runner__*`, `mcp__forge__send_message` |
-| MCP servers | the file `voice_runner.mcp_config_file` in the workspace, plus Forge's own MCP | `lexi-runner.mcp.json`; a missing or empty file fails the start |
-| Setting sources | `voice_runner.setting_sources` | `project,local` (no user CLAUDE.md, hooks or MCP) |
+| MCP servers | the file `voice_runner.mcp_config_file` in the workspace, plus Forge's own MCP, and nothing else (node `mcp_servers` are left out) | `lexi-runner.mcp.json`; a missing or empty file, or a server field Skuld does not carry over (`headersHelper`, `oauth`), fails the start |
+| Setting sources | `voice_runner.setting_sources` | `project,local` (no user CLAUDE.md, hooks or MCP; the workspace's own project and local settings, hooks included, still apply) |
 | Fallback model | `voice_runner.fallback_model` | `claude-sonnet-5-5` |
 | Effort | request `reasoningEffort`, else `voice_runner.reasoning_effort` | `medium` (`--effort`) |
 | Message echo | `voice_runner.replay_user_messages` | on (`--replay-user-messages`) |
@@ -40,7 +51,8 @@ session the same way.
 
 The broker receives these as `SKULD__TRANSPORT_ADAPTER` and `SKULD__CLAUDE_STREAM`
 (`claude_stream.*` in Skuld's config). Only the local process pod manager passes
-`claude_stream` today, which is where the runner lives.
+`claude_stream` today, which is where the runner lives; Forge refuses voiceRunner
+on any other.
 
 ## Delivery contract
 
@@ -54,16 +66,38 @@ Every broker-driven PersistentSubprocess session uses queued delivery:
   Claude folds a line written during a running turn into that turn, so a message
   that arrives mid-turn (another session messaging the runner) waits and runs as
   its own turn.
-- With the echo on, each turn starts with `user_consumed` carrying the message's
-  `msg_id` and `request_id`, before any output of that turn.
-- A message accepted but never finished (Claude exited, the session stopped) is
-  reported as an `error` frame, `code: message_not_completed`, with the ids.
+- Each turn starts with `user_consumed` carrying the message's `msg_id` and
+  `request_id`, before any output of that turn: from the echo when it is on, else
+  when the message is written (the transport writes only between turns). If an
+  echo never comes, `user_consumed` is sent just before the turn's `result`. The
+  broker marks a message active from that frame only, never from an earlier
+  turn's output.
+- Every `result` carries the `msg_id` and `request_id` of the message whose turn it
+  ended.
+- A message accepted but never finished (Claude exited, the session stopped, an
+  interrupt without a result) is reported as an `error` frame,
+  `code: message_not_completed`, with the ids.
+- If Claude exits and a send respawns it, messages accepted for the new process
+  run there; only the turn that was running when Claude died is reported.
+- Chronicle's stop summary (`chronicle_on_stop_enabled`) waits for the summary
+  turn's own `result`.
 
 ## Interrupt
 
-Send `{"type": "interrupt"}` on the session's WebSocket (`chat_endpoint`) as the
-session owner. The transport writes a stdio `control_request` (subtype
-`interrupt`); Claude needs no `initialize` for it and ends the turn with a `result`
-of subtype `error_during_execution`, which releases the next queued message.
+Send `{"type": "interrupt", "target_request_id": "<the job's request_id>"}` (or
+`target_msg_id`) on the session's WebSocket (`chat_endpoint`) as the session owner.
+The transport writes a stdio `control_request` (subtype `interrupt`) only if that
+message's turn is running at that moment (checked under the stdin lock, so the
+next queued message can never be the one cancelled). Otherwise nothing is written
+and an `interrupt_ignored` frame names the target. Without a target the running
+turn is interrupted, and an interrupt between turns is ignored the same way.
+
+Claude needs no `initialize` for it and ends the turn with a `result` of subtype
+`error_during_execution`, which releases the next queued message. If Claude
+acknowledges the interrupt but sends no `result` within
+`claude_stream.interrupt_result_timeout_s` (30 s), the turn is ended, its message
+is reported as `message_not_completed` naming the knob, the hit is counted
+(`interrupt_watchdog_hits` on the transport), and Claude is restarted with
+`--resume` (so a late `result` cannot end the next turn) before the queue moves on.
 Capabilities (the first `capabilities` frame, or `GET /api/capabilities` on the
 broker) say `interrupt: true` and `queued_turns: true`.

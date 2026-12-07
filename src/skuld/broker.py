@@ -3856,7 +3856,17 @@ class Broker(
             caps = getattr(self._transport, "capabilities", None)
             # Codex's live steering also emits exact user_consumed identities.
             # An old turn's output cannot prove a queued/uncertain send arrived.
-            if getattr(caps, "steering_mode", "none") not in {"native", "live"}:
+            # A queued-turns transport (LEX-3002) holds a message accepted during
+            # turn A until A ends and reports user_consumed for every message it
+            # starts, so A's output says nothing about B.
+            if (
+                getattr(caps, "steering_mode", "none")
+                not in {
+                    "native",
+                    "live",
+                }
+                and getattr(caps, "queued_turns", False) is not True
+            ):
                 await self._activate_pending_user_turns_backstop()
 
         tool_result_only_user_event = event_type == "user" and self._is_tool_result_only_user_event(
@@ -4506,7 +4516,17 @@ class Broker(
                 )
 
             case "interrupt":
-                await self._transport.send_control("interrupt")
+                # Optional target (LEX-3002): a queued-turns transport interrupts
+                # only the turn of this message, never the one queued after it.
+                target = {
+                    key: str(data[frame_key])
+                    for key, frame_key in (
+                        ("msg_id", "target_msg_id"),
+                        ("request_id", "target_request_id"),
+                    )
+                    if data.get(frame_key)
+                }
+                await self._transport.send_control("interrupt", **target)
 
             # Phase 3: steer the current turn with additional user guidance
             case "steer_active_turn":

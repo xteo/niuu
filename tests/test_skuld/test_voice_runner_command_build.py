@@ -235,6 +235,51 @@ class TestMcpConfigFile:
         )
         assert broker._effective_mcp_server_names() == ["lexi_runner", "forge"]
 
+    def test_a_server_field_skuld_cannot_carry_is_refused(self, tmp_path: Path) -> None:
+        """M6: a headersHelper would be dropped, starting the server without its auth."""
+        path = tmp_path / "lexi-runner.mcp.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "remote": {
+                            "type": "http",
+                            "url": "https://mcp.example/mcp",
+                            "headersHelper": "/usr/local/bin/mcp-auth",
+                        }
+                    }
+                }
+            )
+        )
+        with pytest.raises(RuntimeError, match="headersHelper"):
+            mcp_servers_from_claude_config(path)
+
+    def test_read_only_mode_runs_only_the_file_servers_and_forge(self, tmp_path: Path) -> None:
+        """L3: node mcp_servers stay out of a read-only runner."""
+        (tmp_path / "lexi-runner.mcp.json").write_text(
+            json.dumps({"mcpServers": {"lexi_runner": {"type": "stdio", "command": "node"}}})
+        )
+        node_servers = [{"name": "mimir", "type": "http", "url": "http://127.0.0.1:9/mcp"}]
+        read_only = Broker(
+            settings=SkuldSettings(
+                session={"id": "cmd-build", "workspace_dir": str(tmp_path)},
+                mcp_servers=node_servers,
+                claude_stream={
+                    "read_only_mcp_only": True,
+                    "mcp_config_file": "lexi-runner.mcp.json",
+                },
+            )
+        )
+        assert read_only._effective_mcp_server_names() == ["lexi_runner", "forge"]
+        full = Broker(
+            settings=SkuldSettings(
+                session={"id": "cmd-build", "workspace_dir": str(tmp_path)},
+                mcp_servers=node_servers,
+                claude_stream={"mcp_config_file": "lexi-runner.mcp.json"},
+            )
+        )
+        assert full._effective_mcp_server_names() == ["mimir", "lexi_runner", "forge"]
+
     def test_broker_without_the_file_setting_is_unchanged(self, tmp_path: Path) -> None:
         broker = Broker(
             settings=SkuldSettings(session={"id": "cmd-build", "workspace_dir": str(tmp_path)})

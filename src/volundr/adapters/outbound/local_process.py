@@ -567,6 +567,11 @@ class LocalProcessPodManager(PodManager):
         """The broker receives its session credential in its own process env."""
         return True
 
+    @property
+    def carries_claude_stream(self) -> bool:
+        """The broker's ``claudeStream`` values reach it as ``SKULD__CLAUDE_STREAM``."""
+        return True
+
     def __init__(
         self,
         *,

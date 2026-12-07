@@ -122,8 +122,15 @@ class ForgeSessionMixin:
 
         ``claude_stream.mcp_config_file`` adds the servers of a Claude MCP config
         file in the workspace (the voiceRunner launch spec's ``lexi_runner``).
+        With ``claude_stream.read_only_mcp_only`` the session runs those servers
+        and Forge's own MCP only: node ``mcp_servers`` are left out, since every
+        server must connect and, with tool search off, loads all its schemas.
         """
-        configured = [*self._settings.mcp_servers, *self._mcp_config_file_servers()]
+        file_servers = self._mcp_config_file_servers()
+        if self._settings.claude_stream.read_only_mcp_only:
+            configured = file_servers
+        else:
+            configured = [*self._settings.mcp_servers, *file_servers]
         if not self._settings.forge_mcp.enabled:
             return configured
         return with_default_mcp_servers(configured, self._builtin_mcp_servers())

@@ -588,6 +588,16 @@ class PodManager(ABC):
         return await self.capacity()
 
     @property
+    def carries_claude_stream(self) -> bool:
+        """Whether ``start`` hands the broker its ``claudeStream`` values.
+
+        The voiceRunner launch spec (LEX-3002) restricts Claude through them
+        (read-only, MCP-only, the allowlist). A manager that drops them would
+        launch an unrestricted agent, so Forge refuses voiceRunner on it.
+        """
+        return False
+
+    @property
     def delivers_forge_session_token(self) -> bool:
         """Whether ``start`` hands ``spec.forge_session`` to the broker privately.
 

@@ -81,7 +81,13 @@ from volundr.domain.services.forge_session_launch import (
 )
 from volundr.domain.session_icons import SessionIconImages
 from volundr.domain.session_read_state import SessionReadState, SessionReadStateChange
-from volundr.domain.voice_runner import launch_spec_grant_names
+from volundr.domain.voice_runner import (
+    VOICE_RUNNER,
+    InvalidLaunchSpecError,
+    launch_spec_grant_names,
+    refuse_registry_voice_runner,
+    requested_launch_spec,
+)
 
 if TYPE_CHECKING:
     from niuu.ports.user_integration import UserIntegrationPort
@@ -1675,6 +1681,30 @@ class SessionService:
         self._overlay_resume_session(session, spec)
         return await self._pod_manager.start(session, spec=spec)
 
+    def validate_launch_spec(self, workload_config: dict | None, launch_spec: str | None) -> None:
+        """Refuse a launch shape this Forge cannot give, before any session row exists.
+
+        Raises :class:`InvalidLaunchSpecError` for an unknown or malformed
+        ``workload_config.launch_spec``, for ``voiceRunner`` given as the
+        registry ``launch_spec``, and for ``voiceRunner`` on a pod manager that
+        does not hand the broker its ``claudeStream`` values (it would start an
+        unrestricted agent).
+        """
+        refuse_registry_voice_runner(launch_spec)
+        name, _ = requested_launch_spec(workload_config)
+        if name != VOICE_RUNNER:
+            return
+        if not getattr(self._pod_manager, "carries_claude_stream", False):
+            backend = (
+                getattr(self._pod_manager, "runtime_backend", None)
+                or type(self._pod_manager).__name__
+            )
+            raise InvalidLaunchSpecError(
+                f"workload_config.launch_spec 'voiceRunner' needs the local process runtime; "
+                f"this Forge launches sessions on {backend!r}, which cannot carry its "
+                "read-only Claude restrictions"
+            )
+
     def check_forge_mcp_grants(
         self,
         principal: Principal | None,
@@ -1682,6 +1712,7 @@ class SessionService:
         *,
         launch_spec: str | None,
         role: str | None = None,
+        workload_config: dict | None = None,
     ) -> None:
         """Refuse a new session whose grants exceed a session-credential caller's own.
 
@@ -1696,6 +1727,11 @@ class SessionService:
             frozenset(normalize_grants(requested))
             | launch_spec_grants(self._launch_spec_for(launch_spec))
             | self._role_grants(role)
+            | frozenset(
+                normalize_grants(
+                    launch_spec_grant_names(workload_config, self._voice_runner_grants)
+                )
+            )
         )
         beyond = wanted - grants_from_scopes(principal.scopes)
         if beyond:
@@ -1714,6 +1750,7 @@ class SessionService:
         request) and the launch spec this start applies. A caller holding a session
         credential may not add grants it does not hold itself.
         """
+        self.validate_launch_spec(workload_config, launch_spec)
         stored = grants_in(session.workload_config, source=f"session {session.id}")
         requested = grants_in(workload_config, source="session request")
         from_spec = launch_spec_grants(self._launch_spec_for(launch_spec)) | frozenset(

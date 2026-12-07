@@ -77,6 +77,7 @@ from volundr.domain.notifications import (
     NotificationRateLimit,
 )
 from volundr.domain.presented_files import validate_public_base_url
+from volundr.domain.voice_runner import allowed_mcp_tool_rules, workspace_mcp_config_file
 
 __all__ = ["GitHubInstance", "GitLabInstance"]
 
@@ -1835,6 +1836,16 @@ class VoiceRunnerLaunchConfig(BaseModel):
         default_factory=lambda: [ForgeMcpGrant.MESSAGE],
         description="Forge MCP grants a voiceRunner session's credential carries.",
     )
+
+    @field_validator("mcp_config_file")
+    @classmethod
+    def _inside_workspace(cls, value: str) -> str:
+        return workspace_mcp_config_file(value)
+
+    @field_validator("allowed_mcp_tools")
+    @classmethod
+    def _tool_rules(cls, value: list[str]) -> list[str]:
+        return allowed_mcp_tool_rules(value)
 
 
 class ForgeMcpConfig(BaseModel):

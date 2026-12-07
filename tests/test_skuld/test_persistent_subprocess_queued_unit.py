@@ -64,15 +64,16 @@ async def test_an_unanswered_interrupt_raises_naming_the_knob(tmp_path) -> None:
     )
     with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
         await transport.start()
+        await transport.send_message("job", msg_id="m-1", request_id="r-1")
+        await _settle()
         with pytest.raises(RuntimeError, match="claude_stream.control_timeout_s"):
             await transport.send_control("interrupt")
-        assert _written(proc) == [
-            {
-                "type": "control_request",
-                "request_id": _written(proc)[0]["request_id"],
-                "request": {"subtype": "interrupt"},
-            }
-        ]
+        control = _written(proc)[1]
+        assert control == {
+            "type": "control_request",
+            "request_id": control["request_id"],
+            "request": {"subtype": "interrupt"},
+        }
         await transport.stop()
 
 

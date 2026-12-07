@@ -628,7 +628,9 @@ class ClaudeStreamConfig(BaseModel):
         description=(
             "A Claude MCP config file ({'mcpServers': {...}}) whose servers join the "
             "session's, relative to the workspace or absolute. A configured file that is "
-            "missing or malformed fails the start."
+            "missing or malformed, or uses a server field Skuld does not carry over, fails "
+            "the start. With read_only_mcp_only the session runs only these servers and "
+            "Forge's own MCP."
         ),
     )
     control_timeout_s: float = Field(
@@ -637,6 +639,17 @@ class ClaudeStreamConfig(BaseModel):
         description=(
             "How long the transport waits for the CLI to answer a stdio control request "
             "(interrupt). The CLI answers within milliseconds; a miss raises."
+        ),
+    )
+    interrupt_result_timeout_s: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            "How long after Claude acknowledges an interrupt the transport waits for the "
+            "turn's result (the CLI sends it within milliseconds). On a miss the turn is "
+            "ended, its message is reported as message_not_completed, Claude is restarted "
+            "with --resume and the next queued message runs; the hit is counted "
+            "(interrupt_watchdog_hits)."
         ),
     )
 

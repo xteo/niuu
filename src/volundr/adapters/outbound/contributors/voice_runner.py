@@ -10,6 +10,7 @@ launch spec get nothing from it.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from volundr.config import VoiceRunnerLaunchConfig
@@ -38,10 +39,18 @@ class VoiceRunnerContributor(SessionContributor):
     def __init__(
         self,
         *,
-        voice_runner: VoiceRunnerLaunchConfig | None = None,
+        voice_runner: VoiceRunnerLaunchConfig | Mapping[str, Any] | None = None,
         **_extra: object,
     ) -> None:
-        self._defaults = voice_runner_defaults(voice_runner or VoiceRunnerLaunchConfig())
+        # ``session_contributors`` kwargs arrive as plain YAML mappings; the
+        # auto-wired contributor gets Forge's parsed config.
+        if voice_runner is None:
+            config = VoiceRunnerLaunchConfig()
+        elif isinstance(voice_runner, VoiceRunnerLaunchConfig):
+            config = voice_runner
+        else:
+            config = VoiceRunnerLaunchConfig.model_validate(dict(voice_runner))
+        self._defaults = voice_runner_defaults(config)
 
     @property
     def name(self) -> str:

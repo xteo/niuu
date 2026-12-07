@@ -55,6 +55,10 @@ class DeliveringPodManager(MockPodManager):
     def delivers_forge_session_token(self) -> bool:
         return True
 
+    @property
+    def carries_claude_stream(self) -> bool:
+        return True
+
 
 class InMemoryUsers:
     def __init__(self) -> None:
@@ -155,11 +159,12 @@ def build_forge_app(
     presented_file_store: Any = None,
     presented_file_quota: Any = None,
     projects: bool = False,
+    pod_manager: Any = None,
     **service_kwargs: Any,
 ):
     """The Forge app slice. ``tokens=None`` builds one; pass ``False`` for none."""
     sessions = InMemorySessionRepository()
-    pod_manager = DeliveringPodManager()
+    pod_manager = pod_manager if pod_manager is not None else DeliveringPodManager()
     minted = token_service() if tokens is None else tokens or None
     session_service = SessionService(
         sessions,

@@ -149,6 +149,7 @@ class TransportLifecycleMixin:
             "fallback_model": self._settings.claude_stream.fallback_model,
             "replay_user_messages": self._settings.claude_stream.replay_user_messages,
             "control_timeout_s": self._settings.claude_stream.control_timeout_s,
+            "interrupt_result_timeout_s": self._settings.claude_stream.interrupt_result_timeout_s,
             # The broker bounds every delivery attempt (delivery.attempt_timeout_seconds)
             # and retries it: a send must return once the message is accepted, never
             # at the end of its turn (LEX-3002).

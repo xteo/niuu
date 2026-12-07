@@ -50,6 +50,27 @@ _CREDENTIAL_KEYS = (
 )
 _TOOL_APPROVAL_MODES = frozenset({"auto", "prompt", "writes", "approve"})
 _TOOL_FILTER_KEYS = ("enabled_tools", "disabled_tools")
+# The server fields ``normalize_mcp_servers`` carries over: a Claude MCP config
+# file entry may use only these (LEX-3002 r1 M6).
+_CLAUDE_CONFIG_FILE_KEYS = frozenset(
+    {
+        "type",
+        "command",
+        "url",
+        "args",
+        "env",
+        "env_vars",
+        "headers",
+        "bearer_token_env_var",
+        "description",
+        "cwd",
+        "required",
+        "default_tools_approval_mode",
+        *_CREDENTIAL_KEYS,
+        *_TOOL_FILTER_KEYS,
+        *_TIMEOUT_KEYS,
+    }
+)
 
 # Run the credential helper as a FILE, not as `-m skuld.mcp_credentials`.
 # Importing the `skuld` package costs ~6.6s in the session image, and the helper
@@ -113,6 +134,15 @@ def mcp_servers_from_claude_config(path: Path) -> list[dict[str, Any]]:
     for name, server in servers.items():
         if not isinstance(server, dict) or not str(name).strip():
             raise RuntimeError(f"MCP config file {path}: server {name!r} is not an object")
+        unsupported = sorted(set(server) - _CLAUDE_CONFIG_FILE_KEYS)
+        if unsupported:
+            # Dropping a field (headersHelper, oauth) would start the server
+            # without its authentication: refuse instead.
+            raise RuntimeError(
+                f"MCP config file {path}: server {name!r} uses {', '.join(unsupported)}, which "
+                "Skuld does not carry into the session's MCP config; use headers, "
+                "bearer_token_env_var or credential_file/credential_env instead"
+            )
         entries.append({**server, "name": str(name).strip()})
     return normalize_mcp_servers(entries)
 

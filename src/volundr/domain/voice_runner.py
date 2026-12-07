@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
 from typing import Any
 
 LAUNCH_SPEC_KEY = "launch_spec"
@@ -95,7 +96,58 @@ def requested_launch_spec(workload_config: Mapping[str, Any] | None) -> tuple[st
             f"workload_config.launch_spec {name!r} does not take {', '.join(sorted(unknown))}; "
             f"it takes {', '.join(sorted(_OVERRIDES))}"
         )
+    tools = overrides.get("allowed_mcp_tools")
+    if tools is not None:
+        overrides["allowed_mcp_tools"] = allowed_mcp_tool_rules(tools)
+    config_file = overrides.get("mcp_config_file")
+    if config_file is not None:
+        overrides["mcp_config_file"] = workspace_mcp_config_file(config_file)
     return name, overrides
+
+
+def allowed_mcp_tool_rules(tools: object) -> list[str]:
+    """A nonempty list of ``--allowedTools`` rules, stripped; raises otherwise."""
+    if (
+        isinstance(tools, str)
+        or not isinstance(tools, list)
+        or not tools
+        or not all(isinstance(rule, str) and rule.strip() for rule in tools)
+    ):
+        raise InvalidLaunchSpecError(
+            "launch_spec.allowed_mcp_tools must be a nonempty list of tool rules"
+        )
+    return [rule.strip() for rule in tools]
+
+
+def workspace_mcp_config_file(path: object) -> str:
+    """A path inside the session workspace (relative, no ``..``); raises otherwise.
+
+    The runner's MCP servers come from the workspace it was given, never from
+    another file on the host.
+    """
+    if not isinstance(path, str) or not path.strip():
+        raise InvalidLaunchSpecError("launch_spec.mcp_config_file must be a nonempty path")
+    cleaned = path.strip()
+    parts = PurePosixPath(cleaned).parts
+    if cleaned.startswith(("/", "~", "\\")) or ".." in parts or "\\" in cleaned:
+        raise InvalidLaunchSpecError(
+            f"launch_spec.mcp_config_file {cleaned!r} must be a path inside the session "
+            "workspace (relative, without '..')"
+        )
+    return cleaned
+
+
+def refuse_registry_voice_runner(launch_spec: str | None) -> None:
+    """Refuse ``voiceRunner`` as the top-level ``launch_spec`` (the provider registry's).
+
+    That field names a registry spec; a voiceRunner asked for there would start an
+    ordinary full-tool session with only a "launch spec not found" warning.
+    """
+    if (launch_spec or "").strip() == VOICE_RUNNER:
+        raise InvalidLaunchSpecError(
+            "launch_spec 'voiceRunner' is not a launch-spec registry entry: ask for it with "
+            "workload_config.launch_spec = 'voiceRunner'"
+        )
 
 
 def resolve_voice_runner(
@@ -108,21 +160,10 @@ def resolve_voice_runner(
     spec = defaults
     tools = overrides.get("allowed_mcp_tools")
     if tools is not None:
-        if (
-            isinstance(tools, str)
-            or not isinstance(tools, list)
-            or not tools
-            or not all(isinstance(rule, str) and rule.strip() for rule in tools)
-        ):
-            raise InvalidLaunchSpecError(
-                "launch_spec.allowed_mcp_tools must be a nonempty list of tool rules"
-            )
-        spec = replace(spec, allowed_mcp_tools=tuple(rule.strip() for rule in tools))
+        spec = replace(spec, allowed_mcp_tools=tuple(tools))
     config_file = overrides.get("mcp_config_file")
     if config_file is not None:
-        if not isinstance(config_file, str) or not config_file.strip():
-            raise InvalidLaunchSpecError("launch_spec.mcp_config_file must be a nonempty path")
-        spec = replace(spec, mcp_config_file=config_file.strip())
+        spec = replace(spec, mcp_config_file=config_file)
     return spec
 
 
