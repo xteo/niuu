@@ -246,10 +246,12 @@ class PersistentSubprocessTransport(CLITransport):
         self._queue: deque[_QueuedMessage] = deque()
         self._in_turn: _QueuedMessage | None = None
         self._consumed_uuid: str | None = None
-        # Claude is in a turn no message started (a background-task
-        # notification, LEX-3029 r1 M2): the writer holds the queue until its
-        # ``result``, which is credited to no message.
+        # Full-tools runners only (LEX-3029 r1 M2, r2 C1): Claude is in a turn
+        # no message started. The writer holds the queue until its ``result``,
+        # which is credited to no message; ``_unprompted_ended`` is set then, so
+        # an interrupt's watchdog can tell whether that turn ended.
         self._unprompted_turn = False
+        self._unprompted_ended: asyncio.Event | None = None
         self._accepted_msg_ids: set[str] = set()
         self._queue_wakeup = asyncio.Event()
         self._writer_task: asyncio.Task[None] | None = None
@@ -283,8 +285,9 @@ class PersistentSubprocessTransport(CLITransport):
 
     @property
     def is_turn_active(self) -> bool:
-        """A message was written and its turn has not ended."""
-        return self._in_turn is not None or self._turn_done is not None
+        """A message was written and its turn has not ended, or Claude is in a turn
+        it started by itself."""
+        return self._in_turn is not None or self._turn_done is not None or self._unprompted_turn
 
     @property
     def queued_message_count(self) -> int:
@@ -589,15 +592,25 @@ class PersistentSubprocessTransport(CLITransport):
             await self._send_control_request({"subtype": "interrupt"})
             return
         target: _QueuedMessage | None = None
+        unprompted: asyncio.Event | None = None
 
-        def running_target() -> bool:
-            nonlocal target
-            item = self._in_turn
-            if item is None or not item.written:
-                return False
+        def names(item: _QueuedMessage) -> bool:
             if msg_id and item.msg_id != msg_id:
                 return False
-            if request_id and item.request_id != request_id:
+            return not (request_id and item.request_id != request_id)
+
+        def running_target() -> bool:
+            nonlocal target, unprompted
+            item = self._in_turn
+            if item is None and self._unprompted_turn:
+                # A turn Claude started holds the queue (LEX-3029 r2 N2): an
+                # interrupt with no ids, or naming the message it holds back,
+                # cancels it so that message can run.
+                if (msg_id or request_id) and not (self._queue and names(self._queue[0])):
+                    return False
+                unprompted = self._unprompted_ended
+                return True
+            if item is None or not item.written or not names(item):
                 return False
             target = item
             return True
@@ -605,6 +618,9 @@ class PersistentSubprocessTransport(CLITransport):
         response = await self._send_control_request(
             {"subtype": "interrupt"}, precondition=running_target
         )
+        if response is not None and unprompted is not None:
+            self._start_watchdog(self._watch_interrupted_unprompted_turn(unprompted))
+            return
         if response is None or target is None:
             logger.info(
                 "PersistentSubprocessTransport: interrupt for %s not sent: its turn is not running",
@@ -620,11 +636,49 @@ class PersistentSubprocessTransport(CLITransport):
                 event["request_id"] = request_id
             await self._safe_emit(event)
             return
-        task = asyncio.create_task(
-            self._watch_interrupted_turn(target), name="claude-interrupt-watchdog"
-        )
+        self._start_watchdog(self._watch_interrupted_turn(target))
+
+    def _start_watchdog(self, watch: Any) -> None:
+        task = asyncio.create_task(watch, name="claude-interrupt-watchdog")
         self._watchdogs.add(task)
         task.add_done_callback(self._watchdogs.discard)
+
+    async def _watch_interrupted_unprompted_turn(self, ended: asyncio.Event) -> None:
+        """End an interrupted turn Claude started by itself whose ``result`` never comes.
+
+        The same recovery as a message's turn (detach, stop, ``--resume``),
+        with nothing to report as not completed: the held messages were never
+        written and run on the replacement.
+        """
+        with suppress(TimeoutError):
+            await asyncio.wait_for(ended.wait(), timeout=self._interrupt_result_timeout_s)
+            return
+        if self._unprompted_ended is not ended or self._stopping:
+            return
+        self.interrupt_watchdog_hits += 1
+        logger.error(
+            "PersistentSubprocessTransport: Claude acknowledged the interrupt of a turn it "
+            "started but sent no result within claude_stream.interrupt_result_timeout_s=%s; "
+            "restarting it with --resume (raise the knob if the CLI is slow)",
+            self._interrupt_result_timeout_s,
+        )
+        await self._replace_process()
+
+    async def _replace_process(self) -> None:
+        """Detach the current process, then stop it and spawn a ``--resume`` replacement."""
+        old, self._process = self._process, None
+        self._detached_process = old
+        self._end_unprompted_turn()
+        self._restarting = True
+        try:
+            async with self._send_lock:
+                if old is not None and old.returncode is None:
+                    await _stop_process(old)
+                self._detached_process = None
+                if self._process is None and not self._stopping:
+                    await self._spawn()
+        finally:
+            self._restarting = False
 
     async def _watch_interrupted_turn(self, item: _QueuedMessage) -> None:
         """End an interrupted turn whose ``result`` never comes (and say so).
@@ -806,7 +860,7 @@ class PersistentSubprocessTransport(CLITransport):
             self._consumed_uuid = None
             await self._finish_undelivered([running], "its turn did not finish: Claude exited")
         self._reader_error = None
-        self._unprompted_turn = False
+        self._end_unprompted_turn()
         self._required_mcp_ready = not self._strict_runner
         cmd = self._build_command()
         # Subscription auth by default (SKULD__CLAUDE_AUTH); the gateway when set.
@@ -1143,7 +1197,7 @@ class PersistentSubprocessTransport(CLITransport):
                     continue
                 event = _filter_event(data)
                 if mtype in _TURN_OUTPUT_TYPES:
-                    self._note_unprompted_turn(mtype)
+                    self._note_unprompted_turn(mtype, data)
                 if mtype != "result" and event is not None:
                     await self._consume_unechoed_turn()
                 ended = await self._start_turn_end(event) if mtype == "result" else None
@@ -1188,17 +1242,36 @@ class PersistentSubprocessTransport(CLITransport):
         if self._in_turn is not None or self._queue:
             await self._abandon_turns("Claude exited")
 
-    def _note_unprompted_turn(self, mtype: str) -> None:
-        """Turn output with no message written: Claude started a turn by itself."""
-        if not self._queued_delivery or self._in_turn is not None or self._unprompted_turn:
+    def _note_unprompted_turn(self, mtype: str, data: dict[str, Any]) -> None:
+        """Turn output with no message written: Claude started a turn by itself.
+
+        Only in a full-tools runner: every other stream-json session keeps
+        LEX-3002's delivery as it was. A subagent's frame (``parent_tool_use_id``
+        set) is never a turn of its own; a background subagent reports while
+        the session is idle (LEX-3029 r2 C1).
+        """
+        if (
+            not self._full_tools
+            or not self._queued_delivery
+            or self._in_turn is not None
+            or self._unprompted_turn
+            or data.get("parent_tool_use_id")
+        ):
             return
         self._unprompted_turn = True
+        self._unprompted_ended = asyncio.Event()
         logger.warning(
             "PersistentSubprocessTransport: Claude started a turn no message started (%s); "
             "holding %d queued message(s) until its result",
             mtype,
             len(self._queue),
         )
+
+    def _end_unprompted_turn(self) -> None:
+        self._unprompted_turn = False
+        ended, self._unprompted_ended = self._unprompted_ended, None
+        if ended is not None:
+            ended.set()
 
     async def _consume_unechoed_turn(self) -> None:
         """Without the CLI's echo, the turn's first output is its start.
@@ -1226,7 +1299,7 @@ class PersistentSubprocessTransport(CLITransport):
         """
         if not self._queued_delivery:
             return None
-        self._unprompted_turn = False
+        self._end_unprompted_turn()
         item, self._in_turn = self._in_turn, None
         if item is None:
             return None

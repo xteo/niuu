@@ -248,3 +248,46 @@ class TestReviewRound1:
         """M2: background tasks are off in the runner; their tools are not offered."""
         defaults = set(VoiceRunnerLaunchConfig().builtin_tools)
         assert not {"Monitor", "TaskStop", "CronCreate", "AskUserQuestion"} & defaults
+
+
+# ---- LEX-3029 review round 2 ------------------------------------------------
+
+
+class TestReviewRound2:
+    """N1 and N3."""
+
+    @pytest.mark.parametrize("tools", [["mcp__lexi_runner__* Bash"], ["mcp__x__y\tWrite"]])
+    def test_a_request_rule_the_cli_would_split_is_refused(self, tools) -> None:
+        with pytest.raises(InvalidLaunchSpecError):
+            resolve_voice_runner(
+                {"launch_spec": {"name": "voiceRunner", "allowed_mcp_tools": tools}},
+                voice_runner_defaults(FULL),
+            )
+
+    def test_rest_create_refuses_it(self) -> None:
+        forge = build_forge_app(voice_runner_grants=[ForgeMcpGrant.MESSAGE])
+        response = forge.client.post(
+            f"{PREFIX}/sessions",
+            json={
+                "name": "runner",
+                "workload_config": {
+                    "launch_spec": {
+                        "name": "voiceRunner",
+                        "allowed_mcp_tools": ["mcp__lexi_runner__* Bash"],
+                    }
+                },
+            },
+        )
+        assert response.status_code == 422, response.text
+        assert forge.sessions._sessions == {}
+
+    @pytest.mark.parametrize(
+        "tools", [["Bash(git:*) Write"], ["default"], ["Read", "Default"], ["DEFAULT(x)"]]
+    )
+    def test_builtin_tools_refuse_split_rules_and_default(self, tools) -> None:
+        with pytest.raises(ValueError, match="builtin_tools"):
+            VoiceRunnerLaunchConfig(full_tools=True, builtin_tools=tools)
+
+    def test_spaces_inside_parentheses_are_fine(self) -> None:
+        config = VoiceRunnerLaunchConfig(full_tools=True, builtin_tools=["Bash(git status:*)"])
+        assert config.builtin_tools == ["Bash(git status:*)"]

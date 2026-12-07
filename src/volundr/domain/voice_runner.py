@@ -29,6 +29,7 @@ Every other value comes from Forge's ``voice_runner`` config.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
@@ -117,13 +118,34 @@ def requested_launch_spec(workload_config: Mapping[str, Any] | None) -> tuple[st
 
 
 MCP_TOOL_PREFIX = "mcp__"
+# Claude splits --allowedTools at ',' or whitespace outside parentheses: an MCP
+# rule is one token, a built-in rule has no space outside its '(...)' (LEX-3029
+# r2 N1). Skuld checks the same (skuld.transports.tool_rules).
+_MCP_RULE = re.compile(r"mcp__[A-Za-z0-9_.*-]+")
+# '--tools default' is every built-in (r2 N3).
+_TOOLS_KEYWORD = "default"
+
+
+def _splits_on_the_cli(rule: str) -> bool:
+    if "," in rule:
+        return True
+    depth = 0
+    for char in rule:
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char.isspace() and depth <= 0:
+            return True
+    return False
 
 
 def _tool_rules(tools: object, what: str) -> list[str]:
-    """A nonempty list of ``--allowedTools`` rules, stripped, without commas.
+    """A nonempty list of ``--allowedTools`` rules, stripped, each one rule to the CLI.
 
-    The rules are joined with ``,`` on Claude's command line, so a comma inside
-    one would split it into rules nobody configured.
+    The rules are joined with ``,`` on Claude's command line, which also splits
+    at whitespace outside parentheses, so a comma, or such a space, inside one
+    would split it into rules nobody configured.
     """
     if (
         isinstance(tools, str)
@@ -133,9 +155,11 @@ def _tool_rules(tools: object, what: str) -> list[str]:
     ):
         raise InvalidLaunchSpecError(f"{what} must be a nonempty list of tool rules")
     rules = [rule.strip() for rule in tools]
-    with_comma = [rule for rule in rules if "," in rule]
-    if with_comma:
-        raise InvalidLaunchSpecError(f"{what} rules cannot contain ',': {with_comma}")
+    split = [rule for rule in rules if _splits_on_the_cli(rule)]
+    if split:
+        raise InvalidLaunchSpecError(
+            f"{what} rules cannot contain ',' or whitespace outside '(...)': {split}"
+        )
     return rules
 
 
@@ -147,18 +171,26 @@ def allowed_mcp_tool_rules(tools: object) -> list[str]:
     (LEX-3029 r1 H1).
     """
     rules = _tool_rules(tools, "launch_spec.allowed_mcp_tools")
-    not_mcp = [rule for rule in rules if not rule.startswith(MCP_TOOL_PREFIX)]
+    not_mcp = [rule for rule in rules if not _MCP_RULE.fullmatch(rule)]
     if not_mcp:
         raise InvalidLaunchSpecError(
-            f"launch_spec.allowed_mcp_tools takes only MCP tool rules ({MCP_TOOL_PREFIX}…); "
+            f"launch_spec.allowed_mcp_tools takes only MCP tool rules ({MCP_TOOL_PREFIX} then "
+            "letters, digits, '_', '.', '*' or '-'); "
             f"not {not_mcp}. Built-in tools come from Forge's voice_runner.builtin_tools"
         )
     return rules
 
 
 def builtin_tool_rules(tools: object) -> list[str]:
-    """``voice_runner.builtin_tools``: built-in rules only (no ``mcp__``); raises otherwise."""
+    """``voice_runner.builtin_tools``: built-in rules only (no ``mcp__``, no
+    ``default``); raises otherwise."""
     rules = _tool_rules(tools, "voice_runner.builtin_tools")
+    keyword = [r for r in rules if r.split("(", 1)[0].strip().lower() == _TOOLS_KEYWORD]
+    if keyword:
+        raise InvalidLaunchSpecError(
+            f"voice_runner.builtin_tools cannot name {keyword}: Claude reads '--tools default' "
+            "as every built-in; list the tools"
+        )
     mcp = [rule for rule in rules if rule.startswith(MCP_TOOL_PREFIX)]
     if mcp:
         raise InvalidLaunchSpecError(

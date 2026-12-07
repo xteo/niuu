@@ -20,8 +20,11 @@ Message scripts: ``TOOL <seconds> ...`` calls a sleeping tool for that long;
 ``BG <delay> <seconds> ...`` answers at once and, ``delay`` seconds after its
 turn, starts a turn of its own (what a finished background task does in CLI
 2.1.331, LEX-3029 r1 M2): output, then ``seconds`` later a ``result`` of
-``background finished``, folding any line written meanwhile into it; anything
-else answers at once. Every stdin line is appended to
+``background finished``, folding any line written meanwhile into it (an interrupt
+ends it like any turn); ``SUB <delay> <seconds> ...`` answers at once and,
+``delay`` seconds later, emits a background subagent's frames (``parent_tool_use_id``
+set, no ``result``) for ``seconds`` while the session is idle (LEX-3029 r2 C1);
+anything else answers at once. Every stdin line is appended to
 ``$FAKE_CLAUDE_LOG_DIR/stdin.jsonl`` with its arrival time, and the argv and a
 few env values to ``argv.json``.
 """
@@ -104,9 +107,28 @@ class FakeClaude:
                 folded.append(text_of(message))
             answer = " | ".join(["background finished", *folded])
             emit({"type": "result", "subtype": "success", "is_error": False, "result": answer})
+        except asyncio.CancelledError:
+            if not self.silent_interrupt:
+                emit({"type": "result", "subtype": "error_during_execution", "is_error": True})
         finally:
             self.turn = None
             self.start_turn()
+
+    async def subagent(self, delay: float, seconds: float) -> None:
+        await asyncio.sleep(delay)
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            emit(
+                {
+                    "type": "assistant",
+                    "parent_tool_use_id": "toolu_task",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "subagent working"}],
+                    },
+                }
+            )
+            await asyncio.sleep(0.05)
 
     async def run_turn(self) -> None:
         first = self.pending.popleft()
@@ -114,6 +136,12 @@ class FakeClaude:
         self.echo(first)
         try:
             words = text_of(first).split()
+            if words and words[0] == "SUB":
+                self.background_tasks.append(
+                    asyncio.get_running_loop().create_task(
+                        self.subagent(float(words[1]), float(words[2]))
+                    )
+                )
             if words and words[0] == "BG":
                 self.background_tasks.append(
                     asyncio.get_running_loop().create_task(

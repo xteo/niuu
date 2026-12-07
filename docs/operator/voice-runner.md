@@ -74,15 +74,23 @@ Everything else in the table stays: `--strict-mcp-config`, `--permission-mode do
 stall), no stdio permission peer, tool search off, the same MCP servers (each must
 connect at init), setting sources, fallback model, echo, effort and grants. Background
 tasks are off (`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`): a finished one would start a
-turn nobody sent. If Claude does start a turn by itself, the transport holds queued
-messages until that turn's `result` and credits that result to no message.
+turn nobody sent. If a full-tools runner's Claude does start a turn by itself (output
+with no message in flight, other than a subagent's frames), the transport holds queued
+messages until that turn's `result` and credits that result to no message. An
+`interrupt` with no target, or one naming the held head-of-queue message, cancels that
+turn, under the same watchdog: with no `result` within `interrupt_result_timeout_s`,
+Claude restarts with `--resume` and the held messages run there. Other sessions do not
+have this hold.
 
 Only Forge config can widen the tools:
 
 - a request's `launch_spec.allowed_mcp_tools` takes only `mcp__` rules (422 otherwise,
   on create, start and resume);
-- `builtin_tools` takes no `mcp__` rules;
-- no rule may contain `,`.
+- an MCP rule is `mcp__` followed by letters, digits, `_`, `.`, `*` or `-`;
+- `builtin_tools` takes no `mcp__` rules and not `default` (any case), which Claude's
+  `--tools` reads as every built-in;
+- no rule may contain `,`, or whitespace outside its `(...)`: Claude splits
+  `--allowedTools` at both, so `mcp__lexi_runner__* Bash` would allow `Bash`.
 
 The broker gets `claude_stream.full_tools` and `claude_stream.allowed_builtin_tools`.
 Skuld refuses `full_tools` together with `read_only_mcp_only`, without built-in tools,

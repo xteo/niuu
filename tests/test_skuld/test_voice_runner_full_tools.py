@@ -337,3 +337,216 @@ async def test_an_unprompted_turn_is_credited_to_no_message(tmp_path, fake_claud
         assert consumed == ["r-a", "r-b"]
     finally:
         await harness.stop()
+
+
+# ---- LEX-3029 review round 2 ------------------------------------------------
+
+
+def _assistant_texts(harness: Harness) -> list[str]:
+    return [
+        block.get("text")
+        for _, event in harness.of_type("assistant")
+        for block in (event.get("message") or {}).get("content") or []
+        if block.get("type") == "text"
+    ]
+
+
+def _results(harness: Harness) -> list[dict]:
+    return [event for _, event in harness.of_type("result")]
+
+
+FULL_STREAM = {"full_tools": True, "allowed_builtin_tools": BUILTINS, "replay_user_messages": True}
+
+
+class TestUnpromptedGuardScope:
+    """C1: only full-tools runners hold the queue, and never for a subagent's frames."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [{}, {"replay_user_messages": True}])
+    async def test_normal_session_sends_during_a_background_subagent(
+        self,
+        tmp_path,
+        fake_claude,  # noqa: F811
+        stream,
+    ) -> None:
+        harness = Harness(tmp_path, fake_claude, claude_stream=stream)
+        try:
+            await harness.start()
+            await harness.send("SUB 0.05 5 start a subagent", "r-a")
+            await harness.wait_for(
+                lambda: "subagent working" in _assistant_texts(harness), 5, "subagent frames"
+            )
+            await harness.send("second", "r-b")
+            await harness.wait_for(lambda: len(_results(harness)) == 2, 2, "B's result")
+            assert _results(harness)[1]["result"] == "done: second"
+            assert _results(harness)[1]["request_id"] == "r-b"
+        finally:
+            await harness.stop()
+
+    @pytest.mark.asyncio
+    async def test_normal_session_writes_during_an_unprompted_turn_as_at_base(
+        self,
+        tmp_path,
+        fake_claude,  # noqa: F811
+    ) -> None:
+        """No guard outside full tools: B is written at once, as LEX-3002 did."""
+        harness = Harness(tmp_path, fake_claude, claude_stream={"replay_user_messages": True})
+        try:
+            await harness.start()
+            await harness.send("BG 0.05 1.5 start the job", "r-a")
+            await harness.wait_for(
+                lambda: "background task finished" in _assistant_texts(harness), 5, "the turn"
+            )
+            await harness.send("second", "r-b")
+            await harness.wait_for(lambda: len(harness.stdin_user_lines()) == 2, 1, "B written")
+            assert harness.transport._unprompted_turn is False
+        finally:
+            await harness.stop()
+
+    @pytest.mark.asyncio
+    async def test_full_tools_subagent_frames_do_not_hold_the_queue(
+        self,
+        tmp_path,
+        fake_claude,  # noqa: F811
+    ) -> None:
+        harness = Harness(tmp_path, fake_claude, claude_stream=FULL_STREAM)
+        try:
+            await harness.start()
+            await harness.send("SUB 0.05 5 start a subagent", "r-a")
+            await harness.wait_for(
+                lambda: "subagent working" in _assistant_texts(harness), 5, "subagent frames"
+            )
+            assert harness.transport._unprompted_turn is False
+            await harness.send("second", "r-b")
+            await harness.wait_for(lambda: len(_results(harness)) == 2, 2, "B's result")
+            assert _results(harness)[1]["request_id"] == "r-b"
+        finally:
+            await harness.stop()
+
+
+class TestInterruptReachesAnUnpromptedTurn:
+    """N2: an interrupt cancels a turn Claude started, and B then runs."""
+
+    async def _held(self, harness: Harness) -> None:
+        await harness.start()
+        await harness.send("BG 0.1 600 x", "r-a")
+        await harness.wait_for(
+            lambda: "background task finished" in _assistant_texts(harness), 5, "the turn"
+        )
+        await harness.send("second", "r-b")
+        await harness.settle_deliveries()
+        assert harness.transport.is_turn_active is True
+        assert len(harness.stdin_user_lines()) == 1, "B is held"
+
+    def _interrupts(self, harness: Harness) -> list[dict]:
+        return [
+            row["line"]["request"]
+            for row in harness.stdin_lines()
+            if row["line"]["type"] == "control_request"
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("target", [{}, {"request_id": "r-b"}])
+    async def test_interrupt_ends_it_and_b_runs(
+        self,
+        tmp_path,
+        fake_claude,  # noqa: F811
+        target,
+    ) -> None:
+        harness = Harness(tmp_path, fake_claude, claude_stream=FULL_STREAM)
+        try:
+            await self._held(harness)
+            await harness.transport.interrupt(**target)
+            await harness.wait_for(lambda: len(_results(harness)) == 3, 5, "B's result")
+            assert self._interrupts(harness) == [{"subtype": "interrupt"}]
+            _, cancelled, second = _results(harness)
+            assert cancelled["subtype"] == "error_during_execution"
+            assert "request_id" not in cancelled
+            assert second["result"] == "done: second"
+            assert second["request_id"] == "r-b"
+        finally:
+            await harness.stop()
+
+    @pytest.mark.asyncio
+    async def test_interrupt_naming_another_message_is_ignored(
+        self,
+        tmp_path,
+        fake_claude,  # noqa: F811
+    ) -> None:
+        harness = Harness(tmp_path, fake_claude, claude_stream=FULL_STREAM)
+        try:
+            await self._held(harness)
+            await harness.transport.interrupt(request_id="r-other")
+            assert self._interrupts(harness) == []
+            assert harness.of_type("interrupt_ignored")
+        finally:
+            await harness.stop()
+
+    @pytest.mark.asyncio
+    async def test_a_missed_result_restarts_claude_and_b_runs(
+        self,
+        tmp_path,
+        fake_claude,  # noqa: F811
+        monkeypatch,
+    ) -> None:
+        monkeypatch.setenv("FAKE_CLAUDE_SILENT_INTERRUPT", "1")
+        harness = Harness(
+            tmp_path,
+            fake_claude,
+            claude_stream={**FULL_STREAM, "interrupt_result_timeout_s": 0.3},
+        )
+        try:
+            await self._held(harness)
+            await harness.transport.interrupt()
+            await harness.wait_for(lambda: len(_results(harness)) == 2, 10, "B's result")
+            assert _results(harness)[1]["result"] == "done: second"
+            assert _results(harness)[1]["request_id"] == "r-b"
+            assert harness.transport.interrupt_watchdog_hits == 1
+            pids = {row["pid"] for row in harness.stdin_user_lines()}
+            assert len(pids) == 2, "B ran on the --resume replacement"
+        finally:
+            await harness.stop()
+
+
+class TestRuleShapes:
+    """N1 (a rule the CLI would split) and N3 ('default' is every built-in)."""
+
+    @pytest.mark.parametrize(
+        "stream",
+        [
+            {"allowed_mcp_tools": ["mcp__lexi_runner__* Bash"]},
+            {"allowed_mcp_tools": ["mcp__lexi_runner__*\tBash"]},
+            {"allowed_builtin_tools": ["Bash(git:*) Write"]},
+            {"allowed_builtin_tools": ["default"]},
+            {"allowed_builtin_tools": ["Read", "DEFAULT"]},
+        ],
+    )
+    def test_settings_refuse_it(self, stream: dict) -> None:
+        with pytest.raises(ValueError):
+            SkuldSettings(
+                claude_stream={
+                    "full_tools": True,
+                    "allowed_builtin_tools": ["Read"],
+                    "allowed_mcp_tools": ["mcp__lexi_runner__*"],
+                    **stream,
+                }
+            )
+
+    def test_spaces_inside_parentheses_are_one_rule(self) -> None:
+        settings = SkuldSettings(
+            claude_stream={
+                "full_tools": True,
+                "allowed_builtin_tools": ["Bash(git status:*)", "Read"],
+                "allowed_mcp_tools": ["mcp__ravn-tools__*", "mcp__forge__send_message"],
+            }
+        )
+        assert settings.claude_stream.allowed_builtin_tools[0] == "Bash(git status:*)"
+
+    def test_transport_refuses_it(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError):
+            PersistentSubprocessTransport(
+                str(tmp_path),
+                full_tools=True,
+                allowed_builtin_tools=["Read"],
+                allowed_mcp_tools=["mcp__lexi_runner__* Bash"],
+            )
