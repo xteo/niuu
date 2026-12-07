@@ -120,19 +120,30 @@ def _host_refused(message: str) -> OpenUrlRefusedError:
     return OpenUrlRefusedError(RefusalCode.HOST, message)
 
 
+#: Characters UTS #46 maps to the label separator "." (ideographic and full-width stops).
+_DOT_EQUIVALENTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+
+
 def _ascii_host(host: str) -> str:
     """The host's lower-case ASCII form, by non-transitional UTS #46 like browsers.
 
-    ``faß.de`` stays ``xn--fa-hia.de`` (IDNA2003 would map it to ``fass.de``, a
-    different site than the one a browser opens)."""
-    if host.isascii():
-        return host.lower()
-    try:
-        # idna (>= 3.19 here) maps UTS #46 non-transitionally only (its ``transitional``
-        # argument is deprecated and ignored), which is what browsers do.
-        return idna.encode(host, uts46=True).decode("ascii").lower()
-    except (idna.IDNAError, UnicodeError):
-        raise _host_refused("the host is not a valid domain name") from None
+    ``host`` is the spelling as written (not ``urlsplit().hostname``, whose contextual
+    lowercasing turns a final ``Σ`` into ``ς``: ``ΟΣ.中国`` must be ``xn--0xai…``, not
+    ``xn--0xag…``). Each Unicode label is mapped on its own, so an ASCII label keeps the
+    LDH rules (``_`` allowed) of :func:`_check_dns_host`. ``faß.de`` stays
+    ``xn--fa-hia.de`` (IDNA2003 would map it to ``fass.de``, another site)."""
+    labels = []
+    for label in host.translate(_DOT_EQUIVALENTS).split("."):
+        if label.isascii():
+            labels.append(label.lower())
+            continue
+        try:
+            # idna (>= 3.19 here) maps UTS #46 non-transitionally only (its
+            # ``transitional`` argument is deprecated and ignored), as browsers do.
+            labels.append(idna.encode(label, uts46=True).decode("ascii").lower())
+        except (idna.IDNAError, UnicodeError):
+            raise _host_refused("the host is not a valid domain name") from None
+    return ".".join(labels)
 
 
 def _check_dns_host(ascii_host: str) -> None:
@@ -155,11 +166,18 @@ def _check_dns_host(ascii_host: str) -> None:
         raise _host_refused("url host may hold only letters, digits, '-', '_' and dots")
 
 
+#: Characters Chrome's IDN spoof checker blocks next to Latin letters: they read as
+#: "/", "-" or "." beside them (``comノevil``, ``loginーgoogle``, ``accounts一google``).
+_LATIN_ADJACENT_LOOKALIKES = frozenset("ノンソゾー一丶丿〳〴〵ゝゞヽヾ・")
+
+
 def _label_scripts(label: str) -> set[str]:
-    """The scripts of a U-label's letters (digits, ``-`` and marks are script-neutral)."""
+    """The scripts of a U-label's letters and non-ASCII digits (UTS #39: ``०`` is
+    Devanagari). ASCII digits, ``-`` and combining marks are script-neutral."""
     scripts: set[str] = set()
     for char in label:
-        if not unicodedata.category(char).startswith("L"):
+        category = unicodedata.category(char)
+        if not (category.startswith("L") or (category == "Nd" and not char.isascii())):
             continue
         scripts.add(unicodedata.name(char, "UNKNOWN").split(" ", 1)[0])
     return scripts
@@ -169,20 +187,59 @@ def _single_script(scripts: set[str]) -> bool:
     return len(scripts) <= 1 or any(scripts <= group for group in _SCRIPT_GROUPS)
 
 
-def _display_label(label: str) -> str:
+def _matches_tld(scripts: set[str], tld_scripts: set[str]) -> bool:
+    """Whether a label's non-Latin scripts are the TLD's (r2 lead decision): every one is
+    a script of the TLD, or shares a script group (Japanese, Korean, Chinese) with it."""
+    foreign = scripts - {"LATIN"}
+    tld = tld_scripts - {"LATIN"}
+    if not foreign:
+        return True
+    if not tld:
+        return False
+    return all(
+        script in tld or any(script in group and tld <= group for group in _SCRIPT_GROUPS)
+        for script in foreign
+    )
+
+
+def _unicode_label(label: str) -> str | None:
     if not label.startswith("xn--"):
-        return label
+        return None
     try:
-        unicode_label = idna.decode(label)
+        return idna.decode(label)
     except (idna.IDNAError, UnicodeError):
-        return label  # punycode-shaped but not valid IDNA: show it as written
-    # A label mixing scripts (Cyrillic "а" in "аpple") is shown as its A-label, so a
-    # look-alike never reads as the real name (LEX-3033 r1 M1 lead decision).
-    return unicode_label if _single_script(_label_scripts(unicode_label)) else label
+        return None  # punycode-shaped but not valid IDNA: show it as written
+
+
+def _display_label(label: str, unicode_label: str | None, tld_scripts: set[str]) -> str:
+    """The U-label when it cannot pass for another name, else the ``xn--`` A-label.
+
+    Shown as the A-label (LEX-3033 r1 M1, r2 N1): a label mixing scripts (Cyrillic
+    ``а`` in ``аpple``, Devanagari ``०`` in ``g००gle``); Latin beside a character that
+    reads as punctuation (``comノevil``); a non-Latin label under a TLD of another
+    script (``аррӏе.com``, ``例え.com``; ``пример.рф`` stays Unicode)."""
+    if unicode_label is None:
+        return label
+    scripts = _label_scripts(unicode_label)
+    if not _single_script(scripts):
+        return label
+    if "LATIN" in scripts and _LATIN_ADJACENT_LOOKALIKES.intersection(unicode_label):
+        return label
+    if not _matches_tld(scripts, tld_scripts):
+        return label
+    return unicode_label
 
 
 def _display_host(ascii_host: str) -> str:
-    return ".".join(_display_label(label) for label in ascii_host.split("."))
+    labels = ascii_host.split(".")
+    decoded = [_unicode_label(label) for label in labels]
+    named = [(label, text) for label, text in zip(labels, decoded, strict=True) if label]
+    tld_label, tld_text = named[-1] if named else ("", None)
+    tld_scripts = _label_scripts(tld_text if tld_text is not None else tld_label)
+    return ".".join(
+        _display_label(label, text, tld_scripts)
+        for label, text in zip(labels, decoded, strict=True)
+    )
 
 
 def normalize_open_url(raw: Any) -> NormalizedUrl:
@@ -224,6 +281,9 @@ def normalize_open_url(raw: Any) -> NormalizedUrl:
         raise _host_refused("url has an invalid host or port") from None
     if not hostname:
         raise _host_refused("url has no host")
+    # The host as written (no userinfo here; the port cut off): ``hostname`` has been
+    # lowercased already, contextually for Unicode.
+    written_host = parts.netloc.rsplit(":", 1)[0]
     if ":" in hostname:  # an IPv6 literal
         try:
             ascii_host = str(ipaddress.IPv6Address(hostname))
@@ -232,7 +292,7 @@ def normalize_open_url(raw: Any) -> NormalizedUrl:
         netloc_host = f"[{ascii_host}]"
         display = ascii_host
     else:
-        ascii_host = _ascii_host(hostname)
+        ascii_host = _ascii_host(written_host)
         _check_dns_host(ascii_host)
         netloc_host = ascii_host
         display = _display_host(ascii_host)

@@ -605,21 +605,25 @@ class OpenUrlConfig(BaseModel):
     default_wait_seconds: int = Field(
         default=90,
         gt=0,
+        le=110,
         description=(
             "How long `open-url --wait` blocks when it names no seconds; never past the "
             "request's expiry. A wait that ends unresolved exits 4 and says so. Bounded "
             "by the agent's tool timeout (Claude Code's Bash stops a command at 120 s), "
-            "so the default ends, and prints its answer, before the tool gives up."
+            "so the default ends, and prints its answer, before the tool gives up; at most "
+            "110 (checked at load)."
         ),
     )
     server_wait_seconds: float = Field(
         default=5.0,
-        gt=0,
+        ge=1,
+        le=8,
         description=(
             "Longest a single `GET /api/open-url/{id}?wait=` holds before answering the "
             "current state; the shim polls again until its own --wait deadline. Bounded "
             "by Forge's stop timeout (10 s before SIGKILL): uvicorn's graceful shutdown "
-            "waits for open requests, so a longer hold would cost the event-log flush."
+            "waits for open requests, so a longer hold would cost the event-log flush. 1 to "
+            "8 (checked at load): below 1 the shim would poll in a tight loop."
         ),
     )
 

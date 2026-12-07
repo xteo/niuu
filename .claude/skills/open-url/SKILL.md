@@ -21,8 +21,11 @@ open-url --status <request_id>
 - `<url>` — `http` or `https` only, with a host. No `user:password@`, no spaces or control
   characters, at most 2048 characters. The host is a domain name (letters, digits, `-`, `_`), a
   dotted-decimal IPv4 or a bracketed IPv6; `%` and `\` are refused in the host part.
-  International domain names are fine: the card shows them decoded when each label is in one
-  script, and as `xn--…` when a label mixes scripts (a look-alike such as Cyrillic `аpple.com`).
+  International domain names are fine. The card shows a label decoded only when it cannot pass
+  for another name: its letters and digits are in one script, and a non-Latin label sits under a
+  TLD of the same script (`пример.рф`, `bücher.de`). Otherwise it shows `xn--…`: a mixed label
+  (Cyrillic `аpple.com`, Devanagari digits in `g००gle.com`), Latin beside `ノ`, `ー` or `一`, or a
+  non-Latin label under another script's TLD (`аррӏе.com`, `例え.com`).
 - `--reason` — one plain line (at most 280 characters) shown on the card and in the notification.
   Say what they will do there: "Sign in to Grafana so I can read the latency panel."
 - `--ttl` — how long the card stays actionable: default 600 s, at most 3600 s. It then expires.
@@ -70,5 +73,10 @@ token (read from a 0600 file, never argv or env). The broker validates and norma
 emits a durable `open_url` tool_use turn (the card) and an `attention` notification. The app posts
 the outcome through Forge (`POST /sessions/{id}/open-url/{request_id}/result`); the first answer
 wins, and the broker records a `tool_result` answering the card (opened, declined or expired), and
-an `info` notice that resolves the attention one, so every device shows the final state. The
-session cannot post a result for itself: one carrying its loopback token is refused. Engine-agnostic: it works the same in Claude Code and Codex.
+an `info` notice that resolves the attention one, so every device shows the final state.
+
+The result is not proof that the user acted: the broker refuses a result that carries the
+session's own loopback token (403), but a process in the session can still post one to the
+broker's loopback without any token, and it is accepted as the owner's. Never post a result
+yourself. Making the result provably the device's needs a credential from Forge to the broker,
+which does not exist yet (a follow-up to LEX-3033). Engine-agnostic: it works the same in Claude Code and Codex.

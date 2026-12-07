@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import secrets
 import uuid
 from collections.abc import Callable, Sequence
@@ -519,8 +520,9 @@ def register_open_url_routes(
     async def get_open_url(request_id: str, wait: float | None = None) -> dict[str, Any]:
         record = book.lookup(request_id)
         if wait is not None:
-            if wait < 0:
-                raise HTTPException(400, "wait must be zero or more seconds")
+            if not math.isfinite(wait) or wait < 0:
+                # NaN would pass a "< 0" check and min(), and never time out.
+                raise HTTPException(400, "wait must be a finite number of seconds, zero or more")
             await book.wait(record, min(wait, server_wait_seconds()))
         await book.settle_expiry(record)
         return record.state()

@@ -545,7 +545,6 @@ def test_r1_m1_a_mixed_script_label_is_shown_as_its_a_label():
     assert normalize_open_url("https://xn--pple-43d.com/").display_host == "xn--pple-43d.com"
     # One script per label (or Latin with Han/Kana) is shown in Unicode.
     assert normalize_open_url("https://пример.рф/").display_host == "пример.рф"
-    assert normalize_open_url("https://例えtest.jp/").display_host == "例えtest.jp"
     assert normalize_open_url("https://bücher.de/").display_host == "bücher.de"
 
 
@@ -555,7 +554,9 @@ def test_r1_m2_idn_is_non_transitional_uts46_like_browsers():
     assert eszett.display_host == "faß.de"
     sigma = normalize_open_url("https://αως.gr/")
     assert sigma.url == "https://xn--mxa8au.gr/"  # final sigma kept, not folded to σ
-    assert sigma.display_host == "αως.gr"
+    # r2 N1(c): a Greek label under the Latin ".gr" shows its A-label; under ".ελ", Unicode.
+    assert sigma.display_host == "xn--mxa8au.gr"
+    assert normalize_open_url("https://αως.ελ/").display_host == "αως.ελ"
 
 
 def test_r1_m3_a_status_wait_holds_no_longer_than_the_server_cap(client, monkeypatch):
@@ -633,3 +634,81 @@ def test_r1_l2_expiry_also_resolves_the_attention_notice(client, clock):
     assert [n["kind"] for n in notices] == ["attention", "info"]
     assert notices[1]["resolves"] == [request_id]
     assert notices[1]["title"] == "Expired: example.com"
+
+
+# --------------------------------------------------------------------------- review round 2
+
+
+def test_r2_c1_idna_maps_the_host_as_written_not_python_lowercased():
+    # urlsplit().hostname lowercases a final "Σ" to "ς"; browsers map it to "σ".
+    assert normalize_open_url("https://ΟΣ.中国/").url == "https://xn--0xai.xn--fiqs8s/"
+
+
+def test_r2_c2_unicode_labels_are_encoded_one_by_one():
+    target = normalize_open_url("https://bücher.my_host.example/")
+    assert target.url == "https://xn--bcher-kva.my_host.example/"
+    assert target.display_host == "bücher.my_host.example"
+    with pytest.raises(OpenUrlRefusedError) as excinfo:
+        normalize_open_url("https://bücher.bad$label.example/")
+    assert excinfo.value.code == "host"
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        ("https://g००gle.com/", "xn--ggle-qkja.com"),  # (a) Devanagari digits
+        ("https://accounts.google.comノevil.com/", "accounts.google.xn--comevil-v04f.com"),  # (b)
+        ("https://loginーgoogle.com/", "xn--logingoogle-yu5j.com"),  # (b)
+        ("https://accounts一google.com/", "xn--accountsgoogle-d76v.com"),  # (b)
+        ("https://аррӏе.com/", "xn--80ak6aa92e.com"),  # (c) all-Cyrillic under .com
+        ("https://例え.com/", "xn--r8jz45g.com"),  # (c)
+        ("https://ΟΣ.中国/", "xn--0xai.中国"),  # (c) Greek under a Han TLD
+        ("https://пример.рф/", "пример.рф"),
+        ("https://bücher.de/", "bücher.de"),
+        ("https://例え.みんな/", "例え.みんな"),  # Han + Hiragana under a Hiragana TLD
+        ("https://中国.中国/", "中国.中国"),
+    ],
+)
+def test_r2_n1_look_alike_hosts_show_their_a_labels(url, shown):
+    assert normalize_open_url(url).display_host == shown
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("server_wait_seconds", 0.5),
+        ("server_wait_seconds", 9),
+        ("default_wait_seconds", 111),
+    ],
+)
+def test_r2_n2_wait_bounds_are_checked_at_load(field, value):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        OpenUrlConfig(**{field: value})
+    OpenUrlConfig(server_wait_seconds=1, default_wait_seconds=110)
+    OpenUrlConfig(server_wait_seconds=8)
+
+
+@pytest.mark.parametrize("wait", ["nan", "NaN", "inf", "-inf", "-1"])
+def test_r2_n3_a_non_finite_or_negative_wait_is_400(client, monkeypatch, wait):
+    import time
+
+    from skuld import broker as bmod
+
+    monkeypatch.setattr(bmod.broker._settings.open_url, "server_wait_seconds", 0.2)
+    request_id = _create(client, ttl=3600)["request_id"]
+    started = time.monotonic()
+    response = client.get(f"/api/open-url/{request_id}?wait={wait}")
+    assert response.status_code == 400, response.text
+    assert time.monotonic() - started < 1.0
+
+
+def test_r2_n4_the_skill_says_a_session_can_still_post_its_own_result():
+    from pathlib import Path
+
+    skill = (
+        Path(__file__).resolve().parents[2].joinpath(".claude/skills/open-url/SKILL.md").read_text()
+    )
+    assert "without any token" in skill
+    assert "cannot post a result for itself" not in skill
