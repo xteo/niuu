@@ -643,10 +643,46 @@ class ClaudeStreamConfig(BaseModel):
             "tools only allowed_mcp_tools."
         ),
     )
+    full_tools: bool = Field(
+        default=False,
+        description=(
+            "Run Claude as a strict-MCP runner with its built-in tools (LEX-3029): like "
+            "read_only_mcp_only (--strict-mcp-config, --permission-mode dontAsk, only the "
+            "session's MCP servers) but without --tools '', and --allowedTools is "
+            "allowed_builtin_tools plus allowed_mcp_tools. Exclusive with "
+            "read_only_mcp_only; needs allowed_builtin_tools; only transports that take it "
+            "(PersistentSubprocess) start with it."
+        ),
+    )
     allowed_mcp_tools: list[str] = Field(
         default_factory=list,
-        description="--allowedTools rules in read-only MCP mode (e.g. mcp__lexi_runner__*).",
+        description=(
+            "--allowedTools MCP rules in read-only MCP or full-tools mode "
+            "(e.g. mcp__lexi_runner__*)."
+        ),
     )
+    allowed_builtin_tools: list[str] = Field(
+        default_factory=list,
+        description=(
+            "--allowedTools rules for Claude's built-in tools in full_tools mode (e.g. Bash, "
+            "Read, Edit). Under dontAsk a tool outside the list is denied, never prompted."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _one_runner_mode(self) -> "ClaudeStreamConfig":
+        if self.full_tools and self.read_only_mcp_only:
+            raise ValueError(
+                "claude_stream.full_tools and claude_stream.read_only_mcp_only are exclusive; "
+                "set one"
+            )
+        if self.full_tools and not self.allowed_builtin_tools:
+            raise ValueError(
+                "claude_stream.full_tools needs claude_stream.allowed_builtin_tools (the "
+                "built-in tools the runner may use); set it, or turn full_tools off"
+            )
+        return self
+
     setting_sources: str = Field(
         default="",
         description=(
@@ -673,8 +709,8 @@ class ClaudeStreamConfig(BaseModel):
             "included) to a regular file inside it. A configured file that is outside the "
             "workspace, missing or malformed, or uses a server field Skuld does not carry "
             "over (a server's name is its key, so a 'name' field is refused too), fails "
-            "the start. With read_only_mcp_only the session runs only these servers and "
-            "Forge's own MCP."
+            "the start. With read_only_mcp_only or full_tools the session runs only these "
+            "servers and Forge's own MCP."
         ),
     )
     control_timeout_s: float = Field(

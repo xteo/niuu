@@ -148,6 +148,8 @@ class PersistentSubprocessTransport(CLITransport):
         model_gateway_token: str = "",
         read_only_mcp_only: bool = False,
         allowed_mcp_tools: list[str] | None = None,
+        full_tools: bool = False,
+        allowed_builtin_tools: list[str] | None = None,
         reasoning_effort: str | None = None,
         setting_sources: str = "",
         fallback_model: str = "",
@@ -162,11 +164,27 @@ class PersistentSubprocessTransport(CLITransport):
         self.workspace_dir = workspace_dir
         self._session_tools = session_tools
         self._model = model
+        if read_only_mcp_only and full_tools:
+            raise ValueError(
+                "read_only_mcp_only and full_tools are exclusive: set one of "
+                "claude_stream.read_only_mcp_only and claude_stream.full_tools"
+            )
+        if full_tools and not allowed_builtin_tools:
+            raise ValueError(
+                "full_tools needs allowed_builtin_tools: set claude_stream.allowed_builtin_tools"
+            )
         self._read_only_mcp_only = read_only_mcp_only
+        self._full_tools = full_tools
+        # Both runner modes (LEX-3002 read-only, LEX-3029 full tools) are strict:
+        # only the session's MCP servers, every one required at init, tool search
+        # off, and permissions decided by --allowedTools under dontAsk (no stdio
+        # permission peer, so nothing can wait for a human answer).
+        self._strict_runner = read_only_mcp_only or full_tools
         self._allowed_mcp_tools = list(allowed_mcp_tools or [])
-        self._skip_permissions = skip_permissions and not read_only_mcp_only
+        self._allowed_builtin_tools = list(allowed_builtin_tools or []) if full_tools else []
+        self._skip_permissions = skip_permissions and not self._strict_runner
         self._claude_permission_mode = resolve_claude_permission_mode(claude_permission_mode)
-        self._agent_teams = agent_teams and not read_only_mcp_only
+        self._agent_teams = agent_teams and not self._strict_runner
         self._system_prompt = system_prompt
         self._initial_prompt = initial_prompt
         self._ask_user_question_enabled = ask_user_question_enabled
@@ -181,7 +199,7 @@ class PersistentSubprocessTransport(CLITransport):
         # when no turn is awaiting completion.
         self._turn_done: asyncio.Event | None = None
         self._reader_error: Exception | None = None
-        self._required_mcp_ready = not read_only_mcp_only
+        self._required_mcp_ready = not self._strict_runner
         # Seeding the session id makes the FIRST spawn pass ``--resume``,
         # which reattaches to an imported/external Claude session.
         self._session_id: str | None = resume_session_id or None
@@ -730,18 +748,13 @@ class PersistentSubprocessTransport(CLITransport):
             cmd.extend(["--setting-sources", self._setting_sources])
         if self._replay_user_messages:
             cmd.append("--replay-user-messages")
-        if self._read_only_mcp_only:
-            cmd.extend(
-                [
-                    "--tools",
-                    "",
-                    "--strict-mcp-config",
-                    "--permission-mode",
-                    "dontAsk",
-                ]
-            )
-            if self._allowed_mcp_tools:
-                cmd.extend(["--allowedTools", ",".join(self._allowed_mcp_tools)])
+        if self._strict_runner:
+            if self._read_only_mcp_only:
+                cmd.extend(["--tools", ""])
+            cmd.extend(["--strict-mcp-config", "--permission-mode", "dontAsk"])
+            allowed = [*self._allowed_builtin_tools, *self._allowed_mcp_tools]
+            if allowed:
+                cmd.extend(["--allowedTools", ",".join(allowed)])
         elif self._ask_user_question_enabled:
             # Do NOT pass --permission-mode bypassPermissions in this mode —
             # bypass auto-allows every tool and gives us no way to intercept
@@ -780,7 +793,7 @@ class PersistentSubprocessTransport(CLITransport):
             self._consumed_uuid = None
             await self._finish_undelivered([running], "its turn did not finish: Claude exited")
         self._reader_error = None
-        self._required_mcp_ready = not self._read_only_mcp_only
+        self._required_mcp_ready = not self._strict_runner
         cmd = self._build_command()
         # Subscription auth by default (SKULD__CLAUDE_AUTH); the gateway when set.
         env = claude_spawn_env(
@@ -789,7 +802,7 @@ class PersistentSubprocessTransport(CLITransport):
         )
         if self._agent_teams:
             env["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] = "1"
-        if self._read_only_mcp_only:
+        if self._strict_runner:
             env[_TOOL_SEARCH_ENV] = "false"
         _, shim_env = ensure_codex_tool_shims(
             self.workspace_dir,
@@ -830,9 +843,9 @@ class PersistentSubprocessTransport(CLITransport):
             if self._queue:
                 # Messages kept across a respawn go to the new process.
                 self._queue_wakeup.set()
-        # Read-only mode never routes permissions over stdio, so it has no
+        # The runner modes never route permissions over stdio, so they have no
         # control-protocol peer to register (interrupt works without it).
-        if self._ask_user_question_enabled and not self._read_only_mcp_only:
+        if self._ask_user_question_enabled and not self._strict_runner:
             # Register as the control-protocol peer so the CLI routes
             # can_use_tool permission requests to us over stdout (instead of
             # auto-handling them).
@@ -1097,7 +1110,7 @@ class PersistentSubprocessTransport(CLITransport):
                         self._session_id = sid
                     if data.get("subtype") == "init":
                         self._capture_init_commands(data)
-                        if self._read_only_mcp_only:
+                        if self._strict_runner:
                             require_connected_mcp_servers(
                                 data.get("mcp_servers"),
                                 {

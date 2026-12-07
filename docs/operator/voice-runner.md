@@ -54,6 +54,26 @@ Forge cannot give.
 | Message echo | `voice_runner.replay_user_messages` | on (`--replay-user-messages`) |
 | Forge MCP grants | `voice_runner.forge_mcp_grants` | `message`, so the runner's `send_message` is recorded with the runner as sender |
 
+### Full tools (LEX-3029)
+
+`voice_runner.full_tools: true` in Forge's config gives every voiceRunner Claude's
+built-in tools, so it can do real work (shell, file reads and edits, web). The
+runner then starts without `--tools ""`, and `--allowedTools` is
+`voice_runner.builtin_tools` (default: `Bash`, `Read`, `Edit`, `Write`, `Glob`,
+`Grep`, `NotebookEdit`, `WebFetch`, `WebSearch`, `Task`, `Agent`, `TodoWrite`,
+`Monitor`, `TaskStop`, `Skill`; scheduling, worktree, notification and
+`AskUserQuestion` tools are left out) followed by the MCP allowlist. Everything
+else in the table stays: `--strict-mcp-config`, `--permission-mode dontAsk` (a tool
+outside the allowlist is denied, never prompted, so a headless runner cannot
+stall; `AskUserQuestion` is not allowed and there is no stdio permission peer),
+tool search off, the same MCP servers (each must connect at init), setting
+sources, fallback model, echo, effort and grants. Only Forge config can turn it
+on; a request's `launch_spec` object cannot. The broker gets
+`claude_stream.full_tools` and `claude_stream.allowed_builtin_tools`; Skuld refuses
+`full_tools` together with `read_only_mcp_only`, without built-in tools, or on a
+transport other than PersistentSubprocess. Off (the default) the broker values
+and the command are exactly the read-only ones.
+
 The broker receives these as `SKULD__TRANSPORT_ADAPTER` and `SKULD__CLAUDE_STREAM`
 (`claude_stream.*` in Skuld's config). Only the local process pod manager passes
 `claude_stream` today, which is where the runner lives; Forge refuses voiceRunner

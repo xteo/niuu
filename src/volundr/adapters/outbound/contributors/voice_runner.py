@@ -2,8 +2,9 @@
 
 Turns ``workload_config.launch_spec = "voiceRunner"`` into broker values: the
 PersistentSubprocess transport and its ``claude_stream`` settings (read-only
-MCP mode, allowlist, MCP config file, setting sources, fallback model, message
-echo), plus the effort when the request gives none. It runs after the session
+MCP mode, or full tools when Forge's ``voice_runner.full_tools`` is on;
+allowlist, MCP config file, setting sources, fallback model, message echo),
+plus the effort when the request gives none. It runs after the session
 definition, so its transport replaces the definition's. Sessions that name no
 launch spec get nothing from it.
 """
@@ -30,6 +31,8 @@ def voice_runner_defaults(config: VoiceRunnerLaunchConfig) -> VoiceRunnerSpec:
         replay_user_messages=config.replay_user_messages,
         reasoning_effort=config.reasoning_effort,
         forge_mcp_grants=tuple(grant.value for grant in config.forge_mcp_grants),
+        full_tools=config.full_tools,
+        builtin_tools=tuple(config.builtin_tools),
     )
 
 

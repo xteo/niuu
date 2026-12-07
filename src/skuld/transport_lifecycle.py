@@ -149,6 +149,8 @@ class TransportLifecycleMixin:
             # (off) leaves them as they were.
             "read_only_mcp_only": self._settings.claude_stream.read_only_mcp_only,
             "allowed_mcp_tools": list(self._settings.claude_stream.allowed_mcp_tools),
+            "full_tools": self._settings.claude_stream.full_tools,
+            "allowed_builtin_tools": list(self._settings.claude_stream.allowed_builtin_tools),
             "setting_sources": self._settings.claude_stream.setting_sources,
             "fallback_model": self._settings.claude_stream.fallback_model,
             "replay_user_messages": self._settings.claude_stream.replay_user_messages,
@@ -197,6 +199,14 @@ class TransportLifecycleMixin:
         kwargs = self._build_transport_kwargs()
         if "codex_auth_provider" in sig.parameters:
             kwargs["codex_auth_provider"] = self._create_codex_auth_provider()
+        if kwargs["full_tools"] and "full_tools" not in sig.parameters:
+            # A transport that cannot run Claude as a full-tools runner would start
+            # an ordinary session with the node's MCP servers and permission mode.
+            raise ValueError(
+                f"claude_stream.full_tools is set but transport adapter {adapter_path!r} "
+                "cannot run it; use skuld.transports.persistent_subprocess."
+                "PersistentSubprocessTransport or turn full_tools off"
+            )
         filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
         logger.info("Using %s (adapter: %s)", cls.__name__, adapter_path)
         if "claude_permission_mode" in sig.parameters:

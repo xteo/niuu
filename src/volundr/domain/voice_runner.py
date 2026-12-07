@@ -1,9 +1,12 @@
 """The ``voiceRunner`` launch spec (LEX-3002, design LEX-3000 §1.3).
 
 A session created with ``workload_config.launch_spec = "voiceRunner"`` runs Claude
-on the PersistentSubprocess (stream-json) transport, read-only and limited to MCP
-tools: no built-in tools, only the servers of the spec's MCP config file plus
-Forge's own MCP, and of their tools only the allowlist. Its Forge MCP credential
+on the PersistentSubprocess (stream-json) transport with only the servers of the
+spec's MCP config file plus Forge's own MCP, and of their tools only the allowlist.
+By default it is read-only: no built-in tools. With Forge's
+``voice_runner.full_tools`` on (LEX-3029) it also has Claude's built-in tools
+(Bash, Read, Edit, …) named in ``voice_runner.builtin_tools``; everything else
+stays the same. That switch is Forge config only, never a request override. Its Forge MCP credential
 carries the spec's grants (``message``), so the runner's ``send_message`` is
 recorded with the runner session as the sender.
 
@@ -50,20 +53,25 @@ class VoiceRunnerSpec:
     replay_user_messages: bool
     reasoning_effort: str
     forge_mcp_grants: tuple[str, ...]
+    full_tools: bool = False
+    builtin_tools: tuple[str, ...] = ()
 
     def broker_values(self) -> dict[str, Any]:
         """The broker values (Helm-shaped) that select and configure the transport."""
-        return {
-            "transportAdapter": self.transport_adapter,
-            "claudeStream": {
-                "read_only_mcp_only": True,
+        stream: dict[str, Any] = {"read_only_mcp_only": not self.full_tools}
+        if self.full_tools:
+            stream["full_tools"] = True
+            stream["allowed_builtin_tools"] = list(self.builtin_tools)
+        stream.update(
+            {
                 "allowed_mcp_tools": list(self.allowed_mcp_tools),
                 "mcp_config_file": self.mcp_config_file,
                 "setting_sources": self.setting_sources,
                 "fallback_model": self.fallback_model,
                 "replay_user_messages": self.replay_user_messages,
-            },
-        }
+            }
+        )
+        return {"transportAdapter": self.transport_adapter, "claudeStream": stream}
 
 
 def requested_launch_spec(workload_config: Mapping[str, Any] | None) -> tuple[str, dict]:

@@ -1791,7 +1791,8 @@ class ToolResultPreviewConfig(BaseModel):
 
 class VoiceRunnerLaunchConfig(BaseModel):
     """The ``voiceRunner`` launch spec (LEX-3002): Claude on the stream-json
-    transport, read-only and limited to MCP tools.
+    transport, limited to its MCP servers; read-only unless ``full_tools`` is on
+    (LEX-3029).
 
     A session asks for it with ``workload_config.launch_spec: voiceRunner``; see
     ``volundr.domain.voice_runner``. The request may override
@@ -1836,6 +1837,39 @@ class VoiceRunnerLaunchConfig(BaseModel):
         default_factory=lambda: [ForgeMcpGrant.MESSAGE],
         description="Forge MCP grants a voiceRunner session's credential carries.",
     )
+    full_tools: bool = Field(
+        default=False,
+        description=(
+            "Give the runner Claude's built-in tools (LEX-3029): off runs it read-only "
+            "(--tools ''); on drops --tools '' and allows builtin_tools as well as "
+            "allowed_mcp_tools. Strict MCP config, dontAsk and everything else stay."
+        ),
+    )
+    builtin_tools: list[str] = Field(
+        default_factory=lambda: [
+            # Claude Code 2.1.331's work tools; a name the CLI lacks is harmless.
+            "Bash",
+            "Read",
+            "Edit",
+            "Write",
+            "Glob",
+            "Grep",
+            "NotebookEdit",
+            "WebFetch",
+            "WebSearch",
+            "Task",
+            "Agent",
+            "TodoWrite",
+            "Monitor",
+            "TaskStop",
+            "Skill",
+        ],
+        description=(
+            "Claude --allowedTools rules for built-in tools when full_tools is on. The "
+            "runner runs under --permission-mode dontAsk, so a tool outside this list and "
+            "allowed_mcp_tools is denied, never prompted."
+        ),
+    )
 
     @field_validator("mcp_config_file")
     @classmethod
@@ -1846,6 +1880,13 @@ class VoiceRunnerLaunchConfig(BaseModel):
     @classmethod
     def _tool_rules(cls, value: list[str]) -> list[str]:
         return allowed_mcp_tool_rules(value)
+
+    @field_validator("builtin_tools")
+    @classmethod
+    def _builtin_rules(cls, value: list[str]) -> list[str]:
+        if not value or not all(isinstance(rule, str) and rule.strip() for rule in value):
+            raise ValueError("voice_runner.builtin_tools must be a nonempty list of tool rules")
+        return [rule.strip() for rule in value]
 
 
 class ForgeMcpConfig(BaseModel):
