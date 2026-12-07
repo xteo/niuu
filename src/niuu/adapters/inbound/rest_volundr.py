@@ -2554,6 +2554,9 @@ def create_volundr_router(
             # LEX-2110: POST /sessions/{id}/files/resolve, when the node serves it.
             "resolve_path": node_capabilities.get("resolve_path") is True,
             "present_by_path": node_capabilities.get("resolve_path") is True,
+            # LEX-3033: POST /sessions/{id}/open-url/{request_id}/result, when the node
+            # serves it (this facade relays it to the owning node).
+            "open_url": node_capabilities.get("open_url") is True,
         }
         return flags
 

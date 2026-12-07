@@ -10,6 +10,7 @@ contract shared by the broker, Forge and the apps, not tunables.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import unicodedata
@@ -17,6 +18,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
+
+import idna
 
 #: The ``tool_use`` name of the card and the turn metadata flag that marks its turns.
 OPEN_URL_TOOL_NAME = "open_url"
@@ -85,26 +88,101 @@ def _forbidden_char(char: str) -> bool:
     return char.isspace() or unicodedata.category(char) in {"Cc", "Cf", "Zl", "Zp"}
 
 
+def _has_format_or_control(text: str) -> bool:
+    # Controls and format characters (bidi overrides, zero-width) in display text.
+    return any(unicodedata.category(char) in {"Cc", "Cf"} for char in text)
+
+
 def _ascii_escape(text: str) -> str:
     """Percent-encode every non-ASCII character (UTF-8); ASCII is kept as written."""
     return "".join(char if ord(char) < 128 else quote(char, safe="") for char in text)
 
 
+#: One DNS label as the browser will look it up: letters, digits, ``-`` and ``_``.
+_LDH_LABEL_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$")
+#: A WHATWG "ends in a number" last label: decimal, or ``0x`` hex. Such a host is parsed
+#: by browsers as IPv4 (``0x7f.1`` is 127.0.0.1), so only strict dotted-decimal passes.
+_NUMERIC_LABEL_RE = re.compile(r"^(?:[0-9]+|0[xX][0-9a-fA-F]*)$")
+_IPV4_OCTET_RE = re.compile(r"^(?:0|[1-9][0-9]{0,2})$")
+#: Longest host name (RFC 1035) in its ASCII form, without a trailing dot.
+MAX_HOST_CHARS = 253
+
+#: Script groups that may share a label (UTS #39 "highly restrictive"): Latin with the
+#: Japanese, Korean or Chinese scripts. Any other mix shows the ``xn--`` A-label.
+_SCRIPT_GROUPS = (
+    frozenset({"LATIN", "CJK", "HIRAGANA", "KATAKANA", "KATAKANA-HIRAGANA"}),
+    frozenset({"LATIN", "CJK", "HANGUL"}),
+    frozenset({"LATIN", "CJK", "BOPOMOFO"}),
+)
+
+
+def _host_refused(message: str) -> OpenUrlRefusedError:
+    return OpenUrlRefusedError(RefusalCode.HOST, message)
+
+
 def _ascii_host(host: str) -> str:
+    """The host's lower-case ASCII form, by non-transitional UTS #46 like browsers.
+
+    ``faß.de`` stays ``xn--fa-hia.de`` (IDNA2003 would map it to ``fass.de``, a
+    different site than the one a browser opens)."""
     if host.isascii():
         return host.lower()
     try:
-        return host.encode("idna").decode("ascii").lower()
-    except UnicodeError:
-        raise OpenUrlRefusedError(RefusalCode.HOST, "the host is not a valid domain name") from None
+        # idna (>= 3.19 here) maps UTS #46 non-transitionally only (its ``transitional``
+        # argument is deprecated and ignored), which is what browsers do.
+        return idna.encode(host, uts46=True).decode("ascii").lower()
+    except (idna.IDNAError, UnicodeError):
+        raise _host_refused("the host is not a valid domain name") from None
+
+
+def _check_dns_host(ascii_host: str) -> None:
+    """Refuse a host a browser would read differently than it is shown.
+
+    Allowed: LDH labels (letters, digits, ``-``, ``_``; IDN as A-labels), or, when the
+    last label is numeric, a strict dotted-decimal IPv4 (no octal, hex or short forms).
+    """
+    name = ascii_host[:-1] if ascii_host.endswith(".") else ascii_host
+    if not name or len(name) > MAX_HOST_CHARS:
+        raise _host_refused("url has an invalid host name")
+    labels = name.split(".")
+    if _NUMERIC_LABEL_RE.fullmatch(labels[-1]):
+        if len(labels) != 4 or not all(
+            _IPV4_OCTET_RE.fullmatch(label) and int(label) <= 255 for label in labels
+        ):
+            raise _host_refused("an IPv4 host must be four decimal numbers 0-255")
+        return
+    if not all(_LDH_LABEL_RE.fullmatch(label) for label in labels):
+        raise _host_refused("url host may hold only letters, digits, '-', '_' and dots")
+
+
+def _label_scripts(label: str) -> set[str]:
+    """The scripts of a U-label's letters (digits, ``-`` and marks are script-neutral)."""
+    scripts: set[str] = set()
+    for char in label:
+        if not unicodedata.category(char).startswith("L"):
+            continue
+        scripts.add(unicodedata.name(char, "UNKNOWN").split(" ", 1)[0])
+    return scripts
+
+
+def _single_script(scripts: set[str]) -> bool:
+    return len(scripts) <= 1 or any(scripts <= group for group in _SCRIPT_GROUPS)
+
+
+def _display_label(label: str) -> str:
+    if not label.startswith("xn--"):
+        return label
+    try:
+        unicode_label = idna.decode(label)
+    except (idna.IDNAError, UnicodeError):
+        return label  # punycode-shaped but not valid IDNA: show it as written
+    # A label mixing scripts (Cyrillic "а" in "аpple") is shown as its A-label, so a
+    # look-alike never reads as the real name (LEX-3033 r1 M1 lead decision).
+    return unicode_label if _single_script(_label_scripts(unicode_label)) else label
 
 
 def _display_host(ascii_host: str) -> str:
-    try:
-        return ascii_host.encode("ascii").decode("idna")
-    except UnicodeError:
-        # A label that is punycode-shaped but not valid IDNA: show it as written.
-        return ascii_host
+    return ".".join(_display_label(label) for label in ascii_host.split("."))
 
 
 def normalize_open_url(raw: Any) -> NormalizedUrl:
@@ -134,19 +212,28 @@ def normalize_open_url(raw: Any) -> NormalizedUrl:
         raise OpenUrlRefusedError(
             RefusalCode.USERINFO, "url must not carry user:password@; never put credentials in it"
         )
+    # Browsers read "\\" as "/" and decode "%" in a host, so "evil.org\\.example.com"
+    # or "example.com%2eevil.org" would open a host other than the one shown (and "%"
+    # also carries IPv6 zone ids). Neither has a place in an authority we accept.
+    if "\\" in parts.netloc or "%" in parts.netloc:
+        raise _host_refused("url host must not contain '\\' or '%'")
     try:
         hostname = parts.hostname
         port = parts.port
     except ValueError:
-        raise OpenUrlRefusedError(RefusalCode.HOST, "url has an invalid host or port") from None
+        raise _host_refused("url has an invalid host or port") from None
     if not hostname:
-        raise OpenUrlRefusedError(RefusalCode.HOST, "url has no host")
-    if ":" in hostname:  # an IPv6 literal: ASCII by construction
-        ascii_host = hostname.lower()
+        raise _host_refused("url has no host")
+    if ":" in hostname:  # an IPv6 literal
+        try:
+            ascii_host = str(ipaddress.IPv6Address(hostname))
+        except ValueError:
+            raise _host_refused("url has an invalid IPv6 host") from None
         netloc_host = f"[{ascii_host}]"
         display = ascii_host
     else:
         ascii_host = _ascii_host(hostname)
+        _check_dns_host(ascii_host)
         netloc_host = ascii_host
         display = _display_host(ascii_host)
     netloc = netloc_host if port is None else f"{netloc_host}:{port}"
@@ -164,6 +251,9 @@ def normalize_open_url(raw: Any) -> NormalizedUrl:
             RefusalCode.LENGTH,
             f"url is longer than {MAX_OPEN_URL_CHARS} characters once encoded",
         )
+    reparsed = urlsplit(url)
+    if (reparsed.hostname or "").lower() != ascii_host.strip("[]") or reparsed.port != port:
+        raise _host_refused("url host does not survive normalisation unchanged")
     return NormalizedUrl(url=url, scheme=scheme, host=ascii_host, display_host=display)
 
 
@@ -174,7 +264,7 @@ def normalize_reason(raw: Any) -> str:
     if not isinstance(raw, str):
         raise OpenUrlRefusedError(RefusalCode.REASON, "reason must be text")
     reason = " ".join(raw.split())
-    if any(unicodedata.category(char) in {"Cc", "Cf"} for char in reason):
+    if _has_format_or_control(reason):
         raise OpenUrlRefusedError(RefusalCode.REASON, "reason must be plain text")
     if len(reason) > MAX_OPEN_URL_REASON_CHARS:
         raise OpenUrlRefusedError(
@@ -188,15 +278,18 @@ def normalize_result(body: Any) -> tuple[str, str, str | None]:
     if not isinstance(body, dict):
         raise OpenUrlRefusedError(RefusalCode.OUTCOME, "body must be a JSON object")
     outcome = body.get("outcome")
-    if outcome not in OUTCOMES:
+    # Strings first: an unhashable value (a list, an object) must refuse, not raise.
+    if not isinstance(outcome, str) or outcome not in OUTCOMES:
         raise OpenUrlRefusedError(RefusalCode.OUTCOME, "outcome must be opened or declined")
     device = body.get("device")
-    if device not in DEVICES:
+    if not isinstance(device, str) or device not in DEVICES:
         raise OpenUrlRefusedError(RefusalCode.DEVICE, "device must be iphone, mac or ipad")
     raw_name = body.get("device_name")
     if raw_name is not None and not isinstance(raw_name, str):
         raise OpenUrlRefusedError(RefusalCode.DEVICE, "device_name must be text")
     name = " ".join((raw_name or "").split()) or None
+    if name is not None and _has_format_or_control(name):
+        raise OpenUrlRefusedError(RefusalCode.DEVICE, "device_name must be plain text")
     if name is not None and len(name) > MAX_DEVICE_NAME_CHARS:
         raise OpenUrlRefusedError(
             RefusalCode.DEVICE, f"device_name is longer than {MAX_DEVICE_NAME_CHARS} characters"

@@ -96,6 +96,14 @@ def _create(client, **body) -> dict:
 
 
 RESULT = {"outcome": "opened", "device": "iphone", "device_name": "Damien's iPhone"}
+#: Forge's proxied call carries the user's credential, never the broker's loopback token.
+FORGE_CALL = {"authorization": "Bearer user-jwt-from-forge", "x-niuu-room-role": "owner"}
+
+
+def _post_result(client, request_id: str, *, json: dict, headers: dict | None = None):
+    return client.post(
+        f"/api/open-url/{request_id}/result", json=json, headers={**FORGE_CALL, **(headers or {})}
+    )
 
 
 # --------------------------------------------------------------------------- validation
@@ -190,7 +198,7 @@ def test_a_request_emits_the_contract_tool_use_turn_and_an_attention_notice(clie
     assert created["status"] == "pending"
     assert created["expires_at"] == "2026-12-07T12:10:00Z"
     assert created["display_host"] == "example.com"
-    assert created["default_wait_seconds"] == 300
+    assert created["default_wait_seconds"] == 90
 
     card, notice = _turns()
     assert card.role == "assistant"
@@ -233,7 +241,7 @@ def test_a_request_emits_the_contract_tool_use_turn_and_an_attention_notice(clie
 def test_unknown_or_malformed_ids_are_404(client):
     assert client.get("/api/open-url/ou_" + "0" * 32).status_code == 404
     assert client.get("/api/open-url/not-an-id").status_code == 404
-    assert client.post("/api/open-url/ou_" + "0" * 32 + "/result", json=RESULT).status_code == 404
+    assert _post_result(client, "ou_" + "0" * 32, json=RESULT).status_code == 404
 
 
 # --------------------------------------------------------------------------- results
@@ -242,7 +250,7 @@ def test_unknown_or_malformed_ids_are_404(client):
 def test_pending_to_opened_through_the_result_route(client, clock):
     request_id = _create(client)["request_id"]
     clock.advance(30)
-    response = client.post(f"/api/open-url/{request_id}/result", json=RESULT)
+    response = _post_result(client, request_id, json=RESULT)
     assert response.status_code == 200, response.text
     assert response.json() == {
         "request_id": request_id,
@@ -260,11 +268,18 @@ def test_pending_to_opened_through_the_result_route(client, clock):
             "resolved_at": "2026-12-07T12:00:30Z",
         }
     ]
-    result_turn = _turns()[-1]
+    result_turn, resolving = _turns()[-2:]
     assert result_turn.parts[0]["type"] == "tool_result"
     assert result_turn.metadata["open_url"] is True
     assert result_turn.content == "Opened on Damien's iPhone: example.com"
-    assert client.logged[-1]["turn"]["id"] == result_turn.id
+    assert [frame["turn"]["id"] for frame in client.logged[-2:]] == [result_turn.id, resolving.id]
+    # r1 L2: an info notice resolving the attention one (same correlation id).
+    (part,) = resolving.parts
+    assert part["name"] == NOTIFICATION_TOOL_NAME
+    assert part["input"]["kind"] == "info"
+    assert part["input"]["title"] == "Opened on Damien's iPhone: example.com"
+    assert part["input"]["correlation_id"] == request_id
+    assert part["input"]["resolves"] == [request_id]
     assert client.get(f"/api/open-url/{request_id}").json()["status"] == "opened"
     # Opened requests do not expire later.
     clock.advance(3600)
@@ -274,10 +289,8 @@ def test_pending_to_opened_through_the_result_route(client, clock):
 
 def test_the_second_result_is_409_with_the_first_device(client):
     request_id = _create(client)["request_id"]
-    assert client.post(f"/api/open-url/{request_id}/result", json=RESULT).status_code == 200
-    later = client.post(
-        f"/api/open-url/{request_id}/result", json={"outcome": "declined", "device": "mac"}
-    )
+    assert _post_result(client, request_id, json=RESULT).status_code == 200
+    later = _post_result(client, request_id, json={"outcome": "declined", "device": "mac"})
     assert later.status_code == 409
     body = later.json()
     assert body["status"] == "opened" and body["device"] == "iphone"
@@ -287,9 +300,7 @@ def test_the_second_result_is_409_with_the_first_device(client):
 
 def test_declined_is_recorded(client):
     request_id = _create(client)["request_id"]
-    response = client.post(
-        f"/api/open-url/{request_id}/result", json={"outcome": "declined", "device": "mac"}
-    )
+    response = _post_result(client, request_id, json={"outcome": "declined", "device": "mac"})
     assert response.status_code == 200
     assert _results(request_id)[0]["status"] == "declined"
     assert _results(request_id)[0]["device"] == "mac"
@@ -299,11 +310,11 @@ def test_declined_is_recorded(client):
 def test_a_result_after_expiry_is_410_and_expiry_is_recorded_once(client, clock):
     request_id = _create(client, ttl=60)["request_id"]
     clock.advance(61)
-    late = client.post(f"/api/open-url/{request_id}/result", json=RESULT)
+    late = _post_result(client, request_id, json=RESULT)
     assert late.status_code == 410
     assert late.json()["status"] == "expired"
     assert "device" not in late.json()
-    again = client.post(f"/api/open-url/{request_id}/result", json=RESULT)
+    again = _post_result(client, request_id, json=RESULT)
     assert again.status_code == 410
     assert client.get(f"/api/open-url/{request_id}").json()["status"] == "expired"
     assert _results(request_id) == [{"status": "expired", "resolved_at": "2026-12-07T12:01:01Z"}]
@@ -328,16 +339,14 @@ def test_a_status_read_expires_lazily_once(client, clock):
 )
 def test_a_bad_result_body_is_400_and_keeps_the_request_pending(client, body, code):
     request_id = _create(client)["request_id"]
-    response = client.post(f"/api/open-url/{request_id}/result", json=body)
+    response = _post_result(client, request_id, json=body)
     assert response.status_code == 400 and response.json()["code"] == code
     assert client.get(f"/api/open-url/{request_id}").json()["status"] == "pending"
 
 
 def test_a_viewer_cannot_post_a_result(client):
     request_id = _create(client)["request_id"]
-    response = client.post(
-        f"/api/open-url/{request_id}/result", json=RESULT, headers={"x-niuu-room-role": "viewer"}
-    )
+    response = _post_result(client, request_id, json=RESULT, headers={"x-niuu-room-role": "viewer"})
     assert response.status_code == 403
 
 
@@ -348,7 +357,7 @@ def test_logs_name_the_id_scheme_and_host_only(client, caplog):
     caplog.set_level(logging.DEBUG)
     secret_url = "https://example.org/cb/path-secret?code=SECRETCODE&state=abc#frag-token"
     request_id = _create(client, url=secret_url)["request_id"]
-    client.post(f"/api/open-url/{request_id}/result", json=RESULT)
+    _post_result(client, request_id, json=RESULT)
     client.post("/api/open-url", json={"url": "ftp://example.org/x?code=SECRETCODE"})
     text = "\n".join(record.getMessage() for record in caplog.records)
     assert f"{request_id} requested https://example.org" in text
@@ -492,3 +501,135 @@ async def test_rebuild_ignores_turns_that_are_not_open_url_cards():
     ]
     assert await book.rebuild(turns) == 0
     assert book.requests == {}
+
+
+# --------------------------------------------------------------------------- review round 1
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://evil.org\\.example.com/",  # browsers read "\" as "/": opens evil.org
+        "https://accounts.example.com%2eevil.org/",  # decoded: accounts.example.com.evil.org
+        "https://0x7f.1/",  # WHATWG IPv4: 127.0.0.1
+        "https://127.1/",
+        "https://010.0.0.1/",  # octal: 8.0.0.1
+        "https://256.0.0.1/",
+        "https://[fe80::1%25eth0]/",  # IPv6 zone id
+        "https://a..example.com/",
+        "https://-bad.example.com/",
+        "https://exa$mple.com/",
+    ],
+)
+def test_r1_h1_a_host_a_browser_reads_differently_is_refused(client, url):
+    response = client.post("/api/open-url", json={"url": url})
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "host"
+    assert _turns() == []
+
+
+def test_r1_h1_plain_hosts_still_pass():
+    assert normalize_open_url("https://192.168.1.10:8443/x").display_host == "192.168.1.10"
+    assert normalize_open_url("https://my_host.example.com/").host == "my_host.example.com"
+    assert normalize_open_url("http://[2001:DB8::1]/").url == "http://[2001:db8::1]/"
+    # A full-width dot or digit is what the browser maps too: shown as it opens.
+    assert normalize_open_url("https://example.com。evil.org/").display_host == (
+        "example.com.evil.org"
+    )
+
+
+def test_r1_m1_a_mixed_script_label_is_shown_as_its_a_label():
+    lookalike = normalize_open_url("https://аpple.com/")  # Cyrillic а + Latin
+    assert lookalike.url == "https://xn--pple-43d.com/"
+    assert lookalike.display_host == "xn--pple-43d.com"
+    assert normalize_open_url("https://xn--pple-43d.com/").display_host == "xn--pple-43d.com"
+    # One script per label (or Latin with Han/Kana) is shown in Unicode.
+    assert normalize_open_url("https://пример.рф/").display_host == "пример.рф"
+    assert normalize_open_url("https://例えtest.jp/").display_host == "例えtest.jp"
+    assert normalize_open_url("https://bücher.de/").display_host == "bücher.de"
+
+
+def test_r1_m2_idn_is_non_transitional_uts46_like_browsers():
+    eszett = normalize_open_url("https://faß.de/")
+    assert eszett.url == "https://xn--fa-hia.de/"  # IDNA2003 would open fass.de
+    assert eszett.display_host == "faß.de"
+    sigma = normalize_open_url("https://αως.gr/")
+    assert sigma.url == "https://xn--mxa8au.gr/"  # final sigma kept, not folded to σ
+    assert sigma.display_host == "αως.gr"
+
+
+def test_r1_m3_a_status_wait_holds_no_longer_than_the_server_cap(client, monkeypatch):
+    import time
+
+    from skuld import broker as bmod
+
+    monkeypatch.setattr(bmod.broker._settings.open_url, "server_wait_seconds", 0.2)
+    request_id = _create(client, ttl=3600)["request_id"]
+    started = time.monotonic()
+    response = client.get(f"/api/open-url/{request_id}?wait=600")
+    assert response.status_code == 200 and response.json()["status"] == "pending"
+    assert time.monotonic() - started < 1.0
+
+
+def test_r1_m3_the_default_server_cap_is_inside_forges_stop_timeout():
+    # Forge sends SIGKILL 10 s after SIGTERM; uvicorn waits for open requests first.
+    assert OpenUrlConfig().server_wait_seconds < 10
+    assert OpenUrlConfig().default_wait_seconds < 120  # Claude Code's Bash timeout
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        ({"outcome": [], "device": "iphone"}, "outcome"),
+        ({"outcome": {"a": 1}, "device": "iphone"}, "outcome"),
+        ({"outcome": "opened", "device": []}, "device"),
+        ({"outcome": "opened", "device": {"x": 1}}, "device"),
+    ],
+)
+def test_r1_m6_non_string_result_fields_are_400_not_500(client, body, code):
+    request_id = _create(client)["request_id"]
+    response = _post_result(client, request_id, json=body)
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == code
+    assert client.get(f"/api/open-url/{request_id}").json()["status"] == "pending"
+
+
+def test_r1_l1_the_session_cannot_post_its_own_result(client, module_broker_runtime):
+    request_id = _create(client)["request_id"]
+    response = _post_result(
+        client,
+        request_id,
+        json=RESULT,
+        headers={"authorization": module_broker_runtime.authorization},
+    )
+    assert response.status_code == 403
+    assert client.get(f"/api/open-url/{request_id}").json()["status"] == "pending"
+    assert _results(request_id) == []
+
+
+def test_r1_l3_device_name_must_be_plain_text(client):
+    request_id = _create(client)["request_id"]
+    for name in ("Damien‮s iPhone", "a​b", "x\x07y"):
+        response = _post_result(
+            client,
+            request_id,
+            json={"outcome": "opened", "device": "iphone", "device_name": name},
+        )
+        assert response.status_code == 400, name
+        assert response.json()["code"] == "device"
+    assert client.get(f"/api/open-url/{request_id}").json()["status"] == "pending"
+
+
+def test_r1_l2_expiry_also_resolves_the_attention_notice(client, clock):
+    request_id = _create(client, ttl=60)["request_id"]
+    clock.advance(60)
+    assert client.get(f"/api/open-url/{request_id}").json()["status"] == "expired"
+    notices = [
+        part["input"]
+        for turn in _turns()
+        for part in turn.parts
+        if part.get("name") == NOTIFICATION_TOOL_NAME
+    ]
+    assert [n["kind"] for n in notices] == ["attention", "info"]
+    assert notices[1]["resolves"] == [request_id]
+    assert notices[1]["title"] == "Expired: example.com"

@@ -7,14 +7,18 @@ never from argv or the environment.
 
 Exit codes: 0 opened (or created / still pending without ``--wait``), 3 declined,
 4 expired or the wait ended unresolved, 2 refused (bad URL or usage), 1 any other error.
-Standard output is one JSON line; a short human line goes to standard error.
+Standard output is always one JSON line (a refusal or error is
+``{"status": "refused"|"error", "code"?, "detail"}``); a short human line goes to standard
+error. With ``--wait`` the request id is printed to standard error as soon as the request
+exists, and the wait is a series of short polls (the broker answers each within
+``open_url.server_wait_seconds``) until the shim's own deadline.
 """
 
 OPEN_URL_SHIM = r'''#!/usr/bin/env python3
 """open-url <url> [--reason "..."] [--ttl SECS] [--wait [SECS]] | open-url --status <request_id>
 
 Ask the user's iPhone or Mac (Lexi app) to open a link. See the open-url skill."""
-import json, os, sys, urllib.error, urllib.parse, urllib.request
+import json, os, sys, time, urllib.error, urllib.parse, urllib.request
 
 USAGE = (
     'usage: open-url <url> [--reason "..."] [--ttl SECS] [--wait [SECS]]\n'
@@ -23,12 +27,17 @@ USAGE = (
 # 0 opened, 3 declined, 4 expired; "pending" depends on the mode (see main).
 EXIT_BY_STATUS = {"opened": 0, "declined": 3, "expired": 4}
 EXIT_OTHER, EXIT_REFUSED, EXIT_DECLINED, EXIT_EXPIRED = 1, 2, 3, 4
-# The HTTP timeout of a plain call, and the slack on top of a server-side --wait.
+# The HTTP timeout of a call; a status poll is answered within the broker's
+# open_url.server_wait_seconds, well inside it.
 CALL_TIMEOUT_S = 30
-WAIT_SLACK_S = 30
 
 
-def fail(code, message):
+def fail(code, message, refusal=None):
+    # stdout is always one JSON line, so a caller parsing it sees why it failed.
+    out = {"status": "refused" if code == EXIT_REFUSED else "error", "detail": message}
+    if code == EXIT_REFUSED:
+        out["code"] = refusal or "usage"
+    print(json.dumps(out))
     print("open-url: " + message, file=sys.stderr)
     sys.exit(code)
 
@@ -135,11 +144,9 @@ def report(state):
 
 def read_state(base, request_id, wait_s=None):
     url = base + "/" + urllib.parse.quote(request_id, safe="")
-    timeout = CALL_TIMEOUT_S
     if wait_s is not None:
         url += "?wait=" + str(wait_s)
-        timeout = wait_s + WAIT_SLACK_S
-    code, body = call("GET", url, timeout=timeout)
+    code, body = call("GET", url)
     if code == 404:
         fail(EXIT_OTHER, "no such request: " + request_id)
     if code != 200:
@@ -164,20 +171,29 @@ def main():
     code, created = call("POST", base, payload)
     if code == 400:
         why = str(created.get("code") or "invalid")
-        fail(EXIT_REFUSED, "refused (" + why + "): " + detail(created))
+        fail(EXIT_REFUSED, "refused (" + why + "): " + detail(created), refusal=why)
     if code != 200:
         fail(EXIT_OTHER, "HTTP " + str(code) + ": " + detail(created))
     request_id = created["request_id"]
     if not opts["wait"]:
         report({k: created[k] for k in ("request_id", "status", "expires_at") if k in created})
         sys.exit(0)
-    wait_s = opts["wait_s"] or created.get("default_wait_seconds")
+    wait_s = opts["wait_s"] or created.get("default_wait_seconds") or 0
+    # The id first, so an agent whose tool stops the wait can still run --status <id>.
+    early = {k: created[k] for k in ("request_id", "expires_at") if k in created}
+    print(json.dumps(early), file=sys.stderr)
     print(
         "open-url: waiting up to " + str(wait_s) + "s for the user to open "
-        + str(created.get("display_host")),
+        + str(created.get("display_host")) + " (open-url --status " + request_id + ")",
         file=sys.stderr,
     )
-    state = read_state(base, request_id, wait_s)
+    sys.stderr.flush()
+    deadline = time.monotonic() + wait_s
+    while True:
+        left = int(deadline - time.monotonic() + 0.999)
+        state = read_state(base, request_id, max(left, 0))
+        if state.get("status") != "pending" or left <= 0:
+            break
     report(state)
     if state.get("status") == "pending":
         print("open-url: the wait ended before the user answered", file=sys.stderr)

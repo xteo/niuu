@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -38,10 +39,14 @@ class FakeLoopback:
                 "display_host": "example.com",
                 "expires_at": "2026-12-07T12:10:00Z",
                 "notified": True,
-                "default_wait_seconds": 300,
+                "default_wait_seconds": 90,
             },
         )
         self.state: tuple[int, dict[str, Any]] = (200, {"request_id": RID, "status": "pending"})
+        #: When set, GETs answer these in turn (the last repeats), instead of ``state``.
+        self.states: list[tuple[int, dict[str, Any]]] = []
+        #: How long a GET holds before it answers (a broker-side wait).
+        self.hold_seconds = 0.0
         self.requests: list[dict[str, Any]] = []
         loopback = self
 
@@ -74,6 +79,14 @@ class FakeLoopback:
 
             def do_GET(self) -> None:  # noqa: N802
                 self._record(None)
+                if loopback.hold_seconds:
+                    time.sleep(loopback.hold_seconds)
+                if len(loopback.states) > 1:
+                    self._send(loopback.states.pop(0))
+                    return
+                if loopback.states:
+                    self._send(loopback.states[0])
+                    return
                 self._send(loopback.state)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -142,7 +155,6 @@ def test_without_wait_it_prints_the_request_and_exits_zero(shim, loopback):
         ({"status": "opened", "device": "iphone", "resolved_at": "2026-12-07T12:01:00Z"}, 0),
         ({"status": "declined", "device": "mac"}, 3),
         ({"status": "expired"}, 4),
-        ({"status": "pending"}, 4),  # the wait ran out before an answer
     ],
 )
 def test_wait_maps_the_outcome_to_the_exit_code(shim, loopback, state, code):
@@ -156,11 +168,69 @@ def test_wait_maps_the_outcome_to_the_exit_code(shim, loopback, state, code):
     assert parse_qs(urlsplit(get["path"]).query) == {"wait": ["45"]}
 
 
+def test_a_wait_that_runs_out_exits_four(shim, loopback):
+    loopback.state = (200, {"request_id": RID, "status": "pending"})
+    done = shim("https://example.com/x", "--wait", "1")
+    assert done.returncode == 4, done.stderr
+    assert json.loads(done.stdout)["status"] == "pending"
+    assert "ended before the user answered" in done.stderr
+
+
+def test_wait_polls_again_until_an_answer(shim, loopback):
+    """r1 M3: the broker answers each poll within a few seconds; the shim keeps polling."""
+    loopback.states = [
+        (200, {"request_id": RID, "status": "pending"}),
+        (200, {"request_id": RID, "status": "pending"}),
+        (200, {"request_id": RID, "status": "opened", "device": "mac"}),
+    ]
+    done = shim("https://example.com/x", "--wait", "60")
+    assert done.returncode == 0, done.stderr
+    gets = [r for r in loopback.requests if r["method"] == "GET"]
+    assert len(gets) == 3
+    waits = [int(parse_qs(urlsplit(g["path"]).query)["wait"][0]) for g in gets]
+    assert waits[0] == 60 and all(0 < w <= 60 for w in waits)
+
+
+def test_wait_prints_the_request_id_on_stderr_before_it_waits(shim, loopback):
+    """r1 M4: an agent whose tool stops the wait still has the id for --status."""
+    loopback.state = (200, {"request_id": RID, "status": "opened", "device": "mac"})
+    done = shim("https://example.com/x", "--wait", "5")
+    first = done.stderr.splitlines()[0]
+    assert json.loads(first) == {"request_id": RID, "expires_at": "2026-12-07T12:10:00Z"}
+    assert f"open-url --status {RID}" in done.stderr.splitlines()[1]
+
+
+def test_the_early_id_line_arrives_while_the_shim_still_waits(tmp_path, loopback):
+    """r1 M4: the id line is flushed at once, not when the process ends."""
+    token_file = tmp_path / "token"
+    token_file.write_text(TOKEN)
+    bin_dir, env = ensure_codex_tool_shims(
+        str(tmp_path / "ws"),
+        session_env={OPEN_URL_URL_ENV: loopback.url, BROKER_TOKEN_FILE_ENV: str(token_file)},
+    )
+    loopback.state = (200, {"request_id": RID, "status": "pending"})
+    loopback.hold_seconds = 3.0
+    proc = subprocess.Popen(
+        [str(bin_dir / "open-url"), "https://example.com/x", "--wait", "3"],
+        env={"PATH": "/usr/bin:/bin", **env},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        line = proc.stderr.readline()
+        assert proc.poll() is None  # still waiting
+        assert json.loads(line)["request_id"] == RID
+    finally:
+        proc.kill()
+        proc.communicate()
+
+
 def test_wait_without_seconds_uses_the_brokers_default(shim, loopback):
     loopback.state = (200, {"request_id": RID, "status": "opened", "device": "mac"})
     done = shim("--wait", "https://example.com/x")
     assert done.returncode == 0, done.stderr
-    assert parse_qs(urlsplit(loopback.requests[-1]["path"]).query) == {"wait": ["300"]}
+    assert parse_qs(urlsplit(loopback.requests[-1]["path"]).query) == {"wait": ["90"]}
     assert "on mac" in done.stderr
 
 
@@ -169,11 +239,17 @@ def test_a_refused_url_exits_two_with_its_code(shim, loopback):
     done = shim("ftp://example.com/")
     assert done.returncode == 2
     assert "refused (scheme)" in done.stderr
-    assert done.stdout == ""
+    assert json.loads(done.stdout) == {
+        "status": "refused",
+        "code": "scheme",
+        "detail": "refused (scheme): only http and https URLs can be opened",
+    }
 
 
 def test_usage_errors_exit_two(shim):
-    assert shim().returncode == 2
+    usage = shim()
+    assert usage.returncode == 2
+    assert json.loads(usage.stdout)["code"] == "usage"  # r1 L4: always one JSON line
     assert shim("--ttl", "abc", "https://example.com/").returncode == 2
     assert shim("https://a.example/", "https://b.example/").returncode == 2
     assert shim("--bogus", "https://example.com/").returncode == 2
@@ -192,9 +268,12 @@ def test_status_reads_a_request(shim, loopback):
 
 def test_other_failures_exit_one(shim, loopback, tmp_path):
     loopback.create = (500, {"detail": "boom"})
-    assert shim("https://example.com/").returncode == 1
+    failed = shim("https://example.com/")
+    assert failed.returncode == 1
+    assert json.loads(failed.stdout) == {"status": "error", "detail": "HTTP 500: boom"}
     unavailable = shim("https://example.com/", environ={})
     assert unavailable.returncode == 1 and "not available" in unavailable.stderr
+    assert json.loads(unavailable.stdout)["status"] == "error"
     missing_token = shim(
         "https://example.com/",
         environ={OPEN_URL_URL_ENV: loopback.url, BROKER_TOKEN_FILE_ENV: str(tmp_path / "none")},

@@ -62,6 +62,7 @@ logger = logging.getLogger("skuld.open_url")
 OPEN_URL_PATH = "/api/open-url"
 REQUEST_ID_PREFIX = "ou_"
 NOTIFICATION_TURN_PREFIX = "nt_"
+RESOLVED_TURN_SUFFIX = "_resolved"
 _STATUS_TEXT = {
     OpenUrlStatus.OPENED: "Opened",
     OpenUrlStatus.DECLINED: "Declined",
@@ -323,7 +324,9 @@ class OpenUrlBook:
                 "open_url_status": status.value,
             },
         )
-        await self._emit(self._broker_getter(), turn)
+        broker = self._broker_getter()
+        await self._emit(broker, turn)
+        await self._notify_resolved(broker, request, text)
         logger.info(
             "open-url: %s %s%s", request.request_id, status.value, f" on {device}" if device else ""
         )
@@ -381,6 +384,32 @@ class OpenUrlBook:
         )
         await self._emit(broker, turn)
         return bool(broker._settings.event_log_enabled and broker.volundr_api_url)
+
+    async def _notify_resolved(self, broker: Any, request: OpenUrlRequest, text: str) -> None:
+        """Close the request's attention notice: an ``info`` notice that ``resolves`` its
+        correlation id (the request id), so the feed shows it done on every device."""
+        draft = NotificationDraft(
+            kind=NotificationKind.INFO,
+            severity=NotificationSeverity.INFO,
+            title=_fit(f"{text}: {request.display_host}", MAX_TITLE_CHARS),
+            correlation_id=request.request_id,
+            resolves=[request.request_id],
+            question=False,
+        )
+        turn_id = (
+            NOTIFICATION_TURN_PREFIX
+            + request.request_id.removeprefix(REQUEST_ID_PREFIX)
+            + RESOLVED_TURN_SUFFIX
+        )
+        turn = ConversationTurn(
+            **build_notification_turn(
+                draft,
+                turn_id=turn_id,
+                session_id=str(broker.session_id),
+                created_at=datetime.now(UTC).isoformat(),
+            )
+        )
+        await self._emit(broker, turn)
 
     async def _emit(self, broker: Any, turn: ConversationTurn) -> None:
         # Same durable path as present-file: history + durable log first, then live.
@@ -468,10 +497,16 @@ def register_open_url_routes(
     book: OpenUrlBook,
     *,
     dependencies: Sequence[Depends],
-    max_wait_seconds: Callable[[], int],
+    server_wait_seconds: Callable[[], float],
+    holds_session_token: Callable[[Request], bool],
 ) -> None:
     """Mount the open-url routes: create and status for the shim (loopback token), and
-    the result route Forge proxies for the app (owner role, like every unlisted route)."""
+    the result route Forge proxies for the app (owner role, like every unlisted route).
+
+    A status wait holds at most ``server_wait_seconds`` (the shim polls again to its own
+    deadline), so a pending ``--wait`` never holds the broker's graceful shutdown past
+    Forge's stop timeout. A result that presents the session's loopback token is the
+    session itself, not the user's device, and is refused with 403."""
 
     @app.post(OPEN_URL_PATH, dependencies=list(dependencies))
     async def create_open_url(request: Request) -> Any:
@@ -486,12 +521,17 @@ def register_open_url_routes(
         if wait is not None:
             if wait < 0:
                 raise HTTPException(400, "wait must be zero or more seconds")
-            await book.wait(record, min(wait, max_wait_seconds()))
+            await book.wait(record, min(wait, server_wait_seconds()))
         await book.settle_expiry(record)
         return record.state()
 
     @app.post(OPEN_URL_PATH + "/{request_id}/result")
     async def post_open_url_result(request_id: str, request: Request) -> Any:
+        if holds_session_token(request):
+            logger.warning("open-url: refused a result presenting the session's own token")
+            raise HTTPException(
+                403, "an open-url result comes from the user's device through Forge"
+            )
         record = book.lookup(request_id)
         try:
             code, payload = await book.result(record, await _json_body(request))

@@ -567,6 +567,18 @@ def test_open_url_round_trips_through_the_real_broker(broker, forge, tmp_path) -
         ]
         time.sleep(0.1)
     assert [r["status"] for r in resolved] == ["opened"]
+    # r1 L2: the info notice that resolves the attention one reaches Forge's log as a
+    # notification draft Forge applies (``resolves`` = the request id).
+    deadline = time.monotonic() + 30
+    closing: list[Any] = []
+    while time.monotonic() < deadline and not closing:
+        closing = [
+            found[1]
+            for found in map(draft_from_log_payload, forge_payloads(forge))
+            if found and found[1].resolves == [request_id]
+        ]
+        time.sleep(0.1)
+    assert [(n.kind, n.title) for n in closing] == [("info", "Opened on Mac mini: example.com")]
     broker_log = broker["log"].read_text()
     assert request_id in broker_log
     assert "E2ESECRET" not in broker_log and "frag" not in broker_log

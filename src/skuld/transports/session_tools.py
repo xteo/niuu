@@ -45,8 +45,10 @@ OPEN_URL_INSTRUCTION = """\
 OPEN A LINK: when the user must see or act on a web page themselves (a login or OAuth consent, a \
 dashboard, a review page), run `open-url <https-url> --reason "…"`. It asks their iPhone or Mac to \
 open it: a card they open with one tap. Add `--wait` when your next step depends on it (a login): \
-it blocks until they open (exit 0) or decline (3) it, or it expires (4). Never for pages you can \
-fetch yourself, and never put secrets in the URL or the reason."""
+it blocks until they open (exit 0) or decline (3) it, or it expires (4); the default wait is 90 s. \
+It prints the request id on stderr at once: for longer waits, poll `open-url --status <id>` rather \
+than outlast your tool's timeout. Never for pages you can fetch yourself, and never put secrets in \
+the URL or the reason."""
 
 FORGE_NOTIFY_INSTRUCTION = """\
 NOTIFICATIONS: the `{server}` MCP server's `notify` tool sends the user a notification about this \

@@ -147,11 +147,17 @@ SID = "00000000-0000-4000-8000-000000000001"
 HEADERS = {"x-auth-user-id": "u1", "x-auth-tenant": "t1"}
 
 
-def _facade(status: int, payload: dict) -> tuple[TestClient, list]:
+def _facade(
+    status: int, payload: dict, node_capabilities: dict | None = None
+) -> tuple[TestClient, list]:
     from fastapi.responses import JSONResponse
 
     node = FastAPI()
     seen: list = []
+
+    @node.get("/api/v1/forge/feature-flags")
+    async def flags():
+        return {"capabilities": node_capabilities or {}}
 
     @node.post("/api/v1/forge/sessions/{sid}/open-url/{rid}/result")
     async def result(sid: str, rid: str, body: dict):
@@ -201,3 +207,10 @@ def test_the_facade_passes_other_errors_as_errors():
     )
     assert resp.status_code == 404
     assert resp.json()["detail"] == "unknown open-url request"
+
+
+@pytest.mark.parametrize(("node", "advertised"), [({"open_url": True}, True), ({}, False)])
+def test_r1_m5_the_facade_mirrors_the_nodes_open_url_capability(node, advertised):
+    client, _ = _facade(200, OPENED, node_capabilities=node)
+    caps = client.get("/api/v1/forge/feature-flags", headers=HEADERS).json()["capabilities"]
+    assert caps["open_url"] is advertised

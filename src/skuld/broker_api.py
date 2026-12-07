@@ -1041,13 +1041,18 @@ register_file_routes(app, lambda: broker)
 register_forge_mcp_routes(app, lambda: broker, dependencies=_LOOPBACK_GUARD)
 
 # open-url (LEX-3033): the shim's create/status routes hold the loopback token; the app's
-# result arrives through Forge's proxy and is owner-gated by the room-role middleware.
+# result arrives through Forge's proxy and is owner-gated by the room-role middleware. A
+# result carrying the session's own loopback token is refused: the session's tools hold
+# it, and the record must be the user's act, not the agent's.
 open_url_book = OpenUrlBook(lambda: broker)
 register_open_url_routes(
     app,
     open_url_book,
     dependencies=_LOOPBACK_GUARD,
-    max_wait_seconds=lambda: broker._settings.open_url.max_ttl_seconds,
+    server_wait_seconds=lambda: broker._settings.open_url.server_wait_seconds,
+    holds_session_token=lambda request: broker._session_runtime.accepts(
+        request.headers.get("authorization")
+    ),
 )
 
 # --------------------------------------------------------------------------- present-file

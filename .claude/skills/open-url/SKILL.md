@@ -19,16 +19,23 @@ open-url --status <request_id>
 ```
 
 - `<url>` — `http` or `https` only, with a host. No `user:password@`, no spaces or control
-  characters, at most 2048 characters. International domain names are fine (shown decoded).
+  characters, at most 2048 characters. The host is a domain name (letters, digits, `-`, `_`), a
+  dotted-decimal IPv4 or a bracketed IPv6; `%` and `\` are refused in the host part.
+  International domain names are fine: the card shows them decoded when each label is in one
+  script, and as `xn--…` when a label mixes scripts (a look-alike such as Cyrillic `аpple.com`).
 - `--reason` — one plain line (at most 280 characters) shown on the card and in the notification.
   Say what they will do there: "Sign in to Grafana so I can read the latency panel."
 - `--ttl` — how long the card stays actionable: default 600 s, at most 3600 s. It then expires.
-- `--wait` — block until they open or decline it, or it expires (default 300 s, never past the
+- `--wait` — block until they open or decline it, or it expires (default 90 s, never past the
   ttl). Use it when your next step depends on the page, such as a login whose session you then use.
+  The request id is printed on standard error as soon as the request exists. Claude Code's Bash
+  tool stops a command at 120 s, so for anything longer than about 110 s, run without `--wait` (or
+  with a short one) and poll `open-url --status <request_id>`.
 - `--status <request_id>` — read a request's state later.
 
-Standard output is one JSON line, `{"request_id", "status", "device"?, "resolved_at"?, …}`;
-a short human line goes to standard error.
+Standard output is always one JSON line, `{"request_id", "status", "device"?, "resolved_at"?, …}`,
+or for a refusal or error `{"status": "refused"|"error", "code"?, "detail"}`; a short human line
+goes to standard error.
 
 | Exit | Meaning |
 |---|---|
@@ -42,7 +49,7 @@ a short human line goes to standard error.
 
 ```bash
 open-url https://grafana.example.com/d/latency --reason "The p99 spike is on this panel; take a look."
-open-url "https://github.com/login/device" --reason "Enter code WDJB-MJHT to sign this session in to GitHub." --wait 300
+open-url "https://github.com/login/device" --reason "Enter code WDJB-MJHT to sign this session in to GitHub." --wait 90
 open-url --status ou_3f2a…
 ```
 
@@ -62,5 +69,6 @@ A per-session broker PATH shim POSTs the URL to the broker's loopback with the b
 token (read from a 0600 file, never argv or env). The broker validates and normalises the URL,
 emits a durable `open_url` tool_use turn (the card) and an `attention` notification. The app posts
 the outcome through Forge (`POST /sessions/{id}/open-url/{request_id}/result`); the first answer
-wins, and the broker records a `tool_result` answering the card (opened, declined or expired) so
-every device shows the final state. Engine-agnostic: it works the same in Claude Code and Codex.
+wins, and the broker records a `tool_result` answering the card (opened, declined or expired), and
+an `info` notice that resolves the attention one, so every device shows the final state. The
+session cannot post a result for itself: one carrying its loopback token is refused. Engine-agnostic: it works the same in Claude Code and Codex.
