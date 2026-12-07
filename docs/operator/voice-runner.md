@@ -32,8 +32,13 @@ Refused with 422 before a session exists:
 - `voiceRunner` on a Forge whose pod manager cannot hand the broker its
   `claudeStream` values (only the local process manager can; Kubernetes, Helm,
   Flux and OpenShell would start an unrestricted agent). A stored voiceRunner
-  session fails to start there for the same reason;
+  session fails to start there for the same reason: `/start` and `/resume` answer
+  422 with the same message;
 - a caller holding a session credential without the `message` grant (403).
+
+The reforge path and imported (external) sessions skip these create-time checks;
+the same checks run at start, so such a session still cannot launch a voiceRunner
+Forge cannot give.
 
 ## What the session gets
 
@@ -42,7 +47,7 @@ Refused with 422 before a session exists:
 | Transport | `voice_runner.transport_adapter` | `skuld.transports.persistent_subprocess.PersistentSubprocessTransport` |
 | Built-in tools | always | none: `--tools "" --strict-mcp-config --permission-mode dontAsk`, and `ENABLE_TOOL_SEARCH=false` (ToolSearch is gone, so deferred MCP tools would be unreachable) |
 | Tool allowlist | request, else `voice_runner.allowed_mcp_tools` | `mcp__lexi_runner__*`, `mcp__forge__send_message` |
-| MCP servers | the file `voice_runner.mcp_config_file` in the workspace, plus Forge's own MCP, and nothing else (node `mcp_servers` are left out) | `lexi-runner.mcp.json`; a missing or empty file, or a server field Skuld does not carry over (`headersHelper`, `oauth`), fails the start |
+| MCP servers | the file `voice_runner.mcp_config_file` in the workspace, plus Forge's own MCP, and nothing else (node `mcp_servers` are left out) | `lexi-runner.mcp.json`. Skuld resolves it itself: it must be relative and, symlinks resolved, a regular file inside the workspace. A missing or empty file, or a server field Skuld does not carry over (`headersHelper`, `oauth`, or a `name` field: a server's name is its key), fails the start |
 | Setting sources | `voice_runner.setting_sources` | `project,local` (no user CLAUDE.md, hooks or MCP; the workspace's own project and local settings, hooks included, still apply) |
 | Fallback model | `voice_runner.fallback_model` | `claude-sonnet-5-5` |
 | Effort | request `reasoningEffort`, else `voice_runner.reasoning_effort` | `medium` (`--effort`) |
@@ -68,8 +73,8 @@ Every broker-driven PersistentSubprocess session uses queued delivery:
   its own turn.
 - Each turn starts with `user_consumed` carrying the message's `msg_id` and
   `request_id`, before any output of that turn: from the echo when it is on, else
-  when the message is written (the transport writes only between turns). If an
-  echo never comes, `user_consumed` is sent just before the turn's `result`. The
+  from the reader just before the turn's first frame. If an echo never comes,
+  `user_consumed` is sent just before the turn's `result`. The
   broker marks a message active from that frame only, never from an earlier
   turn's output.
 - Every `result` carries the `msg_id` and `request_id` of the message whose turn it
@@ -97,7 +102,11 @@ Claude needs no `initialize` for it and ends the turn with a `result` of subtype
 acknowledges the interrupt but sends no `result` within
 `claude_stream.interrupt_result_timeout_s` (30 s), the turn is ended, its message
 is reported as `message_not_completed` naming the knob, the hit is counted
-(`interrupt_watchdog_hits` on the transport), and Claude is restarted with
-`--resume` (so a late `result` cannot end the next turn) before the queue moves on.
+(`interrupt_watchdog_hits`, in the broker's `/health` under `transport_counters`),
+and Claude is replaced: the old process is detached at once (nothing more is
+written to it or read from it, so a late `result` cannot end anything), stopped,
+and a new one started with `--resume`. Queued messages run only on the new one. A
+`stop()` during this recovery cancels it: no Claude is started after the stop, and
+every accepted message is reported.
 Capabilities (the first `capabilities` frame, or `GET /api/capabilities` on the
 broker) say `interrupt: true` and `queued_turns: true`.

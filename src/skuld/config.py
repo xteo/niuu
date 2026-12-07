@@ -627,8 +627,10 @@ class ClaudeStreamConfig(BaseModel):
         default="",
         description=(
             "A Claude MCP config file ({'mcpServers': {...}}) whose servers join the "
-            "session's, relative to the workspace or absolute. A configured file that is "
-            "missing or malformed, or uses a server field Skuld does not carry over, fails "
+            "session's: a path relative to the workspace that resolves (symlinks "
+            "included) to a regular file inside it. A configured file that is outside the "
+            "workspace, missing or malformed, or uses a server field Skuld does not carry "
+            "over (a server's name is its key, so a 'name' field is refused too), fails "
             "the start. With read_only_mcp_only the session runs only these servers and "
             "Forge's own MCP."
         ),

@@ -422,6 +422,8 @@ async def health() -> dict:
         # Questions closed without an answer, per stage and reason, and the reconcile's
         # own failures, since this broker started (LEX-1979 f).
         "question_counts": dict(sorted(broker.question_reconcile_counts.items())),
+        # Transport cap hits, e.g. interrupt_watchdog_hits (LEX-3002).
+        "transport_counters": broker.transport_counters(),
     }
 
 

@@ -40,6 +40,7 @@ from skuld.transports.mcp_config import (
     mcp_server_names,
     mcp_servers_from_claude_config,
     with_default_mcp_servers,
+    workspace_config_file,
 )
 from skuld.transports.session_tools import (
     BROKER_TOKEN_FILE_ENV,
@@ -139,10 +140,9 @@ class ForgeSessionMixin:
         configured = self._settings.claude_stream.mcp_config_file.strip()
         if not configured:
             return []
-        path = Path(configured)
-        if not path.is_absolute():
-            path = Path(self.workspace_dir) / path
-        return mcp_servers_from_claude_config(path)
+        return mcp_servers_from_claude_config(
+            workspace_config_file(Path(self.workspace_dir), configured)
+        )
 
     def _effective_mcp_server_names(self) -> list[str]:
         return mcp_server_names(self._effective_mcp_servers())

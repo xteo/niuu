@@ -12,7 +12,9 @@ DONE note):
   ``error_during_execution``.
 
 With ``FAKE_CLAUDE_SILENT_INTERRUPT=1`` it acknowledges an interrupt and ends the
-turn without any ``result`` (a CLI that drops it; LEX-3002 r1 M2).
+turn without any ``result`` (a CLI that drops it; LEX-3002 r1 M2). With
+``FAKE_CLAUDE_LATE_INTERRUPT_S=<seconds>`` the interrupted turn's ``result`` comes
+that much later instead (LEX-3002 r2 M1).
 
 Message scripts: ``TOOL <seconds> ...`` calls a sleeping tool for that long,
 anything else answers at once. Every stdin line is appended to
@@ -49,6 +51,7 @@ class FakeClaude:
     def __init__(self, argv: list[str]) -> None:
         self.replay = "--replay-user-messages" in argv
         self.silent_interrupt = os.environ.get("FAKE_CLAUDE_SILENT_INTERRUPT") == "1"
+        self.late_interrupt_s = float(os.environ.get("FAKE_CLAUDE_LATE_INTERRUPT_S") or 0)
         self.pending: deque[dict] = deque()
         self.turn: asyncio.Task | None = None
         self.mcp_servers: list[str] = []
@@ -125,6 +128,8 @@ class FakeClaude:
             )
             emit({"type": "result", "subtype": "success", "is_error": False, "result": answer})
         except asyncio.CancelledError:
+            if self.late_interrupt_s:
+                await asyncio.sleep(self.late_interrupt_s)
             if not self.silent_interrupt:
                 emit({"type": "result", "subtype": "error_during_execution", "is_error": True})
         finally:
@@ -152,7 +157,10 @@ class FakeClaude:
                 line = raw.decode().strip()
                 if not line:
                     continue
-                log.write(json.dumps({"t": time.time(), "line": json.loads(line)}) + "\n")
+                log.write(
+                    json.dumps({"t": time.time(), "pid": os.getpid(), "line": json.loads(line)})
+                    + "\n"
+                )
                 log.flush()
                 message = json.loads(line)
                 if message.get("type") == "user":

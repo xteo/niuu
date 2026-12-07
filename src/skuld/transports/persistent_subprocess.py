@@ -212,6 +212,12 @@ class PersistentSubprocessTransport(CLITransport):
         # Interrupts Claude acknowledged without ending the turn (watchdog hits).
         self.interrupt_watchdog_hits = 0
         self._watchdogs: set[asyncio.Task[None]] = set()
+        # Watchdog recovery (LEX-3002 r2): the process being replaced, detached
+        # from the transport; ``_restarting`` holds sends and the writer until
+        # the replacement is up; ``_stopping`` (set first in ``stop``) forbids it.
+        self._detached_process: asyncio.subprocess.Process | None = None
+        self._restarting = False
+        self._stopping = False
         # Queued delivery (LEX-3002): accepted messages wait here until the CLI
         # is between turns; ``_in_turn`` is the one written and not yet ended by
         # a ``result``. ``_accepted_msg_ids`` makes acceptance idempotent per
@@ -279,16 +285,32 @@ class PersistentSubprocessTransport(CLITransport):
             raise
 
     async def stop(self) -> None:
-        """Close stdin and wait for Claude to exit gracefully."""
+        """Close stdin and wait for Claude to exit gracefully.
+
+        A watchdog recovery in progress is cancelled first, and the process it
+        was replacing is stopped too: nothing is spawned after ``stop``.
+        """
+        self._stopping = True
+        current = asyncio.current_task()
+        watchdogs = [task for task in self._watchdogs if task is not current]
+        for task in watchdogs:
+            task.cancel()
+        for task in watchdogs:
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+        detached, self._detached_process = self._detached_process, None
+        if detached is not None and detached.returncode is None:
+            try:
+                await _stop_process(detached)
+            except Exception:
+                logger.debug("Error stopping the replaced Claude subprocess", exc_info=True)
+        # Nothing queued may reach a stopping process; what was accepted and
+        # not finished is reported, never dropped quietly (on every path).
+        await self._cancel_writer()
+        await self._abandon_turns("the session stopped")
         proc = self._process
         if proc is None:
             return
-        # Nothing queued may reach a stopping process; what was accepted and
-        # not finished is reported, never dropped quietly.
-        await self._cancel_writer()
-        for task in list(self._watchdogs):
-            task.cancel()
-        await self._abandon_turns("the session stopped")
         # Closing stdin signals "no more input" — Claude finishes any
         # in-flight turn (if any) and exits cleanly.
         try:
@@ -383,7 +405,9 @@ class PersistentSubprocessTransport(CLITransport):
                     msg_id,
                 )
                 return
-            if not self.is_alive:
+            if not self.is_alive and not self._restarting:
+                # During a watchdog recovery the replacement is spawned by the
+                # watchdog; the message waits in the queue for it.
                 await self._spawn()
             if msg_id:
                 self._accepted_msg_ids.add(msg_id)
@@ -425,11 +449,6 @@ class PersistentSubprocessTransport(CLITransport):
                     item.msg_id or item.uuid,
                     len(self._queue),
                 )
-                if not self._replay_user_messages:
-                    # Without the CLI's echo, the write is the turn start: the
-                    # transport writes only between turns, so Claude takes the
-                    # line at once.
-                    await self._emit_consumed(item)
 
     async def _cancel_writer(self) -> None:
         task, self._writer_task = self._writer_task, None
@@ -582,29 +601,40 @@ class PersistentSubprocessTransport(CLITransport):
         """End an interrupted turn whose ``result`` never comes (and say so).
 
         Claude is then in an unknown state: a late ``result`` would be read as
-        the end of the next message's turn. So the process is replaced (with
-        ``--resume``) before the queue moves on; the old one is never read again.
+        the end of the next message's turn. So, before anything else can run,
+        the turn is cleared and the process detached together (the writer holds,
+        the old reader stops reading). The turn is reported once; then, under
+        the send lock, the old process is stopped and a replacement spawned with
+        ``--resume``, unless the transport is stopping or a process is attached.
+        Queued messages go only to the replacement.
         """
         with suppress(TimeoutError):
             await asyncio.wait_for(item.ended.wait(), timeout=self._interrupt_result_timeout_s)
             return
-        if self._in_turn is not item:
+        if self._in_turn is not item or self._stopping:
             return
         self.interrupt_watchdog_hits += 1
+        old, self._process = self._process, None
+        self._detached_process = old
         self._in_turn = None
         self._consumed_uuid = None
-        await self._finish_undelivered(
-            [item],
-            "Claude acknowledged the interrupt but sent no result within "
-            f"claude_stream.interrupt_result_timeout_s={self._interrupt_result_timeout_s}; "
-            "the turn was ended without it and Claude restarted with --resume (raise the "
-            "knob if the CLI is slow)",
-        )
-        async with self._send_lock:
-            old, self._process = self._process, None
-            if old is not None:
-                await _stop_process(old)
-            await self._spawn()
+        self._restarting = True
+        try:
+            await self._finish_undelivered(
+                [item],
+                "Claude acknowledged the interrupt but sent no result within "
+                f"claude_stream.interrupt_result_timeout_s={self._interrupt_result_timeout_s}; "
+                "the turn was ended without it and Claude restarted with --resume (raise "
+                "the knob if the CLI is slow)",
+            )
+            async with self._send_lock:
+                if old is not None and old.returncode is None:
+                    await _stop_process(old)
+                self._detached_process = None
+                if self._process is None and not self._stopping:
+                    await self._spawn()
+        finally:
+            self._restarting = False
 
     async def _send_control_request(
         self,
@@ -741,6 +771,7 @@ class PersistentSubprocessTransport(CLITransport):
         return cmd
 
     async def _spawn(self) -> None:
+        self._stopping = False
         if self._queued_delivery and self._in_turn is not None:
             # The previous process died in a turn and its reader has not cleaned
             # up yet (it may still be in a callback). That turn is over; the
@@ -1080,6 +1111,8 @@ class PersistentSubprocessTransport(CLITransport):
                     await self._handle_replay(data)
                     continue
                 event = _filter_event(data)
+                if mtype != "result" and event is not None:
+                    await self._consume_unechoed_turn()
                 ended = await self._start_turn_end(event) if mtype == "result" else None
                 if event is not None:
                     try:
@@ -1121,6 +1154,22 @@ class PersistentSubprocessTransport(CLITransport):
             self._turn_done.set()
         if self._in_turn is not None or self._queue:
             await self._abandon_turns("Claude exited")
+
+    async def _consume_unechoed_turn(self) -> None:
+        """Without the CLI's echo, the turn's first output is its start.
+
+        Emitted from the reader, in order before that output, so the broker
+        sees ``user_consumed`` and the turn's frames in one sequence.
+        """
+        item = self._in_turn
+        if (
+            not self._queued_delivery
+            or self._replay_user_messages
+            or item is None
+            or not item.written
+        ):
+            return
+        await self._emit_consumed(item)
 
     async def _start_turn_end(self, event: dict | None) -> _QueuedMessage | None:
         """A ``result`` arrived: detach its message and name it on the frame.

@@ -5515,6 +5515,18 @@ class Broker(
         for msg_id in flipped:
             await self._broadcast_user_active(msg_id)
 
+    def transport_counters(self) -> dict[str, int]:
+        """Counters the transport keeps of its cap hits, for the health payload.
+
+        ``interrupt_watchdog_hits``: interrupts Claude acknowledged without a
+        ``result`` within ``claude_stream.interrupt_result_timeout_s`` (LEX-3002).
+        """
+        counters: dict[str, int] = {}
+        hits = getattr(self._transport, "interrupt_watchdog_hits", None)
+        if isinstance(hits, int) and not isinstance(hits, bool):
+            counters["interrupt_watchdog_hits"] = hits
+        return counters
+
     @property
     def _human_input_only(self) -> bool:
         """The transport's login lets only people drive it (agy.human_input_only)."""

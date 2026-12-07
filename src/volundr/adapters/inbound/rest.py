@@ -3571,6 +3571,12 @@ def create_router(
             return _session_response(session)
         except ForgeMcpGrantEscalationError as e:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+        except InvalidLaunchSpecError as e:
+            # A launch shape this Forge cannot give (voiceRunner on a backend that
+            # drops its restrictions, or as the registry launch_spec), as on create.
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e)
+            ) from e
         except SessionAccessDeniedError:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

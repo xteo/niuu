@@ -8,6 +8,7 @@ launch spec launches exactly as before.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 
@@ -369,3 +370,30 @@ class TestReviewRound1:
             "claude-haiku-5-5"
         )
         assert contribution.values["session"] == {"reasoningEffort": "low"}
+
+
+# ---- LEX-3002 review round 2 ------------------------------------------------
+
+
+class TestStartAndResumeRefusals:
+    """M3: /start and /resume answer a launch-spec refusal with 422 and its message."""
+
+    def test_start_of_a_stored_runner_on_a_backend_that_drops_it_is_a_422(self) -> None:
+        forge = build_forge_app(
+            voice_runner_grants=[ForgeMcpGrant.MESSAGE], pod_manager=MockPodManager()
+        )
+        session = asyncio.run(forge.session(workload_config=dict(S1_WORKLOAD_CONFIG)))
+        response = forge.client.post(f"{PREFIX}/sessions/{session.id}/start")
+        assert response.status_code == 422, response.text
+        assert "needs the local process runtime" in response.json()["detail"]
+        assert forge.pod_manager.start_calls == []
+
+    def test_resume_with_voice_runner_as_the_registry_launch_spec_is_a_422(self) -> None:
+        forge = build_forge_app(voice_runner_grants=[ForgeMcpGrant.MESSAGE])
+        session = asyncio.run(forge.session())
+        response = forge.client.post(
+            f"{PREFIX}/sessions/{session.id}/resume", json={"launch_spec": "voiceRunner"}
+        )
+        assert response.status_code == 422, response.text
+        assert "workload_config.launch_spec" in response.json()["detail"]
+        assert forge.pod_manager.start_calls == []

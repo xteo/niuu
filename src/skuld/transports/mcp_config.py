@@ -113,6 +113,30 @@ def require_connected_mcp_servers(statuses: object, required_names: set[str]) ->
         raise RuntimeError("Required MCP server startup failed: " + ", ".join(failures))
 
 
+def workspace_config_file(workspace: Path, configured: str) -> Path:
+    """``claude_stream.mcp_config_file`` resolved to a regular file in the workspace.
+
+    The path must be relative and, symlinks resolved, name a file inside the
+    workspace: a runner's MCP servers come from the workspace it was given,
+    never from another file on the host. Anything else raises.
+    """
+    remedy = "set claude_stream.mcp_config_file to a file path relative to the workspace"
+    if Path(configured).is_absolute() or configured.startswith("~"):
+        raise RuntimeError(f"MCP config file {configured!r} is not relative; {remedy}")
+    root = workspace.resolve()
+    resolved = (root / configured).resolve()
+    if resolved == root or not resolved.is_relative_to(root):
+        raise RuntimeError(
+            f"MCP config file {configured!r} resolves to {resolved}, outside the workspace "
+            f"{root}; {remedy}"
+        )
+    if not resolved.is_file():
+        raise RuntimeError(
+            f"MCP config file {configured!r} ({resolved}) is not a regular file; {remedy}"
+        )
+    return resolved
+
+
 def mcp_servers_from_claude_config(path: Path) -> list[dict[str, Any]]:
     """The servers of a Claude MCP config file, as session MCP server dicts.
 
