@@ -62,13 +62,14 @@ class TestCommand:
         )._build_command()
         assert command == [
             *RUNNER_BASE,
+            "--tools",
+            ",".join(BUILTINS),
             "--strict-mcp-config",
             "--permission-mode",
             "dontAsk",
             "--allowedTools",
             ",".join([*BUILTINS, *MCP_ALLOWLIST]),
         ]
-        assert "--tools" not in command
 
     def test_off_is_the_read_only_command(self, tmp_path: Path) -> None:
         """Flag off: the exact LEX-3002 command, with or without builtins configured."""
@@ -200,16 +201,139 @@ async def test_full_tools_turn_completes_on_the_fake_cli(tmp_path, fake_claude):
         assert not harness.frames_of("user_delivery_failed")
         recorded = json.loads((fake_claude / "argv.json").read_text())
         argv = recorded["argv"]
-        assert "--tools" not in argv
+        assert argv[argv.index("--tools") + 1] == ",".join(BUILTINS)
         assert "--strict-mcp-config" in argv
         assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
         assert argv[argv.index("--allowedTools") + 1] == ",".join([*BUILTINS, *MCP_ALLOWLIST])
         assert recorded["env"]["ENABLE_TOOL_SEARCH"] == "false"
+        assert recorded["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
         mcp = json.loads(Path(argv[argv.index("--mcp-config") + 1]).read_text())["mcpServers"]
         assert set(mcp) == {"lexi_runner"}
         # No stdio permission peer: nothing can wait on a human answer.
         assert not [
             row for row in harness.stdin_lines() if row["line"].get("type") == "control_request"
         ]
+    finally:
+        await harness.stop()
+
+
+# ---- LEX-3029 review round 1 ------------------------------------------------
+
+
+class TestReviewRound1:
+    """H1, M1, M2 and L1/L3: each test here fails at c55bf229c."""
+
+    @pytest.mark.parametrize(
+        "stream",
+        [
+            # H1: a built-in in the MCP list would widen --allowedTools.
+            {"allowed_mcp_tools": ["mcp__lexi_runner__*", "Bash"]},
+            {"allowed_mcp_tools": ["CronCreate"]},
+            # L3: an mcp__ rule or a comma in the built-in list.
+            {"allowed_builtin_tools": ["Bash", "mcp__forge__*"]},
+            {"allowed_builtin_tools": ["Bash(git:*,rm:*)"]},
+        ],
+    )
+    def test_settings_refuse_lists_that_widen_the_builtins(self, stream: dict) -> None:
+        with pytest.raises(ValueError):
+            SkuldSettings(
+                claude_stream={
+                    "full_tools": True,
+                    "allowed_builtin_tools": ["Read"],
+                    "allowed_mcp_tools": ["mcp__lexi_runner__*"],
+                    **stream,
+                }
+            )
+
+    def test_transport_refuses_a_builtin_in_the_mcp_list(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="only mcp__ rules"):
+            PersistentSubprocessTransport(
+                str(tmp_path),
+                full_tools=True,
+                allowed_builtin_tools=["Read"],
+                allowed_mcp_tools=["mcp__lexi_runner__*", "Bash"],
+            )
+
+    def test_tools_names_exactly_the_listed_builtins(self, tmp_path: Path) -> None:
+        """M1: --tools decides which built-ins exist; rule suffixes are stripped."""
+        command = _runner(
+            tmp_path,
+            full_tools=True,
+            allowed_builtin_tools=["Bash(git:*)", "Bash(ls:*)", "Read", "WebFetch(domain:x.y)"],
+        )._build_command()
+        assert command[command.index("--tools") + 1] == "Bash,Read,WebFetch"
+        assert command[command.index("--allowedTools") + 1] == ",".join(
+            ["Bash(git:*)", "Bash(ls:*)", "Read", "WebFetch(domain:x.y)", *MCP_ALLOWLIST]
+        )
+
+    @pytest.mark.asyncio
+    async def test_spawn_env_disables_background_tasks(self, tmp_path: Path, monkeypatch) -> None:
+        """M2 (a): no background task can start a turn nobody sent."""
+        from tests.test_skuld.test_persistent_subprocess import _make_proc, _system_line
+
+        envs = []
+
+        async def fake_exec(*args, **kwargs):
+            envs.append(kwargs["env"])
+            return _make_proc([_system_line("s")])
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
+        full = _runner(tmp_path, full_tools=True, allowed_builtin_tools=BUILTINS)
+        await full._spawn()
+        await full.stop()
+        read_only = _runner(tmp_path, read_only_mcp_only=True)
+        await read_only._spawn()
+        await read_only.stop()
+        assert envs[0]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
+        assert "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS" not in envs[1]
+
+    def test_runner_shaped_spec_without_a_known_mode_is_refused(self) -> None:
+        """L1: a newer Forge's mode this broker does not know never starts unrestricted."""
+        with pytest.raises(ValueError, match="does not know the runner mode"):
+            SkuldSettings(claude_stream={"allowed_mcp_tools": ["mcp__lexi_runner__*"]})
+
+
+@pytest.mark.asyncio
+async def test_an_unprompted_turn_is_credited_to_no_message(tmp_path, fake_claude):  # noqa: F811
+    """M2 (b): a turn Claude starts by itself holds the queue; each result is its own."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    harness = Harness(
+        tmp_path,
+        fake_claude,
+        session={"id": "voice-runner-unprompted", "workspace_dir": str(workspace)},
+        claude_stream={
+            "full_tools": True,
+            "allowed_builtin_tools": BUILTINS,
+            "replay_user_messages": True,
+        },
+    )
+
+    def results() -> list[dict]:
+        return [event for _, event in harness.of_type("result")]
+
+    def background_started() -> bool:
+        return any(
+            block.get("text") == "background task finished"
+            for _, event in harness.of_type("assistant")
+            for block in (event.get("message") or {}).get("content") or []
+        )
+
+    try:
+        await harness.start()
+        await harness.send("BG 0.1 0.6 start the job", "r-a")
+        await harness.wait_for(lambda: len(results()) == 1, 5, "A's result")
+        await harness.wait_for(background_started, 5, "the unprompted turn")
+        await harness.send("what is the time", "r-b")
+        await harness.wait_for(lambda: len(results()) == 3, 10, "three results")
+        first, unprompted, second = results()
+        assert first["result"] == "done: BG 0.1 0.6 start the job"
+        assert first["request_id"] == "r-a"
+        assert unprompted["result"] == "background finished"
+        assert "msg_id" not in unprompted and "request_id" not in unprompted
+        assert second["result"] == "done: what is the time"
+        assert second["request_id"] == "r-b"
+        consumed = [event.get("request_id") for _, event in harness.of_type("user_consumed")]
+        assert consumed == ["r-a", "r-b"]
     finally:
         await harness.stop()

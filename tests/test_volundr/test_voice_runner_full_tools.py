@@ -15,9 +15,11 @@ from pathlib import Path
 
 import pytest
 
+from niuu.forge_mcp.models import ForgeMcpGrant
 from skuld.broker import Broker
 from skuld.config import SkuldSettings
 from skuld.transports.persistent_subprocess import PersistentSubprocessTransport
+from tests.support.forge_session import PREFIX, build_forge_app
 from volundr.adapters.outbound.contributors.voice_runner import (
     VoiceRunnerContributor,
     voice_runner_defaults,
@@ -161,7 +163,9 @@ class TestForgeToBroker:
         transport = Broker(settings=settings)._create_transport()
         assert isinstance(transport, PersistentSubprocessTransport)
         command = transport._build_command()
-        assert "--tools" not in command
+        assert command[command.index("--tools") + 1] == ",".join(
+            VoiceRunnerLaunchConfig().builtin_tools
+        )
         assert "--strict-mcp-config" in command
         assert command[command.index("--permission-mode") + 1] == "dontAsk"
         allowed = command[command.index("--allowedTools") + 1].split(",")
@@ -176,3 +180,71 @@ class TestForgeToBroker:
         assert settings.claude_stream.read_only_mcp_only is True
         assert settings.claude_stream.full_tools is False
         assert settings.claude_stream.allowed_builtin_tools == []
+
+
+# ---- LEX-3029 review round 1 ------------------------------------------------
+
+FULL = VoiceRunnerLaunchConfig(full_tools=True, builtin_tools=["Read"])
+
+
+class TestReviewRound1:
+    """H1 and L3: each test here fails at c55bf229c."""
+
+    @pytest.mark.parametrize(
+        "tools",
+        [["mcp__lexi_runner__*", "Bash"], ["Write"], ["AskUserQuestion"], ["mcp__a__x,Bash"]],
+    )
+    def test_a_request_cannot_add_builtins_through_the_mcp_allowlist(self, tools) -> None:
+        with pytest.raises(InvalidLaunchSpecError):
+            resolve_voice_runner(
+                {"launch_spec": {"name": "voiceRunner", "allowed_mcp_tools": tools}},
+                voice_runner_defaults(FULL),
+            )
+
+    def test_rest_create_refuses_it(self) -> None:
+        forge = build_forge_app(voice_runner_grants=[ForgeMcpGrant.MESSAGE])
+        response = forge.client.post(
+            f"{PREFIX}/sessions",
+            json={
+                "name": "runner",
+                "workload_config": {
+                    "launch_spec": {
+                        "name": "voiceRunner",
+                        "allowed_mcp_tools": ["mcp__lexi_runner__*", "Bash"],
+                    }
+                },
+            },
+        )
+        assert response.status_code == 422, response.text
+        assert "only MCP tool rules" in response.json()["detail"]
+        assert forge.sessions._sessions == {}
+
+    async def test_start_refuses_it(self) -> None:
+        forge = build_forge_app(voice_runner_grants=[ForgeMcpGrant.MESSAGE])
+        session = await forge.session()
+        with pytest.raises(InvalidLaunchSpecError, match="only MCP tool rules"):
+            await forge.session_service.start_session(
+                session.id,
+                workload_config={
+                    "launch_spec": {"name": "voiceRunner", "allowed_mcp_tools": ["Bash"]}
+                },
+            )
+
+    def test_forge_config_mcp_allowlist_is_mcp_only(self) -> None:
+        with pytest.raises(ValueError, match="only MCP tool rules"):
+            VoiceRunnerLaunchConfig(allowed_mcp_tools=["mcp__lexi_runner__*", "Bash"])
+
+    @pytest.mark.parametrize("tools", [["Bash", "mcp__forge__*"], ["Bash(git:*,rm:*)"]])
+    def test_builtin_tools_take_no_mcp_rules_or_commas(self, tools) -> None:
+        with pytest.raises(ValueError, match="builtin_tools"):
+            VoiceRunnerLaunchConfig(builtin_tools=tools)
+
+    def test_empty_builtin_tools_is_fine_with_full_tools_off(self) -> None:
+        assert VoiceRunnerLaunchConfig(builtin_tools=[]).builtin_tools == []
+        with pytest.raises(ValueError, match="needs voice_runner.builtin_tools"):
+            VoiceRunnerLaunchConfig(full_tools=True, builtin_tools=[])
+
+    def test_background_tools_are_not_defaults(self) -> None:
+        """M2: background tasks are off in the runner; their tools are not offered."""
+        defaults = set(VoiceRunnerLaunchConfig().builtin_tools)
+        assert not {"Monitor", "TaskStop", "CronCreate", "AskUserQuestion"} & defaults

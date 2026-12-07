@@ -34,6 +34,7 @@ from niuu.domain.observability import ObservabilityConfig
 from niuu.forge_mcp.models import ForgeMcpGrant
 from niuu.mesh.config import DEFAULT_RPC_REPLY_CACHE_SIZE, MeshNatsConfig
 from skuld.claude_permission import DEFAULT_CLAUDE_PERMISSION_MODE
+from skuld.transports.tool_rules import check_full_tools_rules
 
 
 class SkuldObservabilityConfig(ObservabilityConfig):
@@ -676,11 +677,17 @@ class ClaudeStreamConfig(BaseModel):
                 "claude_stream.full_tools and claude_stream.read_only_mcp_only are exclusive; "
                 "set one"
             )
-        if self.full_tools and not self.allowed_builtin_tools:
+        if self.allowed_mcp_tools and not (self.full_tools or self.read_only_mcp_only):
+            # A runner-shaped spec with no mode this broker knows (e.g. a newer
+            # Forge's) would start an ordinary, unrestricted session.
             raise ValueError(
-                "claude_stream.full_tools needs claude_stream.allowed_builtin_tools (the "
-                "built-in tools the runner may use); set it, or turn full_tools off"
+                "claude_stream.allowed_mcp_tools is set but neither "
+                "claude_stream.read_only_mcp_only nor claude_stream.full_tools is: this "
+                "broker does not know the runner mode it was asked for; update Skuld or "
+                "drop allowed_mcp_tools"
             )
+        if self.full_tools:
+            check_full_tools_rules(self.allowed_builtin_tools, self.allowed_mcp_tools)
         return self
 
     setting_sources: str = Field(

@@ -77,7 +77,11 @@ from volundr.domain.notifications import (
     NotificationRateLimit,
 )
 from volundr.domain.presented_files import validate_public_base_url
-from volundr.domain.voice_runner import allowed_mcp_tool_rules, workspace_mcp_config_file
+from volundr.domain.voice_runner import (
+    allowed_mcp_tool_rules,
+    builtin_tool_rules,
+    workspace_mcp_config_file,
+)
 
 __all__ = ["GitHubInstance", "GitLabInstance"]
 
@@ -1860,14 +1864,14 @@ class VoiceRunnerLaunchConfig(BaseModel):
             "Task",
             "Agent",
             "TodoWrite",
-            "Monitor",
-            "TaskStop",
             "Skill",
         ],
         description=(
-            "Claude --allowedTools rules for built-in tools when full_tools is on. The "
-            "runner runs under --permission-mode dontAsk, so a tool outside this list and "
-            "allowed_mcp_tools is denied, never prompted."
+            "Built-in tools a full_tools runner has: their names (a rule's '(...)' "
+            "suffix removed) become Claude --tools, so no other built-in exists, and the "
+            "rules join allowed_mcp_tools in --allowedTools under dontAsk. Background "
+            "tasks are off in the runner (CLAUDE_CODE_DISABLE_BACKGROUND_TASKS), so "
+            "Monitor/TaskStop are not listed. No mcp__ rules, no commas."
         ),
     )
 
@@ -1884,9 +1888,18 @@ class VoiceRunnerLaunchConfig(BaseModel):
     @field_validator("builtin_tools")
     @classmethod
     def _builtin_rules(cls, value: list[str]) -> list[str]:
-        if not value or not all(isinstance(rule, str) and rule.strip() for rule in value):
-            raise ValueError("voice_runner.builtin_tools must be a nonempty list of tool rules")
-        return [rule.strip() for rule in value]
+        if not value:
+            return []  # allowed only with full_tools off; checked below
+        return builtin_tool_rules(value)
+
+    @model_validator(mode="after")
+    def _full_tools_has_builtins(self) -> "VoiceRunnerLaunchConfig":
+        if self.full_tools and not self.builtin_tools:
+            raise ValueError(
+                "voice_runner.full_tools needs voice_runner.builtin_tools (the built-in "
+                "tools the runner has); set it, or turn full_tools off"
+            )
+        return self
 
 
 class ForgeMcpConfig(BaseModel):

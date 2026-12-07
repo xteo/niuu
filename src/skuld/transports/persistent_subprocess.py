@@ -68,6 +68,7 @@ from skuld.transports.mcp_config import (
     require_connected_mcp_servers,
 )
 from skuld.transports.session_tools import SessionTools, claude_cli_args
+from skuld.transports.tool_rules import builtin_tool_names, check_full_tools_rules
 from skuld.transports.tool_shims import ensure_codex_tool_shims
 
 logger = logging.getLogger("skuld.transport")
@@ -83,6 +84,9 @@ _STDOUT_LINE_LIMIT_BYTES = 10 * 1024 * 1024
 # search on, MCP tools are deferred behind ToolSearch and so unreachable: the
 # read-only MCP boundary turns it off.
 _TOOL_SEARCH_ENV = "ENABLE_TOOL_SEARCH"
+_DISABLE_BACKGROUND_TASKS_ENV = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"
+# Stream-json lines that only come while Claude is in a turn.
+_TURN_OUTPUT_TYPES = frozenset({"assistant", "user", "stream_event", "result"})
 
 
 @dataclass
@@ -169,10 +173,8 @@ class PersistentSubprocessTransport(CLITransport):
                 "read_only_mcp_only and full_tools are exclusive: set one of "
                 "claude_stream.read_only_mcp_only and claude_stream.full_tools"
             )
-        if full_tools and not allowed_builtin_tools:
-            raise ValueError(
-                "full_tools needs allowed_builtin_tools: set claude_stream.allowed_builtin_tools"
-            )
+        if full_tools:
+            check_full_tools_rules(list(allowed_builtin_tools or []), list(allowed_mcp_tools or []))
         self._read_only_mcp_only = read_only_mcp_only
         self._full_tools = full_tools
         # Both runner modes (LEX-3002 read-only, LEX-3029 full tools) are strict:
@@ -244,6 +246,10 @@ class PersistentSubprocessTransport(CLITransport):
         self._queue: deque[_QueuedMessage] = deque()
         self._in_turn: _QueuedMessage | None = None
         self._consumed_uuid: str | None = None
+        # Claude is in a turn no message started (a background-task
+        # notification, LEX-3029 r1 M2): the writer holds the queue until its
+        # ``result``, which is credited to no message.
+        self._unprompted_turn = False
         self._accepted_msg_ids: set[str] = set()
         self._queue_wakeup = asyncio.Event()
         self._writer_task: asyncio.Task[None] | None = None
@@ -445,7 +451,12 @@ class PersistentSubprocessTransport(CLITransport):
         while True:
             await self._queue_wakeup.wait()
             self._queue_wakeup.clear()
-            while self._in_turn is None and self._queue and self.is_alive:
+            while (
+                self._in_turn is None
+                and not self._unprompted_turn
+                and self._queue
+                and self.is_alive
+            ):
                 item = self._queue.popleft()
                 self._in_turn = item
                 try:
@@ -749,8 +760,10 @@ class PersistentSubprocessTransport(CLITransport):
         if self._replay_user_messages:
             cmd.append("--replay-user-messages")
         if self._strict_runner:
-            if self._read_only_mcp_only:
-                cmd.extend(["--tools", ""])
+            # --tools decides which built-ins exist (--allowedTools only decides
+            # which run without a prompt): none read-only, the listed ones with
+            # full tools (LEX-3029 r1 M1).
+            cmd.extend(["--tools", ",".join(builtin_tool_names(self._allowed_builtin_tools))])
             cmd.extend(["--strict-mcp-config", "--permission-mode", "dontAsk"])
             allowed = [*self._allowed_builtin_tools, *self._allowed_mcp_tools]
             if allowed:
@@ -793,6 +806,7 @@ class PersistentSubprocessTransport(CLITransport):
             self._consumed_uuid = None
             await self._finish_undelivered([running], "its turn did not finish: Claude exited")
         self._reader_error = None
+        self._unprompted_turn = False
         self._required_mcp_ready = not self._strict_runner
         cmd = self._build_command()
         # Subscription auth by default (SKULD__CLAUDE_AUTH); the gateway when set.
@@ -804,6 +818,10 @@ class PersistentSubprocessTransport(CLITransport):
             env["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] = "1"
         if self._strict_runner:
             env[_TOOL_SEARCH_ENV] = "false"
+        if self._full_tools:
+            # A finished background task starts a turn nobody sent, whose result
+            # the queue would credit to the next message (LEX-3029 r1 M2).
+            env[_DISABLE_BACKGROUND_TASKS_ENV] = "1"
         _, shim_env = ensure_codex_tool_shims(
             self.workspace_dir,
             mcp_servers=self._raw_mcp_servers,
@@ -1124,6 +1142,8 @@ class PersistentSubprocessTransport(CLITransport):
                     await self._handle_replay(data)
                     continue
                 event = _filter_event(data)
+                if mtype in _TURN_OUTPUT_TYPES:
+                    self._note_unprompted_turn(mtype)
                 if mtype != "result" and event is not None:
                     await self._consume_unechoed_turn()
                 ended = await self._start_turn_end(event) if mtype == "result" else None
@@ -1168,6 +1188,18 @@ class PersistentSubprocessTransport(CLITransport):
         if self._in_turn is not None or self._queue:
             await self._abandon_turns("Claude exited")
 
+    def _note_unprompted_turn(self, mtype: str) -> None:
+        """Turn output with no message written: Claude started a turn by itself."""
+        if not self._queued_delivery or self._in_turn is not None or self._unprompted_turn:
+            return
+        self._unprompted_turn = True
+        logger.warning(
+            "PersistentSubprocessTransport: Claude started a turn no message started (%s); "
+            "holding %d queued message(s) until its result",
+            mtype,
+            len(self._queue),
+        )
+
     async def _consume_unechoed_turn(self) -> None:
         """Without the CLI's echo, the turn's first output is its start.
 
@@ -1194,6 +1226,7 @@ class PersistentSubprocessTransport(CLITransport):
         """
         if not self._queued_delivery:
             return None
+        self._unprompted_turn = False
         item, self._in_turn = self._in_turn, None
         if item is None:
             return None

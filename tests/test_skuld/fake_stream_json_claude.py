@@ -16,8 +16,12 @@ turn without any ``result`` (a CLI that drops it; LEX-3002 r1 M2). With
 ``FAKE_CLAUDE_LATE_INTERRUPT_S=<seconds>`` the interrupted turn's ``result`` comes
 that much later instead (LEX-3002 r2 M1).
 
-Message scripts: ``TOOL <seconds> ...`` calls a sleeping tool for that long,
-anything else answers at once. Every stdin line is appended to
+Message scripts: ``TOOL <seconds> ...`` calls a sleeping tool for that long;
+``BG <delay> <seconds> ...`` answers at once and, ``delay`` seconds after its
+turn, starts a turn of its own (what a finished background task does in CLI
+2.1.331, LEX-3029 r1 M2): output, then ``seconds`` later a ``result`` of
+``background finished``, folding any line written meanwhile into it; anything
+else answers at once. Every stdin line is appended to
 ``$FAKE_CLAUDE_LOG_DIR/stdin.jsonl`` with its arrival time, and the argv and a
 few env values to ``argv.json``.
 """
@@ -53,6 +57,7 @@ class FakeClaude:
         self.silent_interrupt = os.environ.get("FAKE_CLAUDE_SILENT_INTERRUPT") == "1"
         self.late_interrupt_s = float(os.environ.get("FAKE_CLAUDE_LATE_INTERRUPT_S") or 0)
         self.pending: deque[dict] = deque()
+        self.background_tasks: list[asyncio.Task] = []
         self.turn: asyncio.Task | None = None
         self.mcp_servers: list[str] = []
         if "--mcp-config" in argv:
@@ -75,12 +80,46 @@ class FakeClaude:
         if self.turn is None and self.pending:
             self.turn = asyncio.get_running_loop().create_task(self.run_turn())
 
+    async def background(self, delay: float, seconds: float) -> None:
+        await asyncio.sleep(delay)
+        while self.turn is not None:
+            await asyncio.sleep(0.01)
+        self.turn = asyncio.current_task()
+        try:
+            emit({"type": "system", "subtype": "task_notification", "status": "completed"})
+            emit(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "background task finished"}],
+                    },
+                }
+            )
+            await asyncio.sleep(seconds)
+            folded = []
+            while self.pending:
+                message = self.pending.popleft()
+                self.echo(message)
+                folded.append(text_of(message))
+            answer = " | ".join(["background finished", *folded])
+            emit({"type": "result", "subtype": "success", "is_error": False, "result": answer})
+        finally:
+            self.turn = None
+            self.start_turn()
+
     async def run_turn(self) -> None:
         first = self.pending.popleft()
         taken = [first]
         self.echo(first)
         try:
             words = text_of(first).split()
+            if words and words[0] == "BG":
+                self.background_tasks.append(
+                    asyncio.get_running_loop().create_task(
+                        self.background(float(words[1]), float(words[2]))
+                    )
+                )
             if words and words[0] == "TOOL":
                 emit(
                     {
@@ -189,7 +228,10 @@ if __name__ == "__main__":
         json.dumps(
             {
                 "argv": sys.argv[1:],
-                "env": {"ENABLE_TOOL_SEARCH": os.environ.get("ENABLE_TOOL_SEARCH")},
+                "env": {
+                    key: os.environ.get(key)
+                    for key in ("ENABLE_TOOL_SEARCH", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS")
+                },
             }
         )
     )

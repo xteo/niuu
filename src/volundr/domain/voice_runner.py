@@ -4,9 +4,12 @@ A session created with ``workload_config.launch_spec = "voiceRunner"`` runs Clau
 on the PersistentSubprocess (stream-json) transport with only the servers of the
 spec's MCP config file plus Forge's own MCP, and of their tools only the allowlist.
 By default it is read-only: no built-in tools. With Forge's
-``voice_runner.full_tools`` on (LEX-3029) it also has Claude's built-in tools
-(Bash, Read, Edit, …) named in ``voice_runner.builtin_tools``; everything else
-stays the same. That switch is Forge config only, never a request override. Its Forge MCP credential
+``voice_runner.full_tools`` on (LEX-3029) it also has the built-in tools named in
+``voice_runner.builtin_tools`` (Bash, Read, Edit, …) and no others; everything
+else stays the same. Only Forge config chooses built-ins: a request's
+``allowed_mcp_tools`` takes ``mcp__`` rules only. A broker older than LEX-3029
+would start an ordinary session from the full-tools values, so the code rolls out
+before the flag is turned on. Its Forge MCP credential
 carries the spec's grants (``message``), so the runner's ``send_message`` is
 recorded with the runner session as the sender.
 
@@ -113,18 +116,56 @@ def requested_launch_spec(workload_config: Mapping[str, Any] | None) -> tuple[st
     return name, overrides
 
 
-def allowed_mcp_tool_rules(tools: object) -> list[str]:
-    """A nonempty list of ``--allowedTools`` rules, stripped; raises otherwise."""
+MCP_TOOL_PREFIX = "mcp__"
+
+
+def _tool_rules(tools: object, what: str) -> list[str]:
+    """A nonempty list of ``--allowedTools`` rules, stripped, without commas.
+
+    The rules are joined with ``,`` on Claude's command line, so a comma inside
+    one would split it into rules nobody configured.
+    """
     if (
         isinstance(tools, str)
         or not isinstance(tools, list)
         or not tools
         or not all(isinstance(rule, str) and rule.strip() for rule in tools)
     ):
+        raise InvalidLaunchSpecError(f"{what} must be a nonempty list of tool rules")
+    rules = [rule.strip() for rule in tools]
+    with_comma = [rule for rule in rules if "," in rule]
+    if with_comma:
+        raise InvalidLaunchSpecError(f"{what} rules cannot contain ',': {with_comma}")
+    return rules
+
+
+def allowed_mcp_tool_rules(tools: object) -> list[str]:
+    """A nonempty list of MCP ``--allowedTools`` rules (each ``mcp__…``); raises otherwise.
+
+    Only MCP rules: with ``voice_runner.full_tools`` on, a built-in name here
+    would reach ``--allowedTools`` and widen the built-ins Forge config chose
+    (LEX-3029 r1 H1).
+    """
+    rules = _tool_rules(tools, "launch_spec.allowed_mcp_tools")
+    not_mcp = [rule for rule in rules if not rule.startswith(MCP_TOOL_PREFIX)]
+    if not_mcp:
         raise InvalidLaunchSpecError(
-            "launch_spec.allowed_mcp_tools must be a nonempty list of tool rules"
+            f"launch_spec.allowed_mcp_tools takes only MCP tool rules ({MCP_TOOL_PREFIX}…); "
+            f"not {not_mcp}. Built-in tools come from Forge's voice_runner.builtin_tools"
         )
-    return [rule.strip() for rule in tools]
+    return rules
+
+
+def builtin_tool_rules(tools: object) -> list[str]:
+    """``voice_runner.builtin_tools``: built-in rules only (no ``mcp__``); raises otherwise."""
+    rules = _tool_rules(tools, "voice_runner.builtin_tools")
+    mcp = [rule for rule in rules if rule.startswith(MCP_TOOL_PREFIX)]
+    if mcp:
+        raise InvalidLaunchSpecError(
+            f"voice_runner.builtin_tools takes only built-in tools; move {mcp} to "
+            "voice_runner.allowed_mcp_tools"
+        )
+    return rules
 
 
 def workspace_mcp_config_file(path: object) -> str:

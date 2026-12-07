@@ -56,23 +56,45 @@ Forge cannot give.
 
 ### Full tools (LEX-3029)
 
-`voice_runner.full_tools: true` in Forge's config gives every voiceRunner Claude's
-built-in tools, so it can do real work (shell, file reads and edits, web). The
-runner then starts without `--tools ""`, and `--allowedTools` is
-`voice_runner.builtin_tools` (default: `Bash`, `Read`, `Edit`, `Write`, `Glob`,
-`Grep`, `NotebookEdit`, `WebFetch`, `WebSearch`, `Task`, `Agent`, `TodoWrite`,
-`Monitor`, `TaskStop`, `Skill`; scheduling, worktree, notification and
-`AskUserQuestion` tools are left out) followed by the MCP allowlist. Everything
-else in the table stays: `--strict-mcp-config`, `--permission-mode dontAsk` (a tool
-outside the allowlist is denied, never prompted, so a headless runner cannot
-stall; `AskUserQuestion` is not allowed and there is no stdio permission peer),
-tool search off, the same MCP servers (each must connect at init), setting
-sources, fallback model, echo, effort and grants. Only Forge config can turn it
-on; a request's `launch_spec` object cannot. The broker gets
-`claude_stream.full_tools` and `claude_stream.allowed_builtin_tools`; Skuld refuses
-`full_tools` together with `read_only_mcp_only`, without built-in tools, or on a
-transport other than PersistentSubprocess. Off (the default) the broker values
-and the command are exactly the read-only ones.
+`voice_runner.full_tools: true` in Forge's config gives every voiceRunner a chosen set
+of Claude's built-in tools, so it can do real work: shell, reading and editing files,
+and the web. The set is `voice_runner.builtin_tools`. The default is `Bash`, `Read`,
+`Edit`, `Write`, `Glob`, `Grep`, `NotebookEdit`, `WebFetch`, `WebSearch`, `Task`,
+`Agent`, `TodoWrite` and `Skill`.
+
+The runner starts with:
+
+- `--tools` set to those tool names (a rule's `(...)` suffix removed), so no other
+  built-in exists. CronCreate, AskUserQuestion and the worktree tools are absent, and a
+  name the CLI lacks is ignored.
+- `--allowedTools` set to the `builtin_tools` rules followed by the MCP allowlist.
+
+Everything else in the table stays: `--strict-mcp-config`, `--permission-mode dontAsk`
+(a tool outside the allowlist is denied, never prompted, so a headless runner cannot
+stall), no stdio permission peer, tool search off, the same MCP servers (each must
+connect at init), setting sources, fallback model, echo, effort and grants. Background
+tasks are off (`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`): a finished one would start a
+turn nobody sent. If Claude does start a turn by itself, the transport holds queued
+messages until that turn's `result` and credits that result to no message.
+
+Only Forge config can widen the tools:
+
+- a request's `launch_spec.allowed_mcp_tools` takes only `mcp__` rules (422 otherwise,
+  on create, start and resume);
+- `builtin_tools` takes no `mcp__` rules;
+- no rule may contain `,`.
+
+The broker gets `claude_stream.full_tools` and `claude_stream.allowed_builtin_tools`.
+Skuld refuses `full_tools` together with `read_only_mcp_only`, without built-in tools,
+with a non-`mcp__` MCP rule, or on a transport other than PersistentSubprocess. It also
+refuses `allowed_mcp_tools` with neither mode set, which is a runner mode this broker
+does not know.
+
+Off (the default), the broker values and the command are exactly the read-only ones.
+
+Roll the code out to Forge and brokers first, then turn the flag on. A broker older than
+LEX-3029 drops the keys it does not know, sees `read_only_mcp_only: false`, and starts
+an ordinary, unrestricted session. It does not start a read-only one.
 
 The broker receives these as `SKULD__TRANSPORT_ADAPTER` and `SKULD__CLAUDE_STREAM`
 (`claude_stream.*` in Skuld's config). Only the local process pod manager passes
