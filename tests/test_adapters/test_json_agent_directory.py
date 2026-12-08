@@ -93,16 +93,40 @@ class TestDirectory:
         assert caplog.text.count("could not be reloaded") == 1
         assert directory.health()["reload_failures"] == 1
 
-    def test_a_bad_hand_edit_skips_only_that_entry(self, tmp_path, caplog):
+    def test_a_bad_hand_edit_refuses_the_whole_change(self, tmp_path, caplog):
         path = tmp_path / "agents.json"
         _write(path, [STEVE])
         directory = JsonAgentDirectory(str(path))
         _write(path, [STEVE, GRACE, {"handle": "no-session", "displayName": "X"}])
         _touch(path)
         with caplog.at_level("ERROR"):
-            assert directory.lookup("hc").agent_id == "grace"
+            assert directory.lookup("hc") is None  # Grace's new entry is not taken either.
+            assert directory.lookup("lexi-coordinator", ("thor",)).agent_id == "steve"
         assert "agents[2] needs handle, session" in caplog.text
-        assert directory.health()["entries_skipped"] == 1
+        assert caplog.text.count("could not be reloaded") == 1
+        assert directory.health()["reload_failures"] == 1
+
+    def test_an_excluded_agent_whose_entry_breaks_stays_registered(self, tmp_path):
+        """LEX-3052 r2 item 1: a malformed entry (``aliases`` a string) must not drop
+        the agent from the registry the privacy rules read."""
+        personal = {
+            "handle": "dream",
+            "displayName": "Dream",
+            "session": "dream",
+            "role": "personal",
+        }
+        path = tmp_path / "agents.json"
+        _write(path, [STEVE, personal])
+        directory = JsonAgentDirectory(str(path))
+        _write(path, [STEVE, {**personal, "aliases": "Dream"}])
+        _touch(path)
+        assert [agent.agent_id for agent in directory.agents("dream")] == ["dream"]
+        assert directory.lookup("dream").role == "personal"
+
+        _write(path, [STEVE, {**personal, "aliases": ["Dream"]}])
+        _touch(path)
+        assert directory.lookup("dream").aliases == ("Dream",)  # Fixed: taken again.
+        assert directory.health()["last_error"] == ""
 
     def test_at_startup_a_bad_registry_is_fatal(self, tmp_path):
         path = tmp_path / "agents.json"

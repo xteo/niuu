@@ -4,6 +4,7 @@ redaction, Markdown trimming, the size guard and the ``slide`` contract."""
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -254,6 +255,44 @@ class TestRedaction:
         out = redact(f"before {secret} after")
         assert secret not in out and REDACTED in out
         assert out.startswith("before") and out.endswith("after")
+
+    @pytest.mark.parametrize(
+        ("text", "secret"),
+        [
+            ('{"password": "hunter2"}', "hunter2"),
+            ('{"api_key": "x", "n": 2}', '"x"'),
+            ("{'secret': 'ab'}", "'ab'"),
+            ("config = {'token': 'q1'}", "q1"),
+            ("password: x", ": x"),
+            ("db:\n  password: pw1\n  user: app", "pw1"),
+            ("DB_PASSWORD=pw1 make run", "pw1"),
+            ("client_secret = s3", "s3"),
+            ('export GITHUB_TOKEN="t0"', "t0"),
+            ('pwd="a b c"', "a b c"),
+            ("api-key: k", ": k"),
+            ('```json\n{\n  "user": "app",\n  "password": "hunter2"\n}\n```', "hunter2"),
+            ("```\nSECRET=x\n```", "=x"),
+        ],
+    )
+    def test_credential_assignments_lose_their_value_however_short(self, text, secret):
+        """LEX-3052 r2 item 3: quoted keys (JSON, Python), YAML, env files and code
+        blocks; short values too. The key stays so the slide still reads."""
+        out = redact(text)
+        assert secret not in out and REDACTED in out
+
+    def test_words_that_only_contain_a_secret_word_stay(self):
+        text = "max_tokens: 1500 and the token count; passwords rotate weekly"
+        assert redact(text) == text
+
+    def test_a_credential_in_the_slide_markdown_never_ships(self):
+        message = replace(
+            TEXT, body='Use this:\n\n```json\n{"password": "hunter2", "port": 5432}\n```'
+        )
+        built = build_slide(
+            message, dwell_ends=DWELL_ENDS, discreet=False, images=True, media_ready=False
+        )
+        assert "hunter2" not in json.dumps(built.slide)
+        assert '"port": 5432' in built.slide["markdown"]
 
     def test_a_private_key_block_is_removed_whole(self):
         block = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----"

@@ -809,3 +809,188 @@ class TestAgentsReviewRound1:
         await h.gateway.run_once()
         assert h.slides() == [None]
         assert h.gateway.stats.standby_hidden == 1
+
+
+def restart(h: Harness, agents: AgentDirectory | None = None) -> PushGateway:
+    """A new gateway on the same Guild, outbox and devices, as after a restart."""
+    h.gateway = PushGateway(
+        h.feed,
+        h.devices,
+        h.deliveries,
+        h.apns,
+        settings(),
+        agents=agents or FakeAgents(STEVE),
+        clock=h.clock,
+    )
+    return h.gateway
+
+
+class TestReviewRound2:
+    """LEX-3052 review round 2: each test fails on 6e07d407b."""
+
+    async def test_an_agent_excluded_after_its_slides_were_queued_never_shows_again(self):
+        """Item 2: the show re-checks queued and shown slides against the registry."""
+        agents = FakeAgents(STEVE)
+        h = Harness()
+        h.gateway._agents = agents
+        await h.started()
+        h.say("n-1", session_name="lexi-coordinator")
+        h.clock.advance(1)
+        h.say("n-2", session_name="lexi-coordinator")
+        h.clock.advance(1)
+        h.say("n-3")  # another, allowed session
+        await h.gateway.run_once()
+        assert h.slide_ids() == ["n-3"]
+        await h.run_for(30, step=5)
+        assert h.slide_ids() == ["n-3", "n-2"]  # n-2 is on screen, n-1 queued
+
+        agents.by_session["lexi-coordinator"] = [replace(STEVE, role="personal")]
+        await h.run_for(5, step=5)
+        assert h.slide_ids()[2:] == ["n-3"]  # taken down at once: the newest left
+        await h.run_for(1800, step=10)
+        assert {"n-1", "n-2"}.isdisjoint(h.slide_ids()[2:])
+        assert h.gateway.stats.standby_withdrawn == 2
+
+    async def test_an_excluded_agent_whose_entry_breaks_stays_hidden(self, tmp_path):
+        """Item 1: a malformed entry refuses the reload, it does not drop the agent."""
+        registry = tmp_path / "agents.json"
+        dream = {"handle": "dream", "displayName": "Dream", "session": "dream", "role": "personal"}
+        registry.write_text(json.dumps({"agents": [dream]}))
+        h = Harness()
+        h.gateway._agents = JsonAgentDirectory(str(registry))
+        await h.started()
+        h.say("n-1", session_name="dream")
+        await h.gateway.run_once()
+        assert h.slides() == [None]
+
+        registry.write_text(json.dumps({"agents": [{**dream, "aliases": "Dream"}]}))
+        stat = registry.stat()
+        os.utime(registry, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        h.say("n-2", session_name="dream")
+        await h.run_for(60, step=5)
+        assert set(h.slide_ids()) == {None}
+        assert h.gateway.stats.standby_hidden == 2
+
+    async def test_failed_ticks_back_off_whatever_show_is_due(self, harness):
+        """Item 5: a failure in the tick (the database) never makes a 0 s wait."""
+        harness.say("n-1")
+        harness.clock.advance(1)
+        harness.say("n-2")
+        await harness.gateway.run_once()
+        harness.clock.advance(60)  # n-1 is overdue
+        gateway = harness.gateway
+        real_tick = gateway.run_once
+        calls = 0
+
+        async def flaky() -> int:
+            nonlocal calls
+            calls += 1
+            if calls <= 4:
+                raise RuntimeError("database down")
+            fresh = await real_tick()
+            gateway._stopping.set()
+            return fresh
+
+        waits: list[float] = []
+        measure = gateway._wait_seconds
+
+        def recorded() -> float:
+            waits.append(measure())
+            return 0.0  # the test does not sleep
+
+        gateway.run_once = flaky
+        gateway._wait_seconds = recorded
+        await gateway._loop()
+        # The alerts' backoff (15 s, doubling), up to the poll interval; never 0.
+        assert waits[:4] == [15.0, 30.0, 30.0, 30.0]
+        assert gateway.stats.loop_errors == 4
+        assert gateway._failed_ticks == 0  # the tick that worked reset it
+        assert harness.slide_ids() == ["n-2", "n-1"]
+
+    async def test_a_node_down_at_restart_has_its_shows_restored_when_it_answers(self, harness):
+        """Item 6: the restore is per node."""
+        harness.say("n-1", instance_id=MINI)
+        await harness.gateway.run_once()
+        await harness.run_for(200, step=10)
+        pushes = len(harness.live_pushes())
+
+        harness.feed.down = {MINI: GuildFeedError("m6 is restarting")}
+        restarted = restart(harness)
+        harness.clock.advance(10)
+        await restarted.run_once()
+        await harness.run_for(20, step=5)
+        assert len(harness.live_pushes()) == pushes  # nothing of MINI's to show yet
+
+        harness.feed.down = {}
+        await harness.run_for(40, step=5)  # node_retry_seconds is 30
+        assert harness.slide_ids()[pushes:] == ["n-1"]  # its show is back
+        await harness.run_for(600, step=10)
+        assert restarted.stats.standby_heartbeats == 1  # and heartbeats again
+
+    async def test_an_immediate_update_apns_refused_goes_once_then_retries_once(self, harness):
+        """Item 7 (show first): the surface refresh does not send it again."""
+        harness.apns.answer("live-1", UNAVAILABLE)
+        harness.say("n-1", kind="decision")
+        await harness.gateway.run_once()
+        assert len(harness.live_pushes()) == 1
+        await harness.run_for(15, step=5)
+        assert len(harness.live_pushes()) == 2  # the retry, after the backoff
+        assert {push.priority for push in harness.live_pushes()} == {10}
+        await harness.run_for(60, step=5)
+        assert len(harness.live_pushes()) == 2  # nothing more: no duplicate
+
+    async def test_an_owed_update_waits_for_the_shows_retry(self, harness):
+        """Item 7 (refresh second): a retry the show owes is not jumped by the refresh."""
+        harness.apns.answer("live-1", UNAVAILABLE)
+        harness.say("n-1")
+        await harness.gateway.run_once()
+        harness.clock.advance(5)
+        harness.say("n-h", project_id="another-project")  # hidden: owed the update
+        await harness.gateway.run_once()
+        assert len(harness.live_pushes()) == 1  # held for the show's backoff
+        await harness.run_for(10, step=5)
+        pushes = harness.live_pushes()
+        assert len(pushes) == 2 and pushes[-1].priority == 10
+        assert harness.slide_ids() == ["n-1", "n-1"]
+        await harness.run_for(20, step=5)
+        assert len(harness.live_pushes()) == 2
+
+    async def test_a_heartbeat_never_restarts_a_dismissed_activity(self):
+        """Item 8: nothing to show (empty allowlist) and no running activity: no START."""
+        h = await Harness(
+            settings(start_enabled=True, policy=replace(standby().policy, projects=frozenset()))
+        ).started()
+        h.devices.add(device("start-1", PushTokenKind.LIVE_ACTIVITY_START))
+        h.say("n-1")
+        await h.gateway.run_once()  # the immediate update of a hidden message
+        h.apns.answer("live-1", *[ApnsResult(status_code=410, reason="Unregistered")] * 20)
+        await h.run_for(3 * 3600, step=60)
+        starts = [p for p in h.live_pushes() if p.payload["aps"]["event"] == "start"]
+        assert starts == []
+        assert "StandBy slideshow resumed" not in json.dumps([p.payload for p in h.live_pushes()])
+
+    @pytest.mark.parametrize(("left", "attached"), [(119, False), (120, True)])
+    async def test_a_link_rides_an_alert_only_with_its_margin_left(self, harness, left, attached):
+        """Item 9: at least standby.thumbnail_link_margin_seconds (120) of life."""
+        harness.devices.add(device("alert-1"))
+        TestMedia().picture(harness, "n-1", image_standby_url=signed_link(harness, "n-1", ttl=left))
+        await harness.gateway.run_once()
+        alert = harness.apns.of_type("alert")[0]
+        assert (STANDBY_THUMBNAIL_PAYLOAD_KEY in alert.payload) is attached
+        assert ("media" in harness.slides()[0]) is attached
+        assert harness.gateway.stats.standby_media_slides == int(attached)
+
+    async def test_an_owed_update_is_not_lost_while_the_show_waits_for_a_device(self):
+        """Item 7's guard is the show's retry only: a show parked for want of a
+        device does not swallow the immediate update once a device is there."""
+        h = Harness()
+        h.feed.add_node(THOR)
+        h.feed.add_node(MINI)
+        await h.gateway.run_once()
+        h.say("n-1")
+        await h.gateway.run_once()  # no device yet: the show waits a poll interval
+        h.devices.add(device("live-1", PushTokenKind.LIVE_ACTIVITY))
+        h.clock.advance(5)
+        h.say("n-h", kind="decision", project_id="another-project")
+        await h.gateway.run_once()
+        assert [push.priority for push in h.live_pushes()] == [10]

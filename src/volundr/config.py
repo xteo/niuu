@@ -1120,6 +1120,18 @@ class PushStandbyConfig(BaseModel):
             "activity iOS ended (live_activity.start must be enabled)."
         ),
     )
+    thumbnail_link_margin_seconds: float = Field(
+        default=120.0,
+        ge=30,
+        le=240,
+        description=(
+            "LEX-3052 r2: a node's signed thumbnail link rides an alert only with at least "
+            "this many seconds of life left (APNs latency plus the phone's fetch); with "
+            "less, the slide stays text, logged and counted in standby_links_too_old. At "
+            "most 240, so a link of the shortest notifications.images.standby_link_ttl_seconds "
+            "(300) still has a window."
+        ),
+    )
 
     @model_validator(mode="after")
     def _no_empty_words(self) -> "PushStandbyConfig":
@@ -1637,11 +1649,22 @@ class NotificationImagesConfig(BaseModel):
     )
     standby_link_ttl_seconds: int = Field(
         default=900,
-        ge=60,
+        ge=300,
         le=900,
         description=(
             "LEX-3052: how long a signed StandBy image link stays valid, from the feed "
-            "read that made it; the phone fetches it when the alert arrives."
+            "read that made it; the phone fetches it when the alert arrives. At least "
+            "300, above the gateway's standby.thumbnail_link_margin_seconds (at most 240)."
+        ),
+    )
+    standby_cache_entries: int = Field(
+        default=32,
+        ge=0,
+        description=(
+            "LEX-3052 r2: how many StandBy renditions (about 50 KB each) this node keeps "
+            "in memory, newest used first, so a signed link fetched again is not "
+            "rendered from the original again; 0 renders every fetch. A rendition left "
+            "out is only rendered again, never refused."
         ),
     )
     cache_max_age_seconds: int = Field(

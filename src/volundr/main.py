@@ -330,6 +330,7 @@ def _create_notification_service(
         image_scheduler=image_worker,
         image_renderer=image_worker,
         standby_links=create_standby_image_links(config.images),
+        standby_cache_entries=config.images.standby_cache_entries,
         broadcaster=broadcaster,
         reply_ready_enabled=config.reply_ready.enabled,
         reply_title_chars=config.reply_ready.title_chars,

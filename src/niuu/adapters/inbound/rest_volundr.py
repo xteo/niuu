@@ -670,22 +670,9 @@ async def _request_remote(
     elif json_body is not None:
         request_kwargs["json"] = json_body
     if embedded:
-        if embedded_app is None:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Embedded Forge target is not available in this process",
-            )
-        remote_url = build_remote_url("http://embedded.local", remote_prefix, path)
-        transport = httpx.ASGITransport(app=embedded_app)
-        async with httpx.AsyncClient(
-            transport=transport,
-            base_url="http://embedded.local",
-        ) as client:
-            return await client.request(
-                method,
-                remote_url,
-                **request_kwargs,
-            )
+        return await _request_embedded(
+            embedded_app, method=method, path=path, remote_prefix=remote_prefix, **request_kwargs
+        )
 
     dial_url = base_url or instance.base_url
     try:
@@ -706,6 +693,26 @@ async def _request_remote(
             **request_kwargs,
         )
     return response
+
+
+async def _request_embedded(
+    embedded_app: ASGIApp | None,
+    *,
+    method: str,
+    path: str,
+    remote_prefix: str = "/api/v1/forge",
+    **request_kwargs: Any,
+) -> httpx.Response:
+    """A request to the Forge sharing this process (no network hop)."""
+    if embedded_app is None:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Embedded Forge target is not available in this process",
+        )
+    remote_url = build_remote_url("http://embedded.local", remote_prefix, path)
+    transport = httpx.ASGITransport(app=embedded_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://embedded.local") as client:
+        return await client.request(method, remote_url, **request_kwargs)
 
 
 async def _sync_persona_to_instance(
@@ -3298,28 +3305,45 @@ def create_volundr_router(
     async def get_standby_image_by_link(
         request: Request,
         notification_id: UUID,
-        instance_id: str = Query(min_length=1, description="The node holding the image"),
         expires: int = Query(description="The link's expiry (signed by the node)"),
         signature: str = Query(min_length=1, max_length=128, description="The node's HMAC"),
+        instance_id: str | None = Query(
+            default=None,
+            min_length=1,
+            description="The node holding the image; without it, this node's own Forge",
+        ),
     ) -> Response:
         """LEX-3052 r1: a node's signed StandBy image link, with no credential.
 
         The phone's notification service fetches a slide's thumbnail with no Forge
         credential. The node that signed the link checks it and serves only that
         rendition; this facade only routes the request there, carrying no identity.
+
+        Without ``instance_id`` the link is for this node's own Forge (LEX-3052 r2):
+        that is how Thor's facade relays a link to a member node, whose ``/api/v1/forge``
+        is its own facade too. It never fans out to other nodes.
         """
-        instance = await service.get_enabled_forge(instance_id)
-        if instance is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, f"Target not found: {instance_id}")
-        remote = await _request_remote(
-            instance,
-            request,
-            method="GET",
-            path=f"/notifications/{notification_id}/standby-image",
-            params=[("expires", str(expires)), ("signature", signature)],
-            embedded_app=embedded_forge_app,
-            node_relay=True,
-        )
+        params = [("expires", str(expires)), ("signature", signature)]
+        path = f"/notifications/{notification_id}/standby-image"
+        if instance_id is None:
+            if embedded_forge_app is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "This node runs no Forge")
+            remote = await _request_embedded(
+                embedded_forge_app, method="GET", path=path, params=params
+            )
+        else:
+            instance = await service.get_enabled_forge(instance_id)
+            if instance is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, f"Target not found: {instance_id}")
+            remote = await _request_remote(
+                instance,
+                request,
+                method="GET",
+                path=path,
+                params=params,
+                embedded_app=embedded_forge_app,
+                node_relay=True,
+            )
         _ensure_remote_success(remote)
         return Response(
             content=remote.content,

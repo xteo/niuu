@@ -10,8 +10,10 @@ Configured as a dynamic adapter (``push.gateway.live_activity.standby.agent_dire
 ``path``. At startup the file must read and parse cleanly, or the gateway does not
 start. Afterwards it is read again whenever it changes on disk, and a change that
 cannot be read or parsed never stops push delivery: the last good registry stays in
-use, the problem is logged at error once per change and counted in :meth:`health`,
-and a single bad entry is skipped while the others still apply.
+use, the problem is logged at error once per change and counted in :meth:`health`.
+A reload is all or nothing (LEX-3052 r2): one bad entry refuses the whole change, so
+a hand edit that breaks an excluded agent's entry can never drop that agent from the
+privacy rules. There is always a last good registry: a bad one at startup is fatal.
 """
 
 from __future__ import annotations
@@ -111,7 +113,6 @@ class JsonAgentDirectory(AgentDirectory):
         self._stamp: int | None = None
         self._agents: dict[str, tuple[AgentIdentity, ...]] = {}
         self._reload_failures = 0
-        self._entries_skipped = 0
         self._last_error = ""
         stamp, data = self._read()
         agents, problems = parse_agents(data, source=str(self._path))
@@ -143,11 +144,12 @@ class JsonAgentDirectory(AgentDirectory):
         except ValueError as exc:
             self._failed(stamp, str(exc))
             return
+        if problems:
+            # All or nothing: a partial registry could drop an excluded agent.
+            self._failed(stamp, "; ".join(problems) + " (the whole change is refused)")
+            return
         self._agents, self._stamp = agents, stamp
-        self._entries_skipped += len(problems)
-        for problem in problems:
-            self._last_error = problem
-            logger.error("Agent registry entry skipped: %s", problem)
+        self._last_error = ""
 
     def _failed(self, stamp: int | None, error: str) -> None:
         """Keep the last good registry; say so once per change of the file."""
@@ -171,6 +173,5 @@ class JsonAgentDirectory(AgentDirectory):
             "path": str(self._path),
             "sessions": len(self._agents),
             "reload_failures": self._reload_failures,
-            "entries_skipped": self._entries_skipped,
             "last_error": self._last_error,
         }

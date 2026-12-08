@@ -33,7 +33,11 @@ KEY = b"k" * 32
 
 
 class FakeRenderer(NotificationImageRenderer):
+    def __init__(self) -> None:
+        self.renders = 0
+
     async def standby(self, original: bytes) -> NotificationImageContent:
+        self.renders += 1
         return NotificationImageContent(mime="image/png", content=b"standby:" + original)
 
 
@@ -181,6 +185,21 @@ class TestRoute:
                 f"{PREFIX}/notifications/{nid}/image", params={"variant": variant}
             )
             assert response.status_code == 401, variant
+
+    @pytest.mark.parametrize(("entries", "renders"), [(0, 3), (4, 1)])
+    async def test_a_held_link_is_rendered_once_with_the_cache(self, clock, entries, renders):
+        """LEX-3052 r2 L4: fetching a link again serves the kept rendition."""
+        renderer = FakeRenderer()
+        cached = Env(
+            identity=EnvoyHeaderAuthenticationAdapter(),
+            renderer=renderer,
+            standby_links=StandbyImageLinks(KEY, ttl_seconds=900, clock=clock),
+            standby_cache_entries=entries,
+        )
+        _, link = await self._link(cached)
+        bodies = {cached.client.get(link).content for _ in range(3)}
+        assert len(bodies) == 1 and next(iter(bodies)).startswith(b"standby:")
+        assert renderer.renders == renders
 
     async def test_a_node_without_links_serves_none(self):
         plain = Env(identity=EnvoyHeaderAuthenticationAdapter(), renderer=FakeRenderer())

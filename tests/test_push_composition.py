@@ -499,3 +499,34 @@ class StaticAgents(AgentDirectory):
 
     def health(self) -> dict[str, object]:
         return {}
+
+
+class TestStandbyReviewRound2:
+    """LEX-3052 r2 item 9: the link margin is configured and leaves the link a window."""
+
+    def test_the_margin_reaches_the_gateway(self, tmp_path):
+        push = PushNotificationConfig(
+            **push_config(
+                write_p8(tmp_path),
+                live_activity={
+                    "standby": {
+                        "enabled": True,
+                        "images": False,
+                        "thumbnail_link_margin_seconds": 180,
+                    }
+                },
+            )
+        )
+        standby = push_gateway_settings(push).live_activity.standby
+        assert standby.thumbnail_link_margin_seconds == 180
+
+    @pytest.mark.parametrize("margin", [10, 300])
+    def test_a_margin_out_of_its_window_is_refused(self, margin):
+        with pytest.raises(ValidationError, match="thumbnail_link_margin_seconds"):
+            PushStandbyConfig(thumbnail_link_margin_seconds=margin)
+
+    def test_a_link_shorter_than_the_margin_window_is_refused(self):
+        from volundr.config import NotificationImagesConfig
+
+        with pytest.raises(ValidationError, match="standby_link_ttl_seconds"):
+            NotificationImagesConfig(standby_link_ttl_seconds=120)

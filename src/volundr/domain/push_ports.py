@@ -45,6 +45,8 @@ class GuildFeedPage:
     items: list[GuildNotification]
     position: int = 0
     unread_count: int = 0
+    #: The nodes a merged page was read from (the gateway's newest page).
+    nodes: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

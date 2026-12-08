@@ -113,6 +113,7 @@ def standby_settings(standby: PushStandbyConfig) -> StandbySettings:
         heartbeat_seconds=standby.heartbeat_seconds,
         stale_seconds=standby.stale_seconds,
         resume_title=standby.resume_title,
+        thumbnail_link_margin_seconds=standby.thumbnail_link_margin_seconds,
     )
 
 

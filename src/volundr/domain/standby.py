@@ -68,23 +68,36 @@ def thumbnail_key(notification_id: str) -> str:
 REDACTED = "[redacted]"
 EMAIL_REDACTED = "[email]"
 
-#: Secrets: the repo's assignment patterns (ravn's sanitisation hook) plus well-known
-#: token shapes. Each match is replaced whole.
+#: Secrets of a well-known shape (keys, bearer tokens, JWTs, provider tokens), wherever
+#: they appear; assignments are :data:`_CREDENTIAL_ASSIGNMENT`. Each match is replaced
+#: whole.
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S),
-    re.compile(
-        r"(?i)\b(api[_-]?key|apikey|api[_-]?token|auth[_-]?token|access[_-]?token)\s*[=:]\s*\S+"
-    ),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/]+=*"),
     re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"(?i)\baws[_-]?(secret|access)[_-]?key\s*[=:]\s*\S+"),
-    re.compile(r"(?i)\b(password|passwd|pwd)\s*[=:]\s*\S+"),
-    re.compile(r"(?i)\b(secret|token)\s*[=:]\s*[A-Za-z0-9\-._~+/]{8,}"),
     re.compile(
         r"\b(sk-(ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
         r"|glpat-[A-Za-z0-9_-]{16,}|xox[abposr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})"
     ),
+)
+#: A credential assignment (LEX-3052 r2): a key naming a secret, bare or quoted (JSON,
+#: Python, YAML, env files, inside code blocks too), then ``=`` or ``:``, then any value,
+#: however short. The key stays; the value goes. ``db_password`` and ``client_secret``
+#: match (words joined by ``_``/``-``); ``max_tokens`` does not.
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    r"""(?ix)
+    (?P<key>
+        (?P<quote>["'`]?)
+        (?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*
+        (?:password|passwd|passphrase|pwd|secret|token|api[_-]?key|apikey
+           |credentials?|private[_-]?key)
+        (?:[_-][A-Za-z0-9]+)*(?![A-Za-z0-9])
+        (?P=quote)
+    )
+    (?P<separator>[ \t]*[=:][ \t]*)
+    (?P<value>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s"',;}\])]+)
+    """
 )
 _EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 #: A Markdown link or image whose target is a URL: kept as its label and the host.
@@ -122,6 +135,9 @@ def redact(text: str) -> str:
         text,
     )
     text = _URL.sub(lambda m: _host(m.group(0)), text)
+    text = _CREDENTIAL_ASSIGNMENT.sub(
+        lambda m: f"{m.group('key')}{m.group('separator')}{REDACTED}", text
+    )
     text = _EMAIL.sub(EMAIL_REDACTED, text)
     text = _LONG_HEX.sub(REDACTED, text)
     text = _LONG_BASE64.sub(_redact_mixed_run, text)
@@ -345,6 +361,8 @@ class SlideMessage:
     body: str
     image: SlideImage | None = None
     agent: AgentIdentity | None = None
+    #: The node's slug and name, to look its agent up again (LEX-3052 r2).
+    nodes: tuple[str, ...] = ()
 
 
 def standby_image_path(notification: GuildNotification) -> str | None:
@@ -389,6 +407,9 @@ def slide_message(
         body=notification.body,
         image=image,
         agent=agent,
+        nodes=tuple(
+            node for node in (notification.instance_slug, notification.instance_name) if node
+        ),
     )
 
 
@@ -587,17 +608,43 @@ class SlideShow:
         return tuple(self._history)
 
     def restore(self, messages: list[SlideMessage]) -> None:
-        """Rebuild a show after a gateway restart from messages already alerted.
+        """Add messages already alerted before a gateway restart (LEX-3052 r1/r2).
 
-        They become the last slides (none is new): the newest goes back up at the
-        next :meth:`advance`, then the show holds. Only an empty show is restored.
+        They join the last slides (none is new). A show with nothing on screen puts
+        the newest back up at the next :meth:`advance`, then holds. Called once per
+        node as each node first answers after the restart, so a show may already
+        hold another node's messages: those are kept and merged by age.
         """
-        if self.current is not None or self._pending or self._history:
-            raise ValueError("Only a new, empty show can be restored")
-        unique = {message.notification_id: message for message in messages}
-        history = sorted(unique.values(), key=_newest_first, reverse=True)
+        unique = {
+            message.notification_id: message
+            for message in messages
+            if not self._known(message.notification_id)
+        }
+        if not unique:
+            return
+        history = sorted([*self._history, *unique.values()], key=_newest_first, reverse=True)
         self._history = history[: self.cycle_slides]
-        self._resume = self._history[0] if self._history else None
+        self._cycle = None
+        if self.current is None and not self._pending:
+            self._resume = self._history[0]
+
+    def drop(self, keep: Callable[[SlideMessage], bool]) -> bool:
+        """Remove every message ``keep`` refuses (LEX-3052 r2: a session that may no
+        longer show). True when the slide on screen was one: it is taken down, and the
+        newest message left goes back up at the next :meth:`advance`."""
+        self._pending = [message for message in self._pending if keep(message)]
+        self._history = [message for message in self._history if keep(message)]
+        if self._cycle is not None:
+            self._cycle = deque(message for message in self._cycle if keep(message))
+        if self._resume is not None and not keep(self._resume):
+            self._resume = None
+        if self.current is None or keep(self.current.message):
+            return False
+        self.current = None
+        self.holding = False
+        self._cycle = None
+        self._resume = self._history[0] if self._history and not self._pending else None
+        return True
 
     def next_due(self, now: datetime) -> datetime | None:
         """When :meth:`advance` can next put a slide up; ``None`` when nothing would

@@ -13,6 +13,7 @@ image settles (:mod:`volundr.domain.services.notification_images`).
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -246,6 +247,7 @@ class NotificationService(NotificationRecorder):
         image_scheduler: NotificationImageScheduler,
         image_renderer: NotificationImageRenderer | None = None,
         standby_links: StandbyImageLinks | None = None,
+        standby_cache_entries: int = 0,
         broadcaster: EventBroadcaster | None = None,
         reply_ready_enabled: bool,
         reply_title_chars: int,
@@ -280,6 +282,13 @@ class NotificationService(NotificationRecorder):
                 "notifications.images.standby_links needs the notification image renderer"
             )
         self._standby_links = standby_links
+        if standby_cache_entries < 0:
+            raise ValueError("standby_cache_entries must not be negative")
+        #: LEX-3052 r2: the newest StandBy renditions, so a held link (fetched again by
+        #: the phone, or by anyone holding it for its 15 minutes) does not decode and
+        #: resize the original on every request. Stored images never change.
+        self._standby_cache: OrderedDict[UUID, NotificationImageContent] = OrderedDict()
+        self._standby_cache_entries = standby_cache_entries
         self._broadcaster = broadcaster
         self._reply_ready_enabled = reply_ready_enabled
         self._reply_title_chars = reply_title_chars
@@ -1321,12 +1330,21 @@ class NotificationService(NotificationRecorder):
             raise NotificationImageError(
                 "This Forge renders no StandBy images (no notification image renderer)"
             )
+        cached = self._standby_cache.get(notification_id)
+        if cached is not None:
+            self._standby_cache.move_to_end(notification_id)
+            return cached
         original = await self._images.get_content(
             notification_id, NotificationImageVariant.ORIGINAL
         )
         if original is None:
             raise NotificationNotFoundError(f"Notification {notification_id} has no stored image")
-        return await self._image_renderer.standby(original.content)
+        rendered = await self._image_renderer.standby(original.content)
+        if self._standby_cache_entries:
+            self._standby_cache[notification_id] = rendered
+            while len(self._standby_cache) > self._standby_cache_entries:
+                self._standby_cache.popitem(last=False)  # Rendered again if asked again.
+        return rendered
 
     async def list_deliveries(
         self, principal: Principal, notification_id: UUID

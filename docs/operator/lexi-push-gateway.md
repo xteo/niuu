@@ -128,13 +128,19 @@ Guard rails, refused at start: `dwell_seconds` at least 10, `priority` 5 or 1, a
   retry (429, 5xx, no answer) is sent again after the alerts' backoff
   (`alerts.backoff_base_seconds`, doubling), at most `alerts.max_attempts` times in a row;
   then it is logged at error, counted in `standby_push_failures`, and left to the next
-  heartbeat.
-- **After a restart.** The first tick rebuilds each owner's show from the newest feed page:
-  the messages already alerted become the last slides (nothing is alerted again), the newest
-  goes back up at once, then the show holds and heartbeats. Messages new in that tick are
-  new slides as usual. When iOS ends the activity (8 hours), a
-  `live_activity_start` token gets a quiet push-to-start titled `resume_title`, at most once
-  per `live_activity.start.min_interval_seconds` (needs `live_activity.start.enabled`).
+  heartbeat. An immediate update (attention, decision, error) APNs refused is retried the
+  same way, once, by the show: the Lock Screen refresh does not send it again. A tick that
+  fails (the Guild, the database) backs the loop off by the alerts' backoff, up to the poll
+  interval, whatever slide is due.
+- **After a restart.** Each node's messages rebuild the shows the first time that node
+  answers (a node down at the restart is restored when it comes back): the messages already
+  alerted become the last slides (nothing is alerted again), the newest goes back up at
+  once, then the show holds and heartbeats. Messages new in that tick are new slides as
+  usual. When iOS ends the activity (8 hours), a new slide (or that restored one) starts it
+  again through a `live_activity_start` token: a quiet push-to-start titled `resume_title`,
+  at most once per `live_activity.start.min_interval_seconds` (needs
+  `live_activity.start.enabled`). A heartbeat never starts an activity, and nothing starts
+  one when there is no slide to show.
 - **Privacy, before anything leaves the server.** Only sessions of projects in
   `projects`; never sessions whose name matches `exclude_session_patterns`
   (`*voice-runner*`, `*voice-call*`) or carries an `exclude_words` word (`private`,
@@ -144,8 +150,9 @@ Guard rails, refused at start: `dwell_seconds` at least 10, `priority` 5 or 1, a
   A registry entry with a `host` titles a session only on the node whose Guild slug or name
   is that host; an agent's exclusion hides its session name on every node. Only `agent`
   sources by default (`sources`; add `system` for reply_ready replies). Every string is
-  redacted: secrets, e-mail addresses, URLs (host kept), long hex/base64 runs, home
-  directories. Then the Markdown is cut at a block boundary to 1500 bytes and the whole
+  redacted: secrets (any value assigned to a key naming a password, secret, token, API key
+  or credential, quoted or not, in JSON, YAML or env form, in code blocks too, however
+  short), e-mail addresses, URLs (host kept), long hex/base64 runs, home directories. Then the Markdown is cut at a block boundary to 1500 bytes and the whole
   `aps` payload is kept within 3800 bytes (further blocks, then the caption); every trim is
   logged and counted. `discreet: true` sends who and when only; `images: false` sends text
   only.
@@ -154,7 +161,12 @@ Guard rails, refused at start: `dwell_seconds` at least 10, `priority` 5 or 1, a
   (`notifications.images.standby_links`): `/notifications/{id}/standby-image?expires=…
   &signature=…`, an HMAC-SHA256 over the notification id, `standby` and the expiry with the
   node's key (`standby_link_key_file`, created once with mode 0600), valid
-  `standby_link_ttl_seconds` (900 at most) from the feed read. The link opens that one PNG
+  `standby_link_ttl_seconds` (300 to 900) from the feed read. The gateway attaches a link
+  to an alert only with `standby.thumbnail_link_margin_seconds` (120) of life left, else
+  the slide stays text (`standby_links_too_old`). The node keeps its newest
+  `standby_cache_entries` (32) renditions in memory, so a link fetched again is not
+  rendered again. A link to another node's image carries `instance_id`; Thor's facade
+  relays it to that node without it, and the node's own facade serves it from its Forge. The link opens that one PNG
   and nothing else (at most `standby_max_side` 600 px and `standby_max_bytes` 100 KB,
   rendered from the stored original); a forged, moved or expired link gets 403. The Guild
   facade passes it to the node with no identity; the auth middleware and the Guild and
@@ -173,9 +185,11 @@ Guard rails, refused at start: `dwell_seconds` at least 10, `priority` 5 or 1, a
   `standby_media_slides`, `standby_text_fallbacks`, `standby_trims`, `standby_hidden`,
   `standby_superseded`, `standby_thumbnails_attached`, `standby_retries` and
   `standby_push_failures`; `standby.agents` reports the registry (`reload_failures`,
-  `entries_skipped`, `last_error`). A registry that cannot be read at start stops the
-  gateway; one that turns bad later keeps the last good registry, logs once per change,
-  and skips only a bad entry.
+  `last_error`). A registry that cannot be read at start stops the gateway. A change that
+  turns it bad later, even one bad entry, is refused whole: the last good registry stays
+  in use (so an excluded agent can never drop out of the privacy rules), and it is logged
+  once per change. Slides already queued or on screen are checked against the current
+  registry every tick: a session whose agent becomes excluded leaves the show at once.
 
 ## Rotating the key
 
