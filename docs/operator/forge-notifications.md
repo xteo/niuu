@@ -281,22 +281,31 @@ full presented-file store fails the send with a clear error, and nothing is kept
 
 Forge keeps attached files in the durable presented-file store, pinned so they outlive
 the session (deleting the session does not delete them), forever. The app opens one
-at `GET /api/v1/forge/notifications/{id}/attachments/{i}`. The pinned bytes are under
+at `GET /api/v1/forge/notifications/{id}/attachments/{i}` (through the Guild facade
+too, streamed, with range requests). The pinned bytes are under
 `{presented_files.store.root}/_pinned/<sha256>` and count against
-`presented_files.max_total_bytes`.
+`presented_files.max_total_bytes`. Files staged for a send that never got recorded are
+freed by a sweep after `unreferenced_grace_seconds`; files a notification uses never
+are. `GET /health` shows the counters under `notification_attachments` (refusals,
+rate limits, missing files, what was released and swept, failed sweeps).
 
-`notify` also takes `details` (longer Markdown for the app), `sensitivity`
-(`private` hides the title on the lock screen), `delivery` (`passive` for routine
-reports), `stream` (grouping, e.g. `digest`) and `supersedes` (a newer digest replaces
-the older). Configuration:
+`notify` also takes `details` (longer Markdown for the app), `sensitivity`, `delivery`,
+`stream` (grouping, e.g. `digest`) and `supersedes` (a newer digest replaces the older
+one in the same stream). `sensitivity` and `delivery` are stored and shown in the app's
+feed only for now: push alerts ignore them until the push update (S3, LEX-3059), so a
+`private` notification's title still shows on the lock screen. Configuration:
 
 ```yaml
 notifications:
   attachments:
     enabled: true                 # off: the new fields are accepted and ignored
-    fetch_timeout_seconds: 60     # copying one url attachment
+    fetch_timeout_seconds: 60     # deadline for all url copies of one send
     max_redirects: 3
     allow_private_networks: false # url attachments only from public https hosts
+    session_staging_bytes_per_hour: 524288000  # per session; over it: 429
+    unreferenced_grace_seconds: 86400          # then the sweep frees unused staging
+    sweep_interval_seconds: 3600
+guild_notification_attachment_timeout_seconds: 90  # Guild facade; > fetch_timeout_seconds
 presented_files:
   enabled: true                   # required for attachments
   max_total_bytes: 5368709120
@@ -307,6 +316,7 @@ presented_files:
 | `attachment_not_found` (404) | The session never presented that file, or Forge has no durable copy of it. |
 | `attachment_too_large` / `attachments_too_large` (413) | Over 50 MiB for one file / 100 MiB in all. |
 | `attachment_url_refused` (422) | The URL could not be copied (reason in the message). |
+| `attachment_rate_limited` (429) | The session staged more than `session_staging_bytes_per_hour` in the last hour. |
 | `attachments_unavailable` (503) | `presented_files.enabled` is false on this Forge. |
 | `storage_full` (507) | `presented_files.max_total_bytes` reached: raise it or free space. Nothing is evicted. |
 

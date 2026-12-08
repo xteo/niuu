@@ -182,6 +182,18 @@ class NotificationAttachment(BaseModel):
         }
 
 
+#: The feed keys rich notifications added (LEX-3057); absent while the flag is off.
+RICH_WIRE_KEYS = (
+    "details",
+    "sensitivity",
+    "delivery",
+    "stream",
+    "supersedes",
+    "superseded_by",
+    "attachments",
+)
+
+
 class Notification(BaseModel):
     """One stored notification: a durable, cursor-ordered feed entry."""
 
@@ -302,10 +314,12 @@ class Notification(BaseModel):
             return about["id"]
         return None
 
-    def wire(self) -> dict[str, Any]:
+    def wire(self, *, rich: bool = True) -> dict[str, Any]:
         """The ``NotificationResponse`` JSON without the per-reader ``read`` flag.
 
         This is exactly the ``session_notification`` SSE payload (contract §5).
+        ``rich=False`` (``notifications.attachments.enabled`` off) leaves out every
+        key LEX-3057 added (:data:`RICH_WIRE_KEYS`), so the item is the old shape.
         """
         data = self.model_dump(
             mode="json",
@@ -324,6 +338,8 @@ class Notification(BaseModel):
         data["image"] = self.image.wire(self.id) if self.image is not None else None
         data["image_state"] = self.image.state.value if self.image is not None else None
         data["image_error"] = self.image.error if self.image is not None else None
+        if not rich:
+            return data
         # Rich notifications (LEX-3057).
         data["details"] = self.details
         data["sensitivity"] = self.sensitivity.value

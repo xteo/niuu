@@ -2,15 +2,35 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
+import httpx
 import respx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.testclient import TestClient
 from httpx import Response as HttpxResponse
 
-from tests.test_niuu.test_rest_volundr import _client, _headers
+from identity.adapters.identity import AllowAllIdentityAdapter
+from niuu.adapters.inbound.rest_volundr import create_volundr_router
+from tests.test_niuu.test_rest_volundr import StubInstanceService, _headers
 from tests.test_niuu.test_rest_volundr_notifications import LOCAL, REMOTE, URL, _item, _page
+
+
+def _client(instances, *, embedded_forge_app=None, attachment_timeout: float = 90.0):
+    app = FastAPI()
+    app.state.identity = AllowAllIdentityAdapter(user_repository=AsyncMock())
+    app.include_router(
+        create_volundr_router(
+            StubInstanceService(instances),
+            embedded_forge_app=embedded_forge_app,
+            notification_attachment_timeout_seconds=attachment_timeout,
+        )
+    )
+    return TestClient(app)
+
 
 LOCAL_NID = "33333333-3333-4333-8333-333333333333"
 REMOTE_NID = "44444444-4444-4444-8444-444444444444"
@@ -43,27 +63,54 @@ LOCAL_FEED = [_with_attachments(_item(1, 1), LOCAL_NID), {**_item(2, 3), "attach
 REMOTE_FEED = [_with_attachments(_item(10, 2), REMOTE_NID)]
 
 
-def _embedded() -> FastAPI:
+PDF = b"%PDF-1.7\n" + bytes(range(256)) * 4
+ETAG = '"' + "a" * 64 + '"'
+
+
+def _embedded(tmp_path: Path | None = None, staged: list | None = None) -> FastAPI:
+    """A node: the real FileResponse (ranges), its 304, and the staging route."""
     app = FastAPI()
+    if tmp_path is not None:
+        (tmp_path / "doc.pdf").write_bytes(PDF)
 
     @app.get("/api/v1/forge/notifications")
     async def feed(request: Request):
         return _page(LOCAL_FEED, request.query_params, default_limit=10)
 
     @app.get("/api/v1/forge/notifications/{notification_id}/attachments/{index}")
-    async def attachment(notification_id: str, index: int):
+    async def attachment(request: Request, notification_id: str, index: int):
         if notification_id != LOCAL_NID:
             return JSONResponse({"detail": "Notification not found"}, status_code=404)
+        headers = {
+            "cache-control": "private, max-age=86400, immutable",
+            "x-content-type-options": "nosniff",
+            "etag": ETAG,
+        }
+        if request.headers.get("if-none-match") == ETAG:
+            return Response(status_code=304, headers=headers)
+        if index == 1:
+            return FileResponse(tmp_path / "doc.pdf", media_type="application/pdf", headers=headers)
         return Response(
             content=MD,
             media_type="text/markdown; charset=utf-8",
-            headers={
-                "cache-control": "private, max-age=86400, immutable",
-                "x-content-type-options": "nosniff",
-                "content-security-policy": "sandbox",
-                "etag": '"abc"',
-            },
+            headers={**headers, "content-security-policy": "sandbox", "etag": '"abc"'},
         )
+
+    @app.get("/api/v1/forge/sessions/{session_id}")
+    async def session(session_id: str):
+        if session_id != "local-s":
+            return JSONResponse({"detail": "missing"}, status_code=404)
+        return {"id": session_id}
+
+    @app.post("/api/v1/forge/sessions/{session_id}/notifications/attachments")
+    async def stage(session_id: str, request: Request):
+        body = await request.json()
+        (staged if staged is not None else []).append((session_id, body))
+        if body["attachments"][0].get("file_id") == "pf_" + "0" * 32:
+            return JSONResponse(
+                {"detail": {"code": "storage_full", "message": "full"}}, status_code=507
+            )
+        return {"enabled": True, "attachments": [{"index": 0, "file_id": "pf_" + "1" * 32}]}
 
     return app
 
@@ -96,6 +143,77 @@ def test_attachment_proxy_keeps_the_safety_headers():
     assert response.headers["cache-control"] == "private, max-age=86400, immutable"
 
 
+def test_embedded_node_ranges_and_304_pass_through(tmp_path):
+    """r1 item 1: Range, If-Range and If-None-Match reach the node; 206/304 come back."""
+    client = _client([LOCAL, REMOTE], embedded_forge_app=_embedded(tmp_path))
+    url = f"{URL}/{LOCAL_NID}/attachments/1"
+    whole = client.get(url, headers=_headers())
+    assert whole.status_code == 200 and whole.content == PDF
+    assert whole.headers["accept-ranges"] == "bytes"
+    assert whole.headers["content-length"] == str(len(PDF))
+    part = client.get(url, headers={**_headers(), "range": "bytes=8-15"})
+    assert part.status_code == 206 and part.content == PDF[8:16]
+    assert part.headers["content-range"] == f"bytes 8-15/{len(PDF)}"
+    assert part.headers["content-length"] == "8"
+    unchanged = client.get(url, headers={**_headers(), "if-none-match": ETAG})
+    assert unchanged.status_code == 304 and unchanged.content == b""
+    assert unchanged.headers["etag"] == ETAG
+    assert client.get(f"{URL}/{REMOTE_NID}/attachments/0", headers=_headers()).status_code == 404
+
+
+def test_embedded_node_streams_without_buffering(tmp_path, monkeypatch):
+    """The facade never reads the body itself: no httpx client is made for it."""
+    import httpx
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("an embedded attachment must not go through httpx")
+
+    client = _client([LOCAL], embedded_forge_app=_embedded(tmp_path))
+    monkeypatch.setattr(httpx, "ASGITransport", refuse)
+    response = client.get(f"{URL}/{LOCAL_NID}/attachments/1", headers=_headers())
+    assert response.content == PDF
+
+
+@respx.mock
+def test_remote_node_streams_ranges_and_304():
+    route = respx.get(f"http://remote{URL}/{REMOTE_NID}/attachments/1")
+    client = _client([LOCAL, REMOTE], embedded_forge_app=_embedded())
+    route.respond(
+        206,
+        content=PDF[8:16],
+        headers={
+            "content-type": "application/pdf",
+            "content-range": f"bytes 8-15/{len(PDF)}",
+            "accept-ranges": "bytes",
+            "etag": ETAG,
+            "x-content-type-options": "nosniff",
+            "x-internal": "dropped",
+        },
+    )
+    params = {"instance_id": "remote"}
+    part = client.get(
+        f"{URL}/{REMOTE_NID}/attachments/1",
+        params=params,
+        headers={**_headers(), "range": "bytes=8-15", "if-range": ETAG},
+    )
+    assert part.status_code == 206 and part.content == PDF[8:16]
+    assert part.headers["content-range"] == f"bytes 8-15/{len(PDF)}"
+    assert part.headers["content-length"] == "8"
+    assert "x-internal" not in part.headers
+    sent = route.calls[-1].request
+    assert (sent.headers["range"], sent.headers["if-range"]) == ("bytes=8-15", ETAG)
+    assert sent.headers["authorization"] == "Bearer test-token"
+    assert "x-auth-user-id" not in sent.headers  # never assert identity to a remote node
+    route.respond(304, headers={"etag": ETAG})
+    unchanged = client.get(
+        f"{URL}/{REMOTE_NID}/attachments/1",
+        params=params,
+        headers={**_headers(), "if-none-match": ETAG},
+    )
+    assert unchanged.status_code == 304 and unchanged.headers["etag"] == ETAG
+    assert route.calls[-1].request.headers["if-none-match"] == ETAG
+
+
 @respx.mock
 def test_attachment_proxy_follows_instance_id_and_preserves_refusals():
     remote = respx.get(f"http://remote{URL}/{REMOTE_NID}/attachments/1")
@@ -113,4 +231,51 @@ def test_attachment_proxy_follows_instance_id_and_preserves_refusals():
             headers=_headers(),
         )
         assert refused.status_code == status
+        assert refused.json()["detail"] == "nope"
+    remote.side_effect = httpx.ConnectError("down")
+    down = client.get(
+        f"{URL}/{REMOTE_NID}/attachments/1", params={"instance_id": "remote"}, headers=_headers()
+    )
+    assert down.status_code == 502
     assert client.get(f"{URL}/{LOCAL_NID}/attachments/-1", headers=_headers()).status_code == 422
+
+
+def test_staging_goes_to_the_session_owner_and_keeps_refusals():
+    """r1 item 1: a broker behind the facade can stage."""
+    staged: list = []
+    client = _client([LOCAL], embedded_forge_app=_embedded(staged=staged))
+    url = "/api/v1/forge/sessions/local-s/notifications/attachments"
+    ok = client.post(url, json={"attachments": [{"url": "https://x.io/a.pdf"}]}, headers=_headers())
+    assert ok.status_code == 200 and ok.json()["attachments"][0]["file_id"] == "pf_" + "1" * 32
+    assert staged[0] == ("local-s", {"attachments": [{"url": "https://x.io/a.pdf"}]})
+    full = client.post(
+        url, json={"attachments": [{"file_id": "pf_" + "0" * 32}]}, headers=_headers()
+    )
+    assert full.status_code == 507
+    assert full.json()["detail"] == {"code": "storage_full", "message": "full"}
+
+
+@respx.mock
+def test_staging_and_submit_on_a_remote_node_get_the_attachment_timeout():
+    respx.get("http://remote/api/v1/forge/sessions/s9").mock(
+        return_value=httpx.Response(200, json={"id": "s9"})
+    )
+    staged = respx.post("http://remote/api/v1/forge/sessions/s9/notifications/attachments").mock(
+        return_value=httpx.Response(200, json={"enabled": False, "attachments": []})
+    )
+    submitted = respx.post("http://remote/api/v1/forge/sessions/s9/notifications").mock(
+        return_value=httpx.Response(201, json={"id": "n1", "seq": 1})
+    )
+    client = _client([LOCAL, REMOTE], embedded_forge_app=_embedded(), attachment_timeout=77.0)
+    body = {"attachments": [{"file_id": "pf_" + "2" * 32}]}
+    answer = client.post(
+        "/api/v1/forge/sessions/s9/notifications/attachments", json=body, headers=_headers()
+    )
+    assert answer.json() == {"enabled": False, "attachments": []}
+    assert staged.calls[0].request.extensions["timeout"]["read"] == 77.0
+    client.post(
+        "/api/v1/forge/sessions/s9/notifications",
+        json={"kind": "info", "title": "x", "idempotency_key": "k"},
+        headers=_headers(),
+    )
+    assert submitted.calls[0].request.extensions["timeout"]["read"] == 77.0

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -10,6 +11,9 @@ import httpx
 import pytest
 
 from niuu.domain.notifications import draft_from_log_payload
+from niuu.forge_mcp.rest_client import RestForgeClient
+from skuld.config import SkuldSettings
+from skuld.forge_mcp import host as host_module
 from tests.test_skuld.test_forge_mcp_broker import (  # noqa: F401  (fixtures)
     NOTIFY,
     SESSION_ID,
@@ -18,6 +22,7 @@ from tests.test_skuld.test_forge_mcp_broker import (  # noqa: F401  (fixtures)
     flushing,
     forge,
 )
+from volundr.config import Settings
 
 MD_ID = "pf_" + "1" * 32
 PDF_ID = "pf_" + "2" * 32
@@ -195,3 +200,112 @@ class TestNotifyWithAttachments:
         result = await _call(flushing, "notify", NOTIFY)
         assert result["structuredContent"]["attachments"] == []
         assert not any(r.url.path == STAGE for r in forge.requests)
+
+
+class TestDeadlineAndLegacy:
+    async def test_past_the_deadline_nothing_is_sent(self, flushing, forge, monkeypatch) -> None:
+        """r1 item 5: one deadline, inside the tool call's own timeout; no turn after it."""
+        _stage(flushing, MD_ID, b"# digest", name="digest.md", durable=True)
+
+        async def slow(self, session_id, attachments, *, timeout_s):
+            await asyncio.sleep(5)
+
+        monkeypatch.setattr(RestForgeClient, "stage_notification_attachments", slow)
+        flushing._settings.forge_mcp.attachments_timeout_s = 0.05
+        result = await _call(flushing, "notify", {**NOTIFY, "attachments": [{"file_id": MD_ID}]})
+        assert result["isError"] is True
+        text = result["content"][0]["text"]
+        assert "504" in text and "forge_mcp.attachments_timeout_s" in text
+        assert "nothing was sent" in text
+        assert _turns(forge) == []
+
+    async def test_a_legacy_image_is_made_durable_before_the_turn(self, flushing, forge) -> None:
+        """r1 item 4: an old-shape call right after present-file has a ready primary."""
+        _stage(flushing, MD_ID, b"\x89PNG", name="chart.png")
+        _stage(flushing, PDF_ID, b"%PDF", name="notes.pdf")
+        forge.routes[("PUT", f"{PRESENTED}/{MD_ID}")] = lambda r: httpx.Response(
+            200, json={"file_id": MD_ID, "url": None}
+        )
+        forge.routes[("PUT", f"{PRESENTED}/{PDF_ID}")] = lambda r: httpx.Response(
+            200, json={"file_id": PDF_ID, "url": None}
+        )
+        result = await _call(
+            flushing,
+            "notify",
+            {
+                **NOTIFY,
+                "image": {"file_id": MD_ID},
+                "links": [{"label": "Notes", "kind": "file", "file_id": PDF_ID}],
+            },
+        )
+        assert result["isError"] is False, result
+        payload = result["structuredContent"]
+        assert "attachments_warning" not in payload
+        paths = [(r.method, r.url.path) for r in forge.requests]
+        log = next(i for i, p in enumerate(paths) if p[1].endswith("/log"))
+        assert paths.index(("PUT", f"{PRESENTED}/{MD_ID}")) < log
+        assert paths.index(("PUT", f"{PRESENTED}/{PDF_ID}")) < log
+        assert not any(r.url.path == STAGE for r in forge.requests)  # Forge maps them
+        [entry] = _turns(forge)
+        draft = draft_from_log_payload(entry["payload"])[1]
+        assert draft.image.file_id == MD_ID and draft.attachments is None
+
+    async def test_a_legacy_file_forge_cannot_keep_is_a_warning_not_a_failure(
+        self, flushing, forge
+    ) -> None:
+        folder = _stage(flushing, MD_ID, b"\x89PNG", name="chart.png")
+        (folder / "refused.json").write_text("{}")
+        result = await _call(flushing, "notify", {**NOTIFY, "image": {"file_id": MD_ID}})
+        assert result["isError"] is False, result
+        warning = result["structuredContent"]["attachments_warning"]
+        assert MD_ID in warning and "recorded missing" in warning
+        assert len(_turns(forge)) == 1
+
+    async def test_a_slow_legacy_upload_waits_only_the_inline_time(
+        self, flushing, forge, monkeypatch
+    ) -> None:
+        _stage(flushing, MD_ID, b"\x89PNG", name="chart.png")
+
+        async def hang(*args, **kwargs):
+            await asyncio.sleep(5)
+
+        monkeypatch.setattr(host_module, "upload_presented_file", hang)
+        flushing._settings.presented_durable.inline_upload_timeout_seconds = 0.05
+        result = await _call(flushing, "notify", {**NOTIFY, "image": {"file_id": MD_ID}})
+        assert result["isError"] is False
+        warning = result["structuredContent"]["attachments_warning"]
+        assert "presented_durable.inline_upload_timeout_seconds" in warning
+        assert len(_turns(forge)) == 1
+
+
+class TestTimeoutOrder:
+    """r1 item 5: each layer outwaits the one inside it, or the config is refused."""
+
+    def test_defaults_line_up(self) -> None:
+        mcp = SkuldSettings().forge_mcp
+        assert mcp.attachments_timeout_s + mcp.notify_confirm_timeout_s < (
+            mcp.broker_request_timeout_s
+        )
+        assert mcp.broker_request_timeout_s < mcp.tool_timeout_s
+        forge = Settings()
+        assert (
+            forge.notifications.attachments.fetch_timeout_seconds
+            < forge.guild_notification_attachment_timeout_seconds
+            < mcp.attachments_timeout_s
+        )
+
+    @pytest.mark.parametrize(
+        ("forge_mcp", "message"),
+        [
+            ({"broker_request_timeout_s": 100}, "broker_request_timeout_s"),
+            ({"tool_timeout_s": 150}, "tool_timeout_s"),
+        ],
+    )
+    def test_an_inverted_order_is_refused(self, forge_mcp, message) -> None:
+        with pytest.raises(ValueError, match=message):
+            SkuldSettings(forge_mcp=forge_mcp)
+        SkuldSettings(forge_mcp={**forge_mcp, "enabled": False})
+
+    def test_the_facade_must_outwait_the_node(self) -> None:
+        with pytest.raises(ValueError, match="guild_notification_attachment_timeout_seconds"):
+            Settings(guild_notification_attachment_timeout_seconds=60)

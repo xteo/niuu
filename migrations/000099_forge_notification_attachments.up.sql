@@ -45,3 +45,8 @@ ALTER TABLE forge_notifications
 CREATE INDEX IF NOT EXISTS idx_forge_notifications_unsuperseded_correlation
     ON forge_notifications (owner_id, correlation_id)
     WHERE superseded_by_notification_id IS NULL AND correlation_id IS NOT NULL;
+
+-- The rows one notification superseded, read back to announce them.
+CREATE INDEX IF NOT EXISTS idx_forge_notifications_superseded_by
+    ON forge_notifications (superseded_by_notification_id)
+    WHERE superseded_by_notification_id IS NOT NULL;

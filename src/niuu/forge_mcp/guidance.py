@@ -118,11 +118,14 @@ call (export a smaller PDF, or split). Example: `attachments: [{{"file_id": "pf_
 "label": "Q3 analysis"}}]`.
 - `details`: longer Markdown (at most {MAX_DETAILS_BYTES // 1024} KiB) shown when the \
 notification is opened, never on the lock screen. Example: `details: "## What changed\\n- …"`.
-- `sensitivity`: `private` only when the content itself is sensitive (health, money, \
-personal); the lock screen then says only "New document from <agent>". Default normal. \
-Example: `sensitivity: "private"`.
-- `delivery`: auto (default, chosen from kind), alert, passive (lands quietly: routine \
-reports, digests) or silent (feed only). Example: `delivery: "passive"`.
+- `sensitivity`: `private` when the content itself is sensitive (health, money, \
+personal). Default normal. It is stored and shown in the app's feed, but push alerts do \
+not hide anything yet: the lock screen still shows the title and body, so keep sensitive \
+detail in the attachment or `details`, not the title. Example: `sensitivity: "private"`.
+- `delivery`: auto (default, chosen from kind), alert, passive (routine reports, \
+digests) or silent. It is stored and shown in the app's feed; push alerts do not act on \
+it yet, so a notification the user's push rules match still alerts as usual. Example: \
+`delivery: "passive"`.
 - `stream`: a grouping key ([a-z0-9-], up to 40) that stacks related notifications \
 (default: this session). Example: `stream: "digest"`.
 - `supersedes`: the correlation_id of an earlier notification this one replaces (the \

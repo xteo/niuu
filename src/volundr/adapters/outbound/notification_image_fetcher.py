@@ -90,6 +90,7 @@ class HttpNotificationImageFetcher(NotificationImageFetcher, NotificationAttachm
         max_bytes: int = MAX_IMAGE_BYTES,
         resolver: HostResolver = resolve_host,
         transport: httpx.AsyncBaseTransport | None = None,
+        setting_prefix: str = "notifications.images",
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
@@ -103,6 +104,8 @@ class HttpNotificationImageFetcher(NotificationImageFetcher, NotificationAttachm
         self._max_bytes = max_bytes
         self._resolver = resolver
         self._transport = transport
+        # The config section these knobs come from, named in refusals.
+        self._setting_prefix = setting_prefix
 
     async def fetch(self, pending: PendingNotificationImage) -> FetchedImage:
         ref = pending.ref
@@ -114,9 +117,12 @@ class HttpNotificationImageFetcher(NotificationImageFetcher, NotificationAttachm
         """Copy an attachment URL: any type, at most ``max_bytes`` (LEX-3057)."""
         return await self._fetch_url(url, accept_any=True, max_bytes=max_bytes, what="file")
 
-    def _client(self, *, follow_redirects: bool) -> httpx.AsyncClient:
+    def _client(self, *, follow_redirects: bool, trust_env: bool = True) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            timeout=self._timeout, follow_redirects=follow_redirects, transport=self._transport
+            timeout=self._timeout,
+            follow_redirects=follow_redirects,
+            transport=self._transport,
+            trust_env=trust_env,
         )
 
     # -- file_id: the session broker ------------------------------------------
@@ -156,11 +162,33 @@ class HttpNotificationImageFetcher(NotificationImageFetcher, NotificationAttachm
         max_bytes: int | None = None,
         what: str = "image",
     ) -> FetchedImage:
+        """GET a public https URL. ``fetch_timeout_seconds`` bounds the whole fetch
+        (every hop and the whole body), not each read; no proxy from the environment
+        is used, so the address checked is the one connected to."""
+        try:
+            async with asyncio.timeout(self._timeout):
+                return await self._fetch_url_hops(
+                    url, accept_any=accept_any, max_bytes=max_bytes, what=what
+                )
+        except TimeoutError as exc:
+            raise NotificationImageError(
+                f"the {what} did not arrive within {self._timeout:g} s "
+                f"({self._setting_prefix}.fetch_timeout_seconds)"
+            ) from exc
+
+    async def _fetch_url_hops(
+        self,
+        url: str,
+        *,
+        accept_any: bool,
+        max_bytes: int | None,
+        what: str,
+    ) -> FetchedImage:
         current = url
         try:
-            async with self._client(follow_redirects=False) as client:
+            async with self._client(follow_redirects=False, trust_env=False) as client:
                 for _ in range(self._max_redirects + 1):
-                    host = await self._checked_host(current)
+                    host = await self._checked_host(current, what=what)
                     async with client.stream("GET", current) as response:
                         if not response.is_redirect:
                             return await self._read(
@@ -182,23 +210,28 @@ class HttpNotificationImageFetcher(NotificationImageFetcher, NotificationAttachm
             f"the {what} URL redirected more than {self._max_redirects} times"
         )
 
-    async def _checked_host(self, url: str) -> str:
-        """The URL's host after checking scheme and (by default) that it is public."""
+    async def _checked_host(self, url: str, *, what: str = "image") -> str:
+        """The URL's host after checking scheme, credentials and (by default) that it
+        is public. Every hop is checked, redirects included."""
         parsed = urlsplit(url)
         if parsed.scheme != _HTTPS or not parsed.hostname:
-            raise NotificationImageError("image URLs must be https:// (including redirects)")
+            raise NotificationImageError(f"{what} URLs must be https:// (including redirects)")
+        if parsed.username is not None or parsed.password is not None:
+            raise NotificationImageError(
+                f"{what} URLs must not carry credentials (including redirects)"
+            )
         host = parsed.hostname
         if self._allow_private_networks:
             return host
         try:
             port = parsed.port or _HTTPS_PORT
         except ValueError as exc:
-            raise NotificationImageError(f"invalid port in image URL for {host}") from exc
+            raise NotificationImageError(f"invalid port in {what} URL for {host}") from exc
         addresses = await self._resolver(host, port)
         if not addresses or not all(_is_public(address) for address in addresses):
             raise NotificationImageError(
                 f"refusing {host}: it resolves to a non-public address "
-                "(notifications.images.allow_private_networks permits that)"
+                f"({self._setting_prefix}.allow_private_networks permits that)"
             )
         return host
 

@@ -25,6 +25,9 @@ from volundr.adapters.outbound.local_presented_files import LocalPresentedFileSt
 from volundr.adapters.outbound.postgres_notifications import (
     INSERT_ATTACHMENT_SQL,
     SELECT_ATTACHMENTS_SQL,
+    SELECT_EXISTING_IDS_SQL,
+    SELECT_REFERENCED_DIGESTS_SQL,
+    SELECT_SUPERSEDED_BY_SQL,
     SUPERSEDE_SQL,
     PostgresNotificationRepository,
 )
@@ -134,17 +137,46 @@ class TestPostgres:
         assert notification.superseded_by == later
         assert notification.wire()["superseded_by"] == str(later)
 
-    async def test_supersede_updates_then_rereads(self):
+    async def test_supersede_runs_in_the_projection_transaction(self):
+        """r1 item 12: same owner, same stream, in the superseding row's transaction."""
+        pool, conn = _pool()
+        candidate = _candidate("b", session_id=uuid4(), correlation_id="digest-pm").model_copy(
+            update={"metadata": {"turn_id": "b", "supersedes": "digest-am", "stream": "digest"}}
+        )
+        conn.fetchrow.return_value = _notification_row(candidate, 7)
+        [created] = await PostgresNotificationRepository(pool).project([candidate])
+        [call] = [c for c in conn.fetch.await_args_list if c.args[0] == SUPERSEDE_SQL]
+        assert call.args[1:] == ("u", "digest-am", "digest", 7, created.id)
+        assert "owner_id = $1" in SUPERSEDE_SQL and "seq < $4" in SUPERSEDE_SQL
+        assert "COALESCE(metadata->>'stream', session_id::text)" in SUPERSEDE_SQL
+        assert not pool.fetch.await_args_list  # nothing outside the transaction
+
+    async def test_no_supersedes_runs_no_update(self):
+        pool, conn = _pool()
+        conn.fetchrow.return_value = _notification_row(_candidate("a"), 1)
+        await PostgresNotificationRepository(pool).project([_candidate("a")])
+        assert not [c for c in conn.fetch.await_args_list if c.args[0] == SUPERSEDE_SQL]
+
+    async def test_superseded_rows_existing_ids_and_referenced_digests(self):
         pool, _ = _pool()
         a, by = _candidate("a"), uuid4()
+        repository = PostgresNotificationRepository(pool)
         pool.fetch.side_effect = [[{"id": a.id}], [], []]
         pool.fetchrow.return_value = _notification_row(a, 1)
-        rows = await PostgresNotificationRepository(pool).supersede(
-            "u", "digest-am", before_seq=5, superseded_by=by
-        )
-        assert [row.id for row in rows] == [a.id]
-        assert pool.fetch.await_args_list[0].args == (SUPERSEDE_SQL, "u", "digest-am", 5, by)
-        assert "owner_id = $1" in SUPERSEDE_SQL and "seq < $3" in SUPERSEDE_SQL
+        assert [n.id for n in await repository.list_superseded_by(by)] == [a.id]
+        assert pool.fetch.await_args_list[0].args == (SELECT_SUPERSEDED_BY_SQL, by)
+        pool.fetch.side_effect = None
+        pool.fetch.return_value = [{"id": a.id}]
+        assert await repository.existing_ids([a.id, by]) == {a.id}
+        assert pool.fetch.await_args.args == (SELECT_EXISTING_IDS_SQL, [a.id, by])
+        pool.fetch.return_value = [{"sha256": SHA}]
+        assert await repository.referenced_attachment_digests([SHA, "b" * 64]) == {SHA}
+        assert pool.fetch.await_args.args == (SELECT_REFERENCED_DIGESTS_SQL, [SHA, "b" * 64])
+        assert "state = 'ready'" in SELECT_REFERENCED_DIGESTS_SQL
+        pool.fetch.reset_mock()
+        assert await repository.existing_ids([]) == set()
+        assert await repository.referenced_attachment_digests([]) == set()
+        pool.fetch.assert_not_awaited()
 
 
 class TestLocalStorePinning:
@@ -177,6 +209,25 @@ class TestLocalStorePinning:
         (tmp_path / "_pinned" / SHA).symlink_to(tmp_path / "outside")
         assert await store.get_pinned(SHA) is None
         assert await store.total_bytes() == 0
+
+    @pytest.mark.parametrize("errno_", [18, 1])  # EXDEV, EPERM
+    async def test_without_hard_links_the_pin_is_a_copy(self, tmp_path, monkeypatch, errno_):
+        """r1 item 3: a filesystem without hard links still pins (by copying)."""
+        store = LocalPresentedFileStore(str(tmp_path))
+        session = uuid4()
+        record = await store.put(session, FILE_ID, name="a.md", mime="text/plain", data=b"# a")
+
+        def no_link(src, dst):
+            raise OSError(errno_, "no hard links here")
+
+        monkeypatch.setattr(os, "link", no_link)
+        assert await store.pin(session, FILE_ID) == record
+        path = await store.get_pinned(record.sha256)
+        assert path.read_bytes() == b"# a"
+        assert os.stat(path).st_ino != os.stat(tmp_path / str(session) / FILE_ID / "content").st_ino
+        assert [p.name for p in path.parent.iterdir()] == [record.sha256]  # no temp left
+        await store.delete_session(session)
+        assert (await store.get_pinned(record.sha256)).read_bytes() == b"# a"
 
     async def test_a_concurrent_pin_of_the_same_bytes_is_fine(self, tmp_path):
         store = LocalPresentedFileStore(str(tmp_path))
@@ -227,6 +278,10 @@ class TestRestClient:
         assert (raised.value.status, raised.value.detail) == (507, "storage_full: full")
 
 
+async def _none_referenced(digests: list[str]) -> set[str]:
+    return set()
+
+
 class TestComposition:
     def _settings(self, **notifications) -> Settings:
         return Settings(notifications={"attachments": notifications})
@@ -237,21 +292,31 @@ class TestComposition:
             store=LocalPresentedFileStore(str(tmp_path)),
             quota=PresentedFileQuota(10),
             session_lookup=SimpleNamespace,
+            referenced=_none_referenced,
         )
         assert isinstance(resolver, NotificationAttachmentResolver)
+        assert resolver._budget == 500 * 1024 * 1024
 
     def test_none_when_off_or_without_a_store(self, tmp_path, caplog):
         store, quota = LocalPresentedFileStore(str(tmp_path)), PresentedFileQuota(10)
         off = self._settings(enabled=False)
         assert (
             create_notification_attachment_resolver(
-                off, store=store, quota=quota, session_lookup=SimpleNamespace
+                off,
+                store=store,
+                quota=quota,
+                session_lookup=SimpleNamespace,
+                referenced=_none_referenced,
             )
             is None
         )
         assert (
             create_notification_attachment_resolver(
-                self._settings(), store=None, quota=None, session_lookup=SimpleNamespace
+                self._settings(),
+                store=None,
+                quota=None,
+                session_lookup=SimpleNamespace,
+                referenced=_none_referenced,
             )
             is None
         )

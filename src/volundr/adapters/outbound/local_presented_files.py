@@ -7,7 +7,8 @@ a partial file. Directories are private to the Forge user.
 Pinned files (LEX-3057): a notification attachment holds its file in
 ``{root}/_pinned/{sha256}``, a hard link to the session's copy. The bytes are stored
 once, and deleting the session removes only its own name for them, so the pinned
-copy stays (D2: kept forever).
+copy stays (D2: kept forever). Where the filesystem has no hard links, the pin is a
+copy.
 """
 
 from __future__ import annotations
@@ -49,9 +50,19 @@ class LocalPresentedFileStore(PresentedFileStore):
         return self._root / str(UUID(str(session_id))) / file_id
 
     async def put(
-        self, session_id: UUID, file_id: str, *, name: str, mime: str, data: bytes
+        self,
+        session_id: UUID,
+        file_id: str,
+        *,
+        name: str,
+        mime: str,
+        data: bytes,
+        origin: str = "",
     ) -> PresentedFile:
-        return await asyncio.to_thread(self._put, session_id, file_id, name, mime, data)
+        return await asyncio.to_thread(self._put, session_id, file_id, name, mime, data, origin)
+
+    async def delete(self, session_id: UUID, file_id: str) -> bool:
+        return await asyncio.to_thread(self._delete, session_id, file_id)
 
     async def get(self, session_id: UUID, file_id: str) -> tuple[PresentedFile, Path] | None:
         return await asyncio.to_thread(self._get, session_id, file_id)
@@ -68,6 +79,15 @@ class LocalPresentedFileStore(PresentedFileStore):
     async def get_pinned(self, sha256: str) -> Path | None:
         return await asyncio.to_thread(self._get_pinned, sha256)
 
+    async def unpin(self, sha256: str) -> bool:
+        return await asyncio.to_thread(self._unpin, sha256)
+
+    async def pinned_before(self, cutoff: datetime) -> list[str]:
+        return await asyncio.to_thread(self._pinned_before, cutoff)
+
+    async def files_with_origin(self, origin: str, stored_before: datetime) -> list[PresentedFile]:
+        return await asyncio.to_thread(self._files_with_origin, origin, stored_before)
+
     def _pinned_path(self, sha256: str) -> Path:
         if not _SHA256.fullmatch(sha256):
             raise ValueError("invalid sha256")
@@ -80,13 +100,34 @@ class LocalPresentedFileStore(PresentedFileStore):
         record, content = stored
         target = self._pinned_path(record.sha256)
         if self._get_pinned(record.sha256) is not None:
+            # Renew the pin's time (its ctime), so a fresh send of bytes an old,
+            # unreferenced pin holds is not swept before its notification lands.
+            os.utime(target)
             return record
         target.parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
         try:
             os.link(content, target)
         except FileExistsError:
             pass  # a concurrent pin of the same bytes won; same digest, same content
+        except OSError:
+            # No hard link here (EXDEV across mounts, EPERM on exFAT/SMB/FUSE): keep a
+            # copy instead. It is written beside the pin and renamed into place, so a
+            # reader never sees a partial file.
+            self._copy_atomic(content, target)
         return record
+
+    @staticmethod
+    def _copy_atomic(source: Path, target: Path) -> None:
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")
+        try:
+            with os.fdopen(fd, "wb") as handle, source.open("rb") as reader:
+                shutil.copyfileobj(reader, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, target)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     def _get_pinned(self, sha256: str) -> Path | None:
         try:
@@ -96,6 +137,60 @@ class LocalPresentedFileStore(PresentedFileStore):
         if path.is_symlink() or not path.is_file():
             return None
         return path
+
+    def _unpin(self, sha256: str) -> bool:
+        path = self._get_pinned(sha256)
+        if path is None:
+            return False
+        path.unlink(missing_ok=True)
+        return True
+
+    def _pinned_before(self, cutoff: datetime) -> list[str]:
+        """Pins whose inode last changed (linked, copied or renewed) before ``cutoff``.
+
+        ``st_ctime`` only moves forward (a link, an unlink of a session's name, a
+        renewal), so a pin never looks older than it is.
+        """
+        folder = self._root / _PINNED
+        if not folder.is_dir():
+            return []
+        limit = cutoff.timestamp()
+        out = []
+        for path in folder.iterdir():
+            if not _SHA256.fullmatch(path.name) or path.is_symlink():
+                continue
+            try:
+                if path.stat().st_ctime < limit:
+                    out.append(path.name)
+            except OSError:
+                continue  # unpinned meanwhile
+        return sorted(out)
+
+    def _files_with_origin(self, origin: str, stored_before: datetime) -> list[PresentedFile]:
+        if not self._root.is_dir():
+            return []
+        out = []
+        for meta in self._root.glob(f"*/*/{_META}"):
+            folder = meta.parent
+            if not is_presented_file_id(folder.name):
+                continue
+            try:
+                session_id = UUID(folder.parent.name)
+            except ValueError:
+                continue
+            found = self._get(session_id, folder.name)
+            if found is None:
+                continue
+            record = found[0]
+            if record.origin == origin and record.stored_at < stored_before:
+                out.append(record)
+        return sorted(out, key=lambda record: (record.stored_at, record.file_id))
+
+    def _delete(self, session_id: UUID, file_id: str) -> bool:
+        if self._get(session_id, file_id) is None:
+            return False
+        shutil.rmtree(self._dir(session_id, file_id))
+        return True
 
     def _total_bytes(self) -> int:
         """Sum of stored bytes: session copies and pinned copies, each inode once."""
@@ -141,7 +236,7 @@ class LocalPresentedFileStore(PresentedFileStore):
         return removed
 
     def _put(
-        self, session_id: UUID, file_id: str, name: str, mime: str, data: bytes
+        self, session_id: UUID, file_id: str, name: str, mime: str, data: bytes, origin: str
     ) -> PresentedFile:
         digest = hashlib.sha256(data).hexdigest()
         existing = self._get(session_id, file_id)
@@ -159,6 +254,7 @@ class LocalPresentedFileStore(PresentedFileStore):
             size=len(data),
             sha256=digest,
             stored_at=datetime.now(UTC),
+            origin=origin,
         )
         self._write_atomic(target / _CONTENT, data)
         meta = {
@@ -168,6 +264,8 @@ class LocalPresentedFileStore(PresentedFileStore):
             "sha256": digest,
             "stored_at": record.stored_at.isoformat(),
         }
+        if origin:
+            meta["origin"] = origin
         self._write_atomic(target / _META, json.dumps(meta).encode())
         return record
 
@@ -191,6 +289,7 @@ class LocalPresentedFileStore(PresentedFileStore):
                 size=int(meta["size"]),
                 sha256=str(meta["sha256"]),
                 stored_at=datetime.fromisoformat(meta["stored_at"]),
+                origin=str(meta.get("origin", "")),
             )
         except (OSError, ValueError, KeyError, TypeError):
             return None

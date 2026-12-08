@@ -143,6 +143,8 @@ class InMemoryNotificationRepository(NotificationRepository):
                     created_at=store.clock(),
                 )
             created.append(store.with_image(notification))
+            if notification.supersedes:
+                self._supersede(notification)
         enabled = [rule for rule in store.rules.values() if rule.enabled]
         now = store.clock()
         for notification in created:
@@ -270,22 +272,36 @@ class InMemoryNotificationRepository(NotificationRepository):
             rows, resolved_at=resolved_at, resolved_by=resolved_by, resolution=resolution
         )
 
-    async def supersede(
-        self, owner_id, correlation_id, *, before_seq, superseded_by
-    ) -> list[Notification]:
-        changed = []
+    def _supersede(self, by: Notification) -> None:
+        """As the projection transaction does: same owner, same stream, earlier seq."""
         for row in list(self.store.notifications.values()):
             if (
-                row.owner_id == owner_id
-                and row.correlation_id == correlation_id
-                and row.seq < before_seq
+                row.owner_id == by.owner_id
+                and row.correlation_id == by.supersedes
+                and row.stream == by.stream
+                and row.seq < by.seq
                 and row.superseded_by is None
-                and row.id != superseded_by
+                and row.id != by.id
             ):
-                updated = row.model_copy(update={"superseded_by": superseded_by})
+                updated = row.model_copy(update={"superseded_by": by.id})
                 self.store.notifications[row.dedupe_key] = updated
-                changed.append(self.store.with_image(updated))
-        return sorted(changed, key=lambda n: n.seq)
+
+    async def list_superseded_by(self, notification_id) -> list[Notification]:
+        rows = [n for n in self.store.notifications.values() if n.superseded_by == notification_id]
+        return [self.store.with_image(n) for n in sorted(rows, key=lambda n: n.seq)]
+
+    async def existing_ids(self, notification_ids) -> set:
+        wanted = set(notification_ids)
+        return {n.id for n in self.store.notifications.values() if n.id in wanted}
+
+    async def referenced_attachment_digests(self, digests) -> set:
+        wanted = set(digests)
+        return {
+            a.sha256
+            for n in self.store.notifications.values()
+            for a in n.attachments
+            if a.state.value == "ready" and a.sha256 in wanted
+        }
 
     async def latest_milestone_seqs(self, session_ids) -> dict:
         latest: dict = {}

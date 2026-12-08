@@ -1477,8 +1477,11 @@ class NotificationAttachmentsConfig(BaseModel):
         default=60.0,
         gt=0,
         description=(
-            "Upper bound for copying one url attachment at send time (bounded by a "
-            "50 MiB file over the slowest link expected); a timeout fails the send."
+            "Deadline for copying all the url attachments of one send, every hop and "
+            "byte included (bounded by 100 MiB over the slowest link expected); a timeout "
+            "fails the send with nothing kept. The Guild facade's "
+            "guild_notification_attachment_timeout_seconds and the broker's "
+            "forge_mcp.attachments_timeout_s must exceed it."
         ),
     )
     max_redirects: int = Field(
@@ -1490,6 +1493,31 @@ class NotificationAttachmentsConfig(BaseModel):
             "Let url attachments resolve to private, loopback, link-local or shared "
             "addresses. Off: only public https hosts are fetched."
         ),
+    )
+    session_staging_bytes_per_hour: int = Field(
+        default=500 * 1024 * 1024,
+        gt=0,
+        description=(
+            "Bytes one session may stage as attachments in any hour (files attached plus "
+            "url copies). Bounds how fast one session can fill the host-wide "
+            "presented_files.max_total_bytes; five full 100 MiB notifications an hour fit. "
+            "A send over it is refused with 429 attachment_rate_limited and counted."
+        ),
+    )
+    unreferenced_grace_seconds: float = Field(
+        default=86400.0,
+        gt=0,
+        description=(
+            "How long a staged attachment may wait for its notification. A pin or url "
+            "copy no notification references after this long is freed by the sweep "
+            "(the send failed or never came); referenced files are never freed. Bounded "
+            "below by the longest a session's log may wait to be projected."
+        ),
+    )
+    sweep_interval_seconds: float = Field(
+        default=3600.0,
+        gt=0,
+        description="How often the sweep for unreferenced staged attachments runs.",
     )
 
 
@@ -3483,6 +3511,18 @@ class Settings(BaseSettings):
         gt=0,
         description="Delay before retrying a disconnected host in the merged session stream.",
     )
+    guild_notification_attachment_timeout_seconds: float = Field(
+        default=90.0,
+        gt=0,
+        description=(
+            "How long the Guild facade waits for a node to stage a notification's "
+            "attachments (or record a submit that carries them), and for each read of an "
+            "attachment it streams back (LEX-3057). Must exceed "
+            "notifications.attachments.fetch_timeout_seconds, the node's deadline for "
+            "copying url attachments, or a slow but legal send reads as a timeout; and "
+            "stay below the broker's forge_mcp.attachments_timeout_s (120 by default)."
+        ),
+    )
     guild_session_owner_ttl_seconds: float = Field(
         default=3600.0,
         gt=0,
@@ -3827,6 +3867,19 @@ class Settings(BaseSettings):
                 "or set push.enabled: false"
             )
         return self
+
+    @model_validator(mode="after")
+    def _attachment_timeouts_line_up(self) -> "Settings":
+        """The facade must outwait the node's url-copy deadline (LEX-3057 r1)."""
+        fetch = self.notifications.attachments.fetch_timeout_seconds
+        if self.guild_notification_attachment_timeout_seconds > fetch:
+            return self
+        raise ValueError(
+            "guild_notification_attachment_timeout_seconds "
+            f"({self.guild_notification_attachment_timeout_seconds:g}) must exceed "
+            f"notifications.attachments.fetch_timeout_seconds ({fetch:g}): the facade would "
+            "give up on a send the node is still copying"
+        )
 
     @model_validator(mode="after")
     def _merge_built_in_session_definitions(self) -> "Settings":

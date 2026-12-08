@@ -132,6 +132,24 @@ class TestHealthCheck:
             "quota_refusals": 2,
         }
 
+    def test_health_reports_notification_attachment_counters(self):
+        """LEX-3057 r1: refusals, rate limits, releases and sweeps are monitored."""
+        from types import SimpleNamespace
+
+        from fastapi.testclient import TestClient
+
+        from volundr.domain.services.notification_attachments import AttachmentStats
+
+        app = create_app()
+        stats = AttachmentStats(rate_limited=1, swept_pins=3, sweep_failures=1)
+        app.state.notification_service = SimpleNamespace(
+            attachment_resolver=SimpleNamespace(stats=stats)
+        )
+        body = TestClient(app).get("/health").json()
+        assert body["notification_attachments"]["rate_limited"] == 1
+        assert body["notification_attachments"]["swept_pins"] == 3
+        assert body["notification_attachments"]["sweep_failures"] == 1
+
 
 class TestCORSMiddleware:
     """Tests for CORS middleware."""

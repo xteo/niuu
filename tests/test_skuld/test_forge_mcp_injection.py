@@ -311,7 +311,7 @@ class TestCodex:
         overrides = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
         assert f'mcp_servers.forge.command="{sys.executable}"' in overrides
         assert any(o.startswith("mcp_servers.forge.args=[") for o in overrides)
-        assert "mcp_servers.forge.tool_timeout_sec=120.0" in overrides
+        assert "mcp_servers.forge.tool_timeout_sec=180.0" in overrides
         env = spawn.call_args.kwargs["env"]
         assert env[BROKER_TOKEN_FILE_ENV].endswith("forge-mcp.token")
 

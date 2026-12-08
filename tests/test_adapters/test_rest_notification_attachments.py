@@ -7,9 +7,10 @@ fetcher and the session repository.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -18,8 +19,10 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from identity.adapters.identity import EnvoyHeaderAuthenticationAdapter
+from niuu.domain.models import Principal
 from niuu.domain.notifications import (
     MAX_ATTACHMENT_BYTES,
+    NotificationAttachmentRef,
     NotificationDraft,
     build_notification_turn,
 )
@@ -35,34 +38,71 @@ from volundr.adapters.outbound.local_presented_files import LocalPresentedFileSt
 from volundr.domain.models import Session, SessionLogEntry
 from volundr.domain.notification_ports import NotificationAttachmentUrlFetcher
 from volundr.domain.notifications import (
+    RICH_WIRE_KEYS,
     FetchedImage,
     Notification,
     NotificationAttachment,
     NotificationImage,
     NotificationImageError,
     NotificationImageTooLargeError,
+    NotificationStoreUnavailableError,
 )
 from volundr.domain.presented_files import PresentedFileQuota
-from volundr.domain.services.notification_attachments import NotificationAttachmentResolver
+from volundr.domain.services.notification_attachments import (
+    NotificationAttachmentResolver,
+    NotificationAttachmentSweeper,
+)
+from volundr.domain.services.notification_images import notification_event
 from volundr.domain.services.notifications import NotificationService
 from volundr.domain.services.session import SessionService
 
 PREFIX = "/api/v1/forge"
 GOLDEN = Path(__file__).parents[1] / "fixtures" / "notify-attachments-golden.json"
+LEGACY_BASE = Path(__file__).parents[1] / "fixtures" / "notify-legacy-base-b51dde9bb.json"
+LEGACY_SESSION = UUID("7b2e4c1a-0d3f-4e5a-9b6c-1f2a3b4c5d6e")
+
+
+def _legacy_drafts() -> dict[str, NotificationDraft]:
+    """The two old-shape calls the base fixture was recorded from."""
+    return {
+        "image_file_id": NotificationDraft(
+            kind="milestone",
+            title="Latency chart",
+            body="p99 back under 200 ms",
+            image={"file_id": "pf_" + "1" * 32, "alt": "p99 latency"},
+            links=[{"label": "PR", "kind": "pr", "url": "https://git.example/pr/7"}],
+            correlation_id="latency",
+        ),
+        "links_kind_file": NotificationDraft(
+            kind="milestone",
+            title="Numbers",
+            links=[
+                {"label": "numbers.csv", "kind": "file", "file_id": "pf_" + "2" * 32},
+                {"label": "Run", "kind": "url", "url": "https://ci.example/run/9"},
+            ],
+        ),
+    }
+
+
 MARKDOWN = b"# Afternoon digest\n\n- Pricing call moved to Thursday.\n"
 PDF = b"%PDF-1.7\n1 0 obj << >> endobj\n%%EOF\n"
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 FAKE_PDF = b"<html><body><script>alert(1)</script></body></html>"
 QUOTA = 4 * 1024 * 1024
+BUDGET = 500 * 1024 * 1024
+GRACE = 86400.0
+OWNER = Principal(user_id="owner-a", email="", tenant_id="tenant-a", roles=["volundr:developer"])
 
 
 class FakeUrlFetcher(NotificationAttachmentUrlFetcher):
     def __init__(self) -> None:
         self.bodies: dict[str, bytes] = {}
+        self.delays: dict[str, float] = {}
         self.calls: list[tuple[str, int]] = []
 
     async def fetch_document(self, url: str, *, max_bytes: int) -> FetchedImage:
         self.calls.append((url, max_bytes))
+        await asyncio.sleep(self.delays.get(url, 0))
         if url not in self.bodies:
             raise NotificationImageError("example.com answered HTTP 404")
         data = self.bodies[url]
@@ -72,13 +112,31 @@ class FakeUrlFetcher(NotificationAttachmentUrlFetcher):
 
 
 class Env:
-    def __init__(self, root: Path, *, enabled: bool = True, quota: int = QUOTA) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        enabled: bool = True,
+        quota: int = QUOTA,
+        budget: int = BUDGET,
+        fetch_deadline: float = 60.0,
+    ) -> None:
         self.store = InMemoryNotificationStore()
         self.sessions = InMemorySessionRepository()
         self.files = LocalPresentedFileStore(str(root))
         self.quota = PresentedFileQuota(quota)
         self.fetcher = FakeUrlFetcher()
-        self.resolver = NotificationAttachmentResolver(self.files, self.quota, self.fetcher)
+        self.now = 0.0
+        self.resolver = NotificationAttachmentResolver(
+            self.files,
+            self.quota,
+            self.fetcher,
+            referenced=self.store.feed.referenced_attachment_digests,
+            session_staging_bytes_per_hour=budget,
+            unreferenced_grace_seconds=GRACE,
+            fetch_deadline_seconds=fetch_deadline,
+            clock=lambda: self.now,
+        )
         session_service = SessionService(self.sessions, MockPodManager(), authorization=OwnerOnly())
         self.service = NotificationService(
             self.store.feed,
@@ -287,6 +345,198 @@ class TestSubmitWithAttachments:
         assert env.feed()[nid]["stream"] == str(session.id)
 
 
+def _pins(env: Env) -> set[str]:
+    folder = env.files._root / "_pinned"
+    return {p.name for p in folder.iterdir()} if folder.is_dir() else set()
+
+
+def _copies(env: Env, session: Session) -> set[str]:
+    folder = env.files._root / str(session.id)
+    return {p.name for p in folder.iterdir()} if folder.is_dir() else set()
+
+
+class TestNothingHalfWritten:
+    """r1 item 2: a send that fails after staging takes back its pins and copies."""
+
+    async def test_a_failing_record_releases_new_pins_and_url_copies(self, env, monkeypatch):
+        session = await env.session()
+        md = await env.present(session, "digest.md", MARKDOWN)
+        env.fetcher.bodies["https://example.com/a.pdf"] = PDF
+
+        async def down(candidates):
+            raise NotificationStoreUnavailableError("database is down")
+
+        monkeypatch.setattr(env.store.feed, "project", down)
+        client = TestClient(env.client.app, raise_server_exceptions=False)
+        response = client.post(
+            f"{PREFIX}/sessions/{session.id}/notifications",
+            json={
+                "kind": "milestone",
+                "title": "t",
+                "idempotency_key": "k",
+                "attachments": [{"file_id": md}, {"url": "https://example.com/a.pdf"}],
+            },
+            headers=headers(),
+        )
+        assert response.status_code >= 500
+        assert _pins(env) == set()  # neither the file's pin nor the copy's
+        assert _copies(env, session) == {md}  # the url copy is gone, the file stays
+        assert (env.resolver.stats.released_pins, env.resolver.stats.released_copies) == (2, 1)
+        assert env.resolver._held == {}
+
+    async def test_a_pin_another_notification_holds_is_kept(self, env, monkeypatch):
+        session = await env.session()
+        md = await env.present(session, "digest.md", MARKDOWN)
+        assert env.submit(session, attachments=[{"file_id": md}]).status_code == 201
+        env.files._root.joinpath("_pinned", _sha(MARKDOWN)).unlink()  # re-made by the next send
+
+        async def down(candidates):
+            raise NotificationStoreUnavailableError("database is down")
+
+        monkeypatch.setattr(env.store.feed, "project", down)
+        client = TestClient(env.client.app, raise_server_exceptions=False)
+        body = {"kind": "milestone", "title": "t", "idempotency_key": "k2"}
+        body["attachments"] = [{"file_id": md}]
+        client.post(f"{PREFIX}/sessions/{session.id}/notifications", json=body, headers=headers())
+        assert _pins(env) == {_sha(MARKDOWN)}  # referenced by the first notification
+
+    async def test_a_failed_stage_keeps_no_copy(self, env):
+        session = await env.session()
+        env.fetcher.bodies["https://example.com/a.pdf"] = PDF
+        md = await env.present(session, "a.md", MARKDOWN)
+        pin = env.files.pin
+
+        async def broken_pin(session_id, file_id):
+            if file_id != md:
+                raise OSError(28, "No space left on device")
+            return await pin(session_id, file_id)
+
+        env.files.pin = broken_pin
+        client = TestClient(env.client.app, raise_server_exceptions=False)
+        response = client.post(
+            f"{PREFIX}/sessions/{session.id}/notifications/attachments",
+            json={"attachments": [{"file_id": md}, {"url": "https://example.com/a.pdf"}]},
+            headers=headers(),
+        )
+        assert response.status_code == 500
+        assert _copies(env, session) == {md}
+        assert _pins(env) == set()
+
+
+class TestSweep:
+    """r1 item 2: unreferenced staged pins and copies are freed after the grace period."""
+
+    def _stage(self, env: Env, session: Session, refs: list[dict]) -> dict:
+        response = env.client.post(
+            f"{PREFIX}/sessions/{session.id}/notifications/attachments",
+            json={"attachments": refs},
+            headers=headers(),
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    async def test_frees_what_no_notification_references_and_keeps_the_rest(self, env):
+        session = await env.session()
+        kept = await env.present(session, "kept.md", MARKDOWN)
+        orphan = await env.present(session, "orphan.pdf", PDF)
+        env.fetcher.bodies["https://example.com/c.png"] = PNG
+        env.submit(session, attachments=[{"file_id": kept}])
+        staged = self._stage(
+            env, session, [{"file_id": orphan}, {"url": "https://example.com/c.png"}]
+        )
+        copy_id = staged["attachments"][1]["file_id"]
+        assert _pins(env) == {_sha(MARKDOWN), _sha(PDF), _sha(PNG)}
+
+        early = await env.resolver.sweep()  # inside the grace period: nothing goes
+        assert (early.unpinned, early.deleted_copies) == ([], [])
+
+        later = datetime.now(UTC) + timedelta(seconds=GRACE + 1)
+        result = await env.resolver.sweep(now=later)
+        assert sorted(result.unpinned) == sorted([_sha(PDF), _sha(PNG)])
+        assert result.deleted_copies == [copy_id]
+        assert _pins(env) == {_sha(MARKDOWN)}  # referenced: never freed
+        assert _copies(env, session) == {kept, orphan}  # presented files stay
+        assert (env.resolver.stats.swept_pins, env.resolver.stats.swept_copies) == (2, 1)
+
+    async def test_a_send_in_flight_is_never_swept(self, env):
+        session = await env.session()
+        md = await env.present(session, "d.md", MARKDOWN)
+        batch = await env.resolver.stage(session.id, [NotificationAttachmentRef(file_id=md)])
+        later = datetime.now(UTC) + timedelta(seconds=GRACE + 1)
+        assert (await env.resolver.sweep(now=later)).unpinned == []
+        env.resolver.settle(batch)
+        assert (await env.resolver.sweep(now=later)).unpinned == [_sha(MARKDOWN)]
+
+    async def test_a_failed_pass_is_counted_and_frees_nothing(self, env, caplog):
+        session = await env.session()
+        md = await env.present(session, "d.md", MARKDOWN)
+        self._stage(env, session, [{"file_id": md}])
+
+        async def down(digests):
+            raise NotificationStoreUnavailableError("database is down")
+
+        env.resolver._referenced = down
+        env.resolver._grace = timedelta(seconds=-60)  # everything is past its grace
+        sweeper = NotificationAttachmentSweeper(env.resolver, interval_seconds=3600)
+        assert await sweeper.run_once() is None
+        assert env.resolver.stats.sweep_failures == 1
+        assert _pins(env) == {_sha(MARKDOWN)}
+        assert "sweep failed" in caplog.text
+
+    async def test_the_sweeper_runs_on_its_interval_and_stops(self, env):
+        sweeper = NotificationAttachmentSweeper(env.resolver, interval_seconds=0.01)
+        calls = []
+
+        async def sweep(**_):
+            calls.append(1)
+
+        env.resolver.sweep = sweep
+        await sweeper.start()
+        await sweeper.start()  # idempotent
+        await asyncio.sleep(0.05)
+        await sweeper.stop()
+        await sweeper.stop()
+        assert calls
+
+
+class TestStagingBudget:
+    """r1 item 2: one session cannot fill the host-wide store."""
+
+    async def test_over_the_hourly_budget_is_429_until_the_hour_passes(self, tmp_path):
+        env = Env(tmp_path / "budget", budget=len(PDF) + len(MARKDOWN))
+        session = await env.session()
+        md = await env.present(session, "d.md", MARKDOWN)
+        pdf = await env.present(session, "n.pdf", PDF)
+        assert (
+            env.submit(session, attachments=[{"file_id": md}], idempotency_key="a").status_code
+            == 201
+        )
+        refused = env.submit(
+            session, attachments=[{"file_id": md}, {"file_id": pdf}], idempotency_key="b"
+        )
+        assert refused.status_code == 429
+        detail = refused.json()["detail"]
+        assert detail["code"] == "attachment_rate_limited"
+        assert "notifications.attachments.session_staging_bytes_per_hour" in detail["message"]
+        assert env.resolver.stats.rate_limited == 1
+        other = await env.session()
+        other_md = await env.present(other, "d.md", MARKDOWN)
+        assert env.submit(other, attachments=[{"file_id": other_md}]).status_code == 201
+        env.now += 3601
+        again = env.submit(
+            session, attachments=[{"file_id": md}, {"file_id": pdf}], idempotency_key="b"
+        )
+        assert again.status_code == 201
+
+    async def test_url_bytes_count_and_a_refusal_keeps_no_copy(self, tmp_path):
+        env = Env(tmp_path / "budget", budget=len(PDF) - 1)
+        session = await env.session()
+        env.fetcher.bodies["https://example.com/a.pdf"] = PDF
+        response = env.submit(session, attachments=[{"url": "https://example.com/a.pdf"}])
+        assert response.status_code == 429
+        assert _copies(env, session) == set() and _pins(env) == set()
+
+
 class TestRefusals:
     async def test_an_unknown_file_is_404_and_names_the_attachment(self, env):
         session = await env.session()
@@ -345,6 +595,24 @@ class TestRefusals:
         detail = response.json()["detail"]
         assert detail["code"] == "attachment_url_refused"
         assert "HTTP 404" in detail["message"]
+
+    async def test_all_url_copies_share_one_deadline(self, tmp_path):
+        """r1 item 5: each url is quick enough alone; together they pass the deadline."""
+        env = Env(tmp_path / "slow", fetch_deadline=0.15)
+        session = await env.session()
+        for name in ("a", "b", "c"):
+            url = f"https://example.com/{name}.pdf"
+            env.fetcher.bodies[url] = PDF + name.encode()
+            env.fetcher.delays[url] = 0.1
+        response = env.submit(
+            session,
+            attachments=[{"url": f"https://example.com/{n}.pdf"} for n in ("a", "b", "c")],
+        )
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert detail["code"] == "attachment_url_refused"
+        assert "notifications.attachments.fetch_timeout_seconds" in detail["message"]
+        assert _copies(env, session) == set() and _pins(env) == set()
 
     async def test_a_full_store_is_507_storage_full_and_nothing_is_half_written(self, tmp_path):
         env = Env(tmp_path / "small", quota=len(PDF) + 10)
@@ -411,6 +679,22 @@ class TestServing:
             headers={**headers(), "range": "bytes=0-3"},
         )
         assert partial.status_code == 206 and partial.content == PDF[:4]
+
+    async def test_if_none_match_with_the_etag_is_304(self, env):
+        """r1 item 10."""
+        session = await env.session()
+        md = await env.present(session, "digest.md", MARKDOWN)
+        nid = env.submit(session, attachments=[{"file_id": md}]).json()["id"]
+        url = f"{PREFIX}/notifications/{nid}/attachments/0"
+        etag = f'"{_sha(MARKDOWN)}"'
+        for header in (etag, f"W/{etag}", f'"other", {etag}', "*"):
+            unchanged = env.client.get(url, headers={**headers(), "if-none-match": header})
+            assert unchanged.status_code == 304 and unchanged.content == b""
+            assert unchanged.headers["etag"] == etag
+            assert unchanged.headers["cache-control"] == "private, max-age=86400, immutable"
+        changed = env.client.get(url, headers={**headers(), "if-none-match": '"other"'})
+        assert changed.status_code == 200 and changed.content == MARKDOWN
+        assert env.client.get(url, headers={"if-none-match": etag}).status_code == 401
 
     async def test_a_pdf_named_html_file_is_served_as_sandboxed_html(self, env):
         session = await env.session()
@@ -499,6 +783,27 @@ class TestStageRoute:
         assert env.client.post(url, json=missing, headers=headers("owner-b")).status_code == 403
         assert env.client.post(url, json={"attachments": []}, headers=headers()).status_code == 422
 
+    async def test_two_primaries_are_422_naming_the_field(self, env):
+        """r1 item 6: the same rule as the notify body, never a 500."""
+        session = await env.session()
+        md = await env.present(session, "digest.md", MARKDOWN)
+        pdf = await env.present(session, "notes.pdf", PDF)
+        response = env.client.post(
+            f"{PREFIX}/sessions/{session.id}/notifications/attachments",
+            json={
+                "attachments": [
+                    {"file_id": md, "role": "primary"},
+                    {"file_id": pdf, "role": "primary"},
+                ]
+            },
+            headers=headers(),
+        )
+        assert response.status_code == 422
+        [error] = response.json()["detail"]
+        assert error["loc"][-1] == "attachments"
+        assert "at most one attachment may have role=primary" in error["msg"]
+        assert await env.files.get_pinned(_sha(MARKDOWN)) is None
+
     async def test_stage_with_attachments_off(self, tmp_path):
         env = Env(tmp_path / "off", enabled=False)
         session = await env.session()
@@ -525,15 +830,60 @@ class TestFlagOff:
             supersedes="x",
         )
         assert response.status_code == 201
+        # Flag off: none of the LEX-3057 keys, in the submit answer or the feed.
+        assert not set(RICH_WIRE_KEYS) & set(response.json())
+        assert "attachment_receipts" not in response.json()
         item = env.feed()[response.json()["id"]]
-        assert item["attachments"] == [] and item["details"] is None
-        assert (item["sensitivity"], item["delivery"], item["supersedes"]) == (
-            "normal",
-            "auto",
-            None,
-        )
-        assert item["stream"] == str(session.id)
+        assert not set(RICH_WIRE_KEYS) & set(item)
+        assert item["title"] == "Digest" and item["image"] is None
         assert await env.files.get_pinned(_sha(MARKDOWN)) is None
+        notification = await env.service.list_for_session(OWNER, session.id, after=0, limit=5)
+        [event_item] = notification[0]
+        event = notification_event(event_item, {}, rich=False)
+        assert not set(RICH_WIRE_KEYS) & set(event.data)
+        assert set(RICH_WIRE_KEYS) <= set(notification_event(event_item, {}).data)
+
+
+class TestReplayAndStreams:
+    async def test_a_replayed_projection_resolves_nothing_again(self, env, caplog):
+        """r1 item 9: no second pin, no second missing report."""
+        session = await env.session()
+        draft = NotificationDraft(
+            kind="milestone", title="t", attachments=[{"file_id": "pf_" + "4" * 32}]
+        )
+        turn = build_notification_turn(
+            draft, turn_id="nt_r", session_id=session.id, created_at="2026-12-08T10:00:00Z"
+        )
+        entry = SessionLogEntry(
+            session_id=session.id,
+            seq=1,
+            kind="conversation.turn",
+            payload={"type": "conversation.turn", "turn": turn},
+            ts=datetime.now(UTC),
+        )
+        assert len(await env.service.project_log_entries(session, [entry])) == 1
+        assert await env.service.project_log_entries(session, [entry]) == []
+        assert env.resolver.stats.missing == 1
+        assert caplog.text.count("is missing") == 1
+
+    async def test_supersede_stays_in_its_stream(self, env):
+        """r1 item 12: the same owner AND the same stream."""
+        one, two = await env.session(), await env.session()
+        a = env.submit(one, correlation_id="digest-am", idempotency_key="a").json()["id"]
+        b = env.submit(two, correlation_id="digest-am", idempotency_key="b").json()["id"]
+        c = env.submit(
+            one, correlation_id="digest-am", stream="digest", idempotency_key="c"
+        ).json()["id"]
+        # Session two's default stream is itself: only its own earlier item goes.
+        env.submit(two, supersedes="digest-am", idempotency_key="d")
+        feed = env.feed()
+        assert feed[b]["superseded_by"] is not None
+        assert feed[a]["superseded_by"] is None and feed[c]["superseded_by"] is None
+        # An explicit stream reaches across sessions of the same owner.
+        e = env.submit(two, supersedes="digest-am", stream="digest", idempotency_key="e").json()
+        feed = env.feed()
+        assert feed[c]["superseded_by"] == e["id"]
+        assert feed[a]["superseded_by"] is None
 
 
 class TestProjectionAndLegacy:
@@ -576,6 +926,36 @@ class TestProjectionAndLegacy:
         assert "is missing" in caplog.text
         assert env.resolver.stats.missing == 2
 
+    async def test_one_unpinnable_file_is_missing_and_the_rest_are_recorded(
+        self, env, monkeypatch, caplog
+    ):
+        """r1 item 3: an OSError or a vanished pin marks that attachment missing only."""
+        session = await env.session()
+        md = await env.present(session, "digest.md", MARKDOWN)
+        pdf = await env.present(session, "notes.pdf", PDF)
+        png = await env.present(session, "a.png", PNG)
+        pin, get_pinned = env.files.pin, env.files.get_pinned
+
+        async def flaky_pin(session_id, file_id):
+            if file_id == pdf:
+                raise OSError(5, "Input/output error")
+            return await pin(session_id, file_id)
+
+        async def vanishing(sha256):
+            return None if sha256 == _sha(PNG) else await get_pinned(sha256)
+
+        monkeypatch.setattr(env.files, "pin", flaky_pin)
+        monkeypatch.setattr(env.files, "get_pinned", vanishing)
+        draft = NotificationDraft(
+            kind="milestone",
+            title="t",
+            attachments=[{"file_id": md}, {"file_id": pdf}, {"file_id": png}],
+        )
+        nid = await self._project(env, session, draft)
+        attachments = env.feed()[nid]["attachments"]
+        assert [a["state"] for a in attachments] == ["ready", "missing", "missing"]
+        assert "could not pin" in caplog.text and "vanished" in caplog.text
+
     async def test_legacy_image_and_file_links_map_to_attachments(self, env):
         session = await env.session()
         image = await env.present(session, "latency.png", PNG)
@@ -603,26 +983,45 @@ class TestProjectionAndLegacy:
         ]
         assert item["image_state"] == "pending"
 
-    async def test_old_shape_items_are_unchanged_with_attachments_on_or_off(self, tmp_path):
-        """image/links and every pre-existing key are byte for byte the same."""
-        drafts = NotificationDraft(
-            kind="milestone",
-            title="Chart",
-            body="b",
-            image={"url": "https://example.com/c.png", "alt": "C"},
-            links=[{"label": "PR", "kind": "pr", "url": "https://git/pr/1"}],
+    @pytest.mark.parametrize("enabled", [True, False])
+    async def test_old_shape_items_match_the_base_exactly(self, tmp_path, enabled):
+        """r1 item 13: an old-shape image:{file_id} and links[kind=file] call is served as
+        base b51dde9bb served it; flag on adds only the LEX-3057 keys."""
+        recorded = json.loads(LEGACY_BASE.read_text())["items"]
+        env = Env(tmp_path / "legacy", enabled=enabled)
+        session = Session(
+            id=LEGACY_SESSION, name="legacy-s", owner_id="owner-a", tenant_id="tenant-a"
         )
-        items = []
-        for name, enabled in (("on", True), ("off", False)):
-            env = Env(tmp_path / name, enabled=enabled)
-            session = await env.session()
-            session_id = UUID("7b2e4c1a-0d3f-4e5a-9b6c-1f2a3b4c5d6e")
-            session = session.model_copy(update={"id": session_id})
-            await self._project(env, session, drafts)
-            [item] = env.feed().values()
-            items.append({k: v for k, v in item.items() if k != "created_at"})
-        assert items[0] == items[1]
-        assert items[0]["attachments"] == []
+        await env.sessions.create(session)
+        drafts = _legacy_drafts()
+        for seq, (name, draft) in enumerate(drafts.items(), start=1):
+            turn = build_notification_turn(
+                draft,
+                turn_id=f"nt_{name}",
+                session_id=session.id,
+                created_at="2026-12-08T10:00:00Z",
+            )
+            entry = SessionLogEntry(
+                session_id=session.id,
+                seq=seq,
+                kind="conversation.turn",
+                payload={"type": "conversation.turn", "turn": turn},
+                ts=datetime.now(UTC),
+            )
+            await env.service.project_log_entries(session, [entry])
+        by_title = {item["title"]: item for item in env.feed().values()}
+        for name, draft in drafts.items():
+            item = {k: v for k, v in by_title[draft.title].items() if k != "created_at"}
+            base = recorded[name]
+            for key in ("image", "image_state", "image_error", "links"):
+                assert item[key] == base[key], (name, key)
+            assert {k: v for k, v in item.items() if k not in RICH_WIRE_KEYS} == base
+            if enabled:
+                assert set(item) - set(base) == set(RICH_WIRE_KEYS)
+                # The files were never presented here: mapped, and recorded missing.
+                assert [a["state"] for a in item["attachments"]] == ["missing"]
+            else:
+                assert item == base
 
     async def test_explicit_attachments_turn_off_the_legacy_mapping(self, env):
         session = await env.session()

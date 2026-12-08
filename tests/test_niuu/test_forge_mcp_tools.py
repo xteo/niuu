@@ -229,6 +229,24 @@ class TestToolList:
         assert properties["title"]["maxLength"] == MAX_TITLE_CHARS
         assert properties["body"]["maxLength"] == MAX_BODY_CHARS
 
+    def test_sensitivity_and_delivery_promise_nothing_push_does_not_do(self) -> None:
+        """r1 item 7: until S3 (LEX-3059) push ignores both; the tool must say so."""
+        from niuu.forge_mcp.guidance import NOTIFICATION_ATTACHMENT_GUIDANCE
+        from niuu.forge_mcp.tools import TOOL_SPECS
+
+        notify = next(spec for spec in TOOL_SPECS if spec.name == "notify")
+        properties = notify.input_schema["properties"]
+        for field in ("sensitivity", "delivery"):
+            text = properties[field]["description"]
+            assert "Push alerts do not act on it yet" in text, field
+            assert "feed" in text
+        assert "hides the title" not in properties["sensitivity"]["description"]
+        assert "lock screen still shows the title" in properties["sensitivity"]["description"]
+        guidance = NOTIFICATION_ATTACHMENT_GUIDANCE
+        assert 'says only "New document' not in guidance
+        assert "push alerts do not hide anything yet" in guidance
+        assert "push alerts do not act on" in guidance
+
     def test_schema_properties_match_argument_models(self) -> None:
         from niuu.forge_mcp.tools import TOOL_SPECS
 

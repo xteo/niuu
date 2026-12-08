@@ -6,6 +6,7 @@ import logging
 import os
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -195,6 +196,7 @@ from volundr.domain.services.credential import CredentialService
 from volundr.domain.services.credential_enrollment import CredentialEnrollmentService
 from volundr.domain.services.event_ingestion import EventIngestionService
 from volundr.domain.services.mount_strategies import SecretMountStrategyRegistry
+from volundr.domain.services.notification_attachments import NotificationAttachmentSweeper
 from volundr.domain.services.notification_images import NotificationImageWorker
 from volundr.domain.services.notifications import NotificationService, engine_resolver_for
 from volundr.domain.services.resident_runtime import (
@@ -349,6 +351,7 @@ def _create_notification_service(
             store=presented_file_store,
             quota=presented_file_quota,
             session_lookup=session_lookup,
+            referenced=repository.referenced_attachment_digests,
         ),
     )
     return service, image_worker
@@ -1179,6 +1182,13 @@ def create_app(
             )
             app.state.resident_notification_relay = resident_notification_relay
             app.state.notification_image_worker = notification_image_worker
+            attachment_sweeper: NotificationAttachmentSweeper | None = None
+            if notification_service is not None and notification_service.attachment_resolver:
+                attachment_sweeper = NotificationAttachmentSweeper(
+                    notification_service.attachment_resolver,
+                    interval_seconds=settings.notifications.attachments.sweep_interval_seconds,
+                )
+            app.state.notification_attachment_sweeper = attachment_sweeper
             notification_delivery = _create_notification_delivery(
                 settings,
                 pool,
@@ -2085,6 +2095,8 @@ def create_app(
                 await notification_delivery.start()
             if notification_image_worker is not None:
                 await notification_image_worker.start()
+            if attachment_sweeper is not None:
+                await attachment_sweeper.start()
             artifact_hold: ArtifactHold | None = None
             if artifact_service is not None:
                 artifact_hold = ArtifactHold(
@@ -2134,6 +2146,8 @@ def create_app(
                     await notification_delivery.stop()
                 if notification_image_worker is not None:
                     await notification_image_worker.stop()
+                if attachment_sweeper is not None:
+                    await attachment_sweeper.stop()
                 if artifact_hold is not None:
                     await artifact_hold.stop()
                 if push_gateway is not None:
@@ -2206,6 +2220,11 @@ def create_app(
         store = getattr(app.state, "presented_file_store", None)
         if quota is not None and store is not None:
             health["presented_files"] = await quota.usage(store)
+        service = getattr(app.state, "notification_service", None)
+        resolver = service.attachment_resolver if service is not None else None
+        if resolver is not None:
+            # Refusals, missing files and what the sweep freed (LEX-3057).
+            health["notification_attachments"] = asdict(resolver.stats)
         return health
 
     return app

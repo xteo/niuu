@@ -92,6 +92,7 @@ from volundr.domain.questions import (
 from volundr.domain.services.notification_attachments import (
     CODE_UNAVAILABLE,
     NotificationAttachmentResolver,
+    StagedAttachments,
     legacy_attachment_refs,
 )
 from volundr.domain.services.notification_images import notification_event
@@ -593,7 +594,7 @@ class NotificationService(NotificationRecorder):
         existing = await self._repository.get(notification_id(dedupe_key))
         if existing is not None:
             return existing, False
-        staged: list[NotificationAttachment] = []
+        staged: StagedAttachments | None = None
         if self._attachments_enabled and draft.attachments:
             staged = await self.stage_attachments(session, draft.attachments)
         candidate = self._candidate(
@@ -605,9 +606,22 @@ class NotificationService(NotificationRecorder):
             session_seq=None,
             metadata={"submitted_by": principal.user_id},
         )
-        if staged:
-            candidate = candidate.model_copy(update={"attachments": staged, "attachment_refs": []})
-        created = await self._record([candidate])
+        if staged is not None:
+            candidate = candidate.model_copy(
+                update={"attachments": staged.attachments, "attachment_refs": []}
+            )
+        try:
+            created = await self._record([candidate])
+        except BaseException:
+            # Nothing half-written: what this send staged goes back (LEX-3057 r1).
+            if staged is not None:
+                await self._release(staged)
+            raise
+        if staged is not None:
+            if created:
+                self._attachments.settle(staged)
+            else:
+                await self._release(staged)  # a concurrent submit recorded it first
         if created:
             return created[0], True
         existing = await self._repository.get(candidate.id)
@@ -619,16 +633,20 @@ class NotificationService(NotificationRecorder):
     def attachments_enabled(self) -> bool:
         return self._attachments_enabled
 
+    @property
+    def attachment_resolver(self) -> NotificationAttachmentResolver | None:
+        """The resolver keeping attachments (``None`` when off or without a store)."""
+        return self._attachments
+
     async def stage_attachments(
         self, session: Session, refs: list[NotificationAttachmentRef]
-    ) -> list[NotificationAttachment]:
+    ) -> StagedAttachments:
         """Check, copy and pin a draft's attachments at send time (LEX-3057).
 
         Raises :class:`NotificationAttachmentError` (with its HTTP status and code)
-        and keeps nothing new when any attachment is refused.
+        and keeps nothing new when any attachment is refused. The caller settles the
+        batch once its notification is recorded or handed on (:meth:`settle_staged`).
         """
-        if not refs:
-            return []
         if self._attachments is None:
             raise NotificationAttachmentError(
                 "this Forge keeps no attachments: notification attachments need the "
@@ -638,6 +656,22 @@ class NotificationService(NotificationRecorder):
                 code=CODE_UNAVAILABLE,
             )
         return await self._attachments.stage(session.id, list(refs))
+
+    def settle_staged(self, staged: StagedAttachments) -> None:
+        """The staged attachments are handed on (the broker writes the turn)."""
+        if self._attachments is not None:
+            self._attachments.settle(staged)
+
+    async def _release(self, staged: StagedAttachments) -> None:
+        if self._attachments is None:
+            return
+        try:
+            await self._attachments.release(staged)
+        except Exception:
+            logger.error(
+                "could not release the attachments of a failed send; the sweep frees them",
+                exc_info=True,
+            )
 
     async def attachment_content(
         self, principal: Principal, notification_id: UUID, index: int
@@ -765,10 +799,24 @@ class NotificationService(NotificationRecorder):
         )
         return candidate.model_copy(update={"attachments": resolved, "attachment_refs": []})
 
+    async def _resolve_new_refs(
+        self, candidates: list[NotificationCandidate]
+    ) -> list[NotificationCandidate]:
+        """Resolve the references of the candidates not recorded yet.
+
+        A replayed projection finds its rows already recorded: their files are not
+        pinned again and a missing one is not reported again.
+        """
+        pending = [c.id for c in candidates if c.attachment_refs]
+        if not pending or self._attachments is None:
+            return candidates
+        known = await self._repository.existing_ids(pending)
+        return [c if c.id in known else await self._resolve_refs(c) for c in candidates]
+
     async def _record(self, candidates: list[NotificationCandidate]) -> list[Notification]:
         if not candidates:
             return []
-        candidates = [await self._resolve_refs(candidate) for candidate in candidates]
+        candidates = await self._resolve_new_refs(candidates)
         created = await self._repository.project(candidates)
         images_pending = False
         for notification in created:
@@ -789,22 +837,16 @@ class NotificationService(NotificationRecorder):
         return created
 
     async def _apply_supersedes(self, notification: Notification) -> None:
-        """Mark the earlier notifications this one replaces (``supersedes``, LEX-3057).
+        """Announce the earlier notifications this one replaced (``supersedes``).
 
-        Every earlier notification of the same owner whose ``correlation_id`` is the
-        ``supersedes`` value gets ``superseded_by`` = this one, and is sent again on
-        the live stream so clients grey it out in place.
+        The projection marked them in its own transaction: every earlier notification
+        of the same owner, in the same stream, whose ``correlation_id`` is the
+        ``supersedes`` value. Each is sent again on the live stream so clients grey it
+        out in place.
         """
-        ref = notification.supersedes
-        if not ref:
+        if not notification.supersedes:
             return
-        replaced = await self._repository.supersede(
-            notification.owner_id,
-            ref,
-            before_seq=notification.seq,
-            superseded_by=notification.id,
-        )
-        for row in replaced:
+        for row in await self._repository.list_superseded_by(notification.id):
             await self._broadcast(row)
 
     async def _apply_resolutions(self, notification: Notification) -> None:
@@ -1091,7 +1133,9 @@ class NotificationService(NotificationRecorder):
     async def _broadcast(self, notification: Notification) -> None:
         if self._broadcaster is None:
             return
-        await self._broadcaster.publish(notification_event(notification, self._instance_fields))
+        await self._broadcaster.publish(
+            notification_event(notification, self._instance_fields, rich=self._attachments_enabled)
+        )
 
     # -- Reading -----------------------------------------------------------
 

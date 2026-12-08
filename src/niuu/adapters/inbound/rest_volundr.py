@@ -32,6 +32,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp
 
+from niuu.adapters.inbound.attachment_proxy import (
+    EmbeddedAttachmentResponse,
+    forwarded_request_headers,
+    stream_remote_attachment,
+)
 from niuu.adapters.inbound.auth import extract_principal, presented_session_claims
 from niuu.adapters.inbound.forge_notification_feed import (
     FEEDLESS_INSTANCES_HEADER,
@@ -1156,11 +1161,15 @@ def create_volundr_router(
     presented_file_max_bytes: int = PRESENTED_FILE_DEFAULT_MAX_BYTES,
     feedless_recheck_seconds: float | None = None,
     session_owner_ttl_seconds: float | None = None,
+    notification_attachment_timeout_seconds: float = 90.0,
 ) -> APIRouter:
     """Create a registry-aware Forge runtime router.
 
     ``guild_membership`` is this host's ``guild:`` configuration: on a Guild, its
     own public origin, served at ``GET /guild`` with the node it fronts.
+    ``notification_attachment_timeout_seconds`` bounds the calls that stage
+    attachments on a node (it copies url attachments first) and each read of an
+    attachment streamed back from one.
     """
     router = APIRouter(
         prefix="/api/v1/forge",
@@ -2657,6 +2666,7 @@ def create_volundr_router(
         method: str,
         path: str,
         body: Any = None,
+        timeout: float | None = None,
     ) -> httpx.Response:
         response = await _request_remote(
             instance,
@@ -2666,6 +2676,7 @@ def create_volundr_router(
             params=_forward_params(request, drop=_FLEET_SELECTORS),
             json_body=body,
             embedded_app=embedded_forge_app,
+            **({"timeout": timeout} if timeout is not None else {}),
         )
         _ensure_remote_success(response)
         return response
@@ -3180,30 +3191,73 @@ def create_volundr_router(
     ) -> Response:
         """One attached document from the node that holds it (LEX-3057; ``instance_id``
         selects it, as for reads). The node applies the notification's read access and
-        its safety headers, which are passed through."""
+        its safety headers. Streamed, never held: ``Range``, ``If-Range`` and
+        ``If-None-Match`` go to the node, and its 206/304 come back as they are."""
         instance = await _notification_target(request, principal)
-        remote = await _proxy_to(
+        path = f"/notifications/{notification_id}/attachments/{index}"
+        conditional = forwarded_request_headers(request.headers)
+        if _uses_embedded_transport(instance):
+            if embedded_forge_app is None:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Embedded Forge target is not available in this process",
+                )
+            return EmbeddedAttachmentResponse(
+                embedded_forge_app,
+                path=f"/api/v1/forge{path}",
+                headers={**_forward_local_headers(request), **conditional},
+                client=request.scope.get("client"),
+            )
+        if presented_session_claims(request) is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=LOCAL_NODE_ONLY_DETAIL.format(instance_id=instance.id),
+            )
+        try:
+            url = build_remote_url(instance.base_url, "/api/v1/forge", path)
+            client = await build_guild_httpx_client(
+                instance,
+                dial_url=instance.base_url,
+                timeout_seconds=notification_attachment_timeout_seconds,
+            )
+        except (ValueError, GuildTransportError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return await stream_remote_attachment(
+            client, url, headers={**_forward_headers(request), **conditional}
+        )
+
+    @router.post("/sessions/{session_id}/notifications/attachments")
+    async def stage_session_notification_attachments(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        body: dict[str, Any] = Body(...),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """Stage a notification's attachments on the node that owns the session
+        (LEX-3057): the broker's check before it writes the notify turn. The node's
+        refusals (404/413/422/429/503/507 with ``detail.code``) come back as they are."""
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        remote = await _request_remote(
             instance,
             request,
-            method="GET",
-            path=f"/notifications/{notification_id}/attachments/{index}",
+            method="POST",
+            path=f"/sessions/{session_id}/notifications/attachments",
+            params=_forward_params(request, drop=_FLEET_SELECTORS),
+            json_body=body,
+            embedded_app=embedded_forge_app,
+            timeout=notification_attachment_timeout_seconds,
         )
-        headers = {
-            name: value
-            for name in (
-                "cache-control",
-                "x-content-type-options",
-                "content-security-policy",
-                "content-disposition",
-                "etag",
-            )
-            if (value := remote.headers.get(name))
-        }
-        return Response(
-            content=remote.content,
-            media_type=remote.headers.get("content-type"),
-            headers=headers,
-        )
+        try:
+            payload = remote.json()
+        except ValueError:
+            _ensure_remote_success(remote)
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, "Forge returned invalid JSON"
+            ) from None
+        # Whole, so the broker reads ``detail.code`` (storage_full, attachment_too_large…).
+        return JSONResponse(payload, status_code=remote.status_code)
 
     @router.get("/notifications/{notification_id}/deliveries")
     async def list_notification_deliveries(
@@ -3260,6 +3314,8 @@ def create_volundr_router(
             method="POST",
             path=f"/sessions/{session_id}/notifications",
             body=body,
+            # A submit with url attachments copies them before it answers.
+            timeout=notification_attachment_timeout_seconds,
         )
         payload = _tag_notification(_remote_json(remote), instance)
         return JSONResponse(payload, status_code=remote.status_code)

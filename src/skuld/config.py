@@ -879,15 +879,23 @@ class ForgeMcpConfig(BaseModel):
         default=120.0,
         gt=0,
         description=(
-            "Timeout for notify's attachment check (LEX-3057): Forge may copy up to "
-            "100 MiB of url attachments and pin every file before it answers. It "
-            "must exceed Forge's notifications.attachments.fetch_timeout_seconds."
+            "Deadline for everything notify does with attachments before it writes the "
+            "turn (LEX-3057): durable uploads of the files, then Forge's check, which "
+            "copies up to 100 MiB of url attachments and pins every file. Past it the "
+            "send fails with nothing written. Must exceed Forge's "
+            "notifications.attachments.fetch_timeout_seconds and the Guild's "
+            "guild_notification_attachment_timeout_seconds."
         ),
     )
     broker_request_timeout_s: float = Field(
-        default=60.0,
+        default=150.0,
         gt=0,
-        description="Timeout for one stdio-server → broker tool call.",
+        description=(
+            "Timeout for one stdio-server → broker tool call. Must exceed the longest "
+            "tool: notify with attachments (attachments_timeout_s + "
+            "notify_confirm_timeout_s), so a slow but legal send never reads as a "
+            "timeout while the broker still commits it (a retry would send it twice)."
+        ),
     )
     stdio_max_concurrency: int = Field(
         default=4, ge=1, description="Tool calls the stdio server runs in parallel."
@@ -896,7 +904,12 @@ class ForgeMcpConfig(BaseModel):
         default=20.0, gt=0, description="Engine-side MCP server startup timeout (Codex)."
     )
     tool_timeout_s: float = Field(
-        default=120.0, gt=0, description="Engine-side MCP tool call timeout (Codex)."
+        default=180.0,
+        gt=0,
+        description=(
+            "Engine-side MCP tool call timeout (Codex). Must exceed "
+            "broker_request_timeout_s, or the engine gives up first."
+        ),
     )
     list_default_limit: int = Field(
         default=20, ge=1, description="Items returned by list tools when none is asked."
@@ -1618,6 +1631,35 @@ class SkuldSettings(BaseSettings):
     mesh: MeshConfig = Field(default_factory=MeshConfig)
     workflow_trigger: WorkflowTriggerConfig = Field(default_factory=WorkflowTriggerConfig)
     workflow: WorkflowRuntimeConfig = Field(default_factory=WorkflowRuntimeConfig)
+
+    @model_validator(mode="after")
+    def _forge_mcp_timeouts_line_up(self) -> "SkuldSettings":
+        """Each layer of notify outwaits the one inside it (LEX-3057 r1).
+
+        notify's longest path is its attachment deadline (or, for an old-shape call,
+        the durable upload wait) plus the log-flush confirmation; the stdio client's
+        call must outlast it, and the engine's tool call must outlast that.
+        """
+        mcp = self.forge_mcp
+        if not mcp.enabled:
+            return self
+        notify = (
+            max(mcp.attachments_timeout_s, self.presented_durable.inline_upload_timeout_seconds)
+            + mcp.notify_confirm_timeout_s
+        )
+        if mcp.broker_request_timeout_s <= notify:
+            raise ValueError(
+                f"forge_mcp.broker_request_timeout_s ({mcp.broker_request_timeout_s:g}) must "
+                f"exceed notify's longest path ({notify:g} s: forge_mcp.attachments_timeout_s "
+                "+ forge_mcp.notify_confirm_timeout_s); otherwise a slow send reads as a "
+                "timeout and a retry sends it twice"
+            )
+        if mcp.tool_timeout_s <= mcp.broker_request_timeout_s:
+            raise ValueError(
+                f"forge_mcp.tool_timeout_s ({mcp.tool_timeout_s:g}) must exceed "
+                f"forge_mcp.broker_request_timeout_s ({mcp.broker_request_timeout_s:g})"
+            )
+        return self
 
     @model_validator(mode="after")
     def _resolve_transport_adapter(self) -> "SkuldSettings":

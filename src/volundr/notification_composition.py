@@ -37,7 +37,10 @@ from volundr.domain.notification_ports import (
 )
 from volundr.domain.ports import DeviceTokenRepository, EventBroadcaster, NotificationChannel
 from volundr.domain.presented_files import PresentedFileQuota, PresentedFileStore
-from volundr.domain.services.notification_attachments import NotificationAttachmentResolver
+from volundr.domain.services.notification_attachments import (
+    NotificationAttachmentResolver,
+    ReferencedDigests,
+)
 from volundr.domain.services.notification_dispatcher import (
     DispatcherSettings,
     NotificationDispatcher,
@@ -201,6 +204,7 @@ def create_notification_image_worker(
         image_worker_settings(config),
         broadcaster=broadcaster,
         guild_instance=guild_instance,
+        rich=settings.notifications.attachments.enabled,
     )
 
 
@@ -210,6 +214,7 @@ def create_notification_attachment_resolver(
     store: PresentedFileStore | None,
     quota: PresentedFileQuota | None,
     session_lookup: SessionLookup,
+    referenced: ReferencedDigests,
 ) -> NotificationAttachmentResolver | None:
     """The attachment resolver (``notifications.attachments``, LEX-3057).
 
@@ -236,5 +241,10 @@ def create_notification_attachment_resolver(
             timeout_seconds=config.fetch_timeout_seconds,
             max_redirects=config.max_redirects,
             allow_private_networks=config.allow_private_networks,
+            setting_prefix="notifications.attachments",
         ),
+        referenced=referenced,
+        session_staging_bytes_per_hour=config.session_staging_bytes_per_hour,
+        unreferenced_grace_seconds=config.unreferenced_grace_seconds,
+        fetch_deadline_seconds=config.fetch_timeout_seconds,
     )

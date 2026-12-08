@@ -17,6 +17,7 @@ from niuu.domain.notifications import (
     NotificationAttachmentRef,
     NotificationDraft,
     build_notification_turn,
+    legacy_file_ids,
 )
 from niuu.domain.presented_files import PRESENTED_FILE_ID_PATTERN
 from niuu.domain.services.forge_session_token import SESSION_ID_CLAIM
@@ -208,15 +209,28 @@ class BrokerForgeMcpHost(ForgeMcpHost):
         written. The turn names only the ``file_id``s Forge now keeps.
         """
         if not draft.attachments:
-            return draft, [], None
-        for ref in draft.attachments:
-            if ref.file_id is not None:
-                await self._ensure_durable(ref.file_id)
-        staged = await self._client.stage_notification_attachments(
-            str(self._broker.session_id),
-            [ref.wire() for ref in draft.attachments],
-            timeout_s=self._broker._settings.forge_mcp.attachments_timeout_s,
-        )
+            return draft, [], await self._ensure_legacy_durable(draft)
+        budget = self._broker._settings.forge_mcp.attachments_timeout_s
+        try:
+            # One deadline for the uploads and Forge's check, so the tool call (whose
+            # own timeout, forge_mcp.broker_request_timeout_s, is longer) never gives
+            # up on a send the broker then commits.
+            async with asyncio.timeout(budget):
+                for ref in draft.attachments:
+                    if ref.file_id is not None:
+                        await self._ensure_durable(ref.file_id)
+                staged = await self._client.stage_notification_attachments(
+                    str(self._broker.session_id),
+                    [ref.wire() for ref in draft.attachments],
+                    timeout_s=budget,
+                )
+        except TimeoutError:
+            raise ForgeApiError(
+                f"the attachments were not ready within {budget:g} s "
+                "(forge_mcp.attachments_timeout_s); nothing was sent. Send again, with "
+                "smaller files or fewer url attachments",
+                status=504,
+            ) from None
         if not staged.get("enabled"):
             return draft.model_copy(update={"attachments": None}), [], ATTACHMENTS_OFF_WARNING
         items = staged.get("attachments")
@@ -234,7 +248,42 @@ class BrokerForgeMcpHost(ForgeMcpHost):
         receipts = [{key: item.get(key) for key in _RECEIPT_KEYS} for item in items]
         return draft.model_copy(update={"attachments": refs}), receipts, None
 
-    async def _ensure_durable(self, file_id: str) -> None:
+    async def _ensure_legacy_durable(self, draft: NotificationDraft) -> str | None:
+        """Hand Forge the files an old-shape notify names (``image.file_id``, file links).
+
+        Forge lists them as the notification's attachments, so they must be durable
+        before the turn is projected: an upload still retrying in the background would
+        record them missing. An old call never fails on this: what cannot be made
+        durable within ``presented_durable.inline_upload_timeout_seconds`` is named in
+        the returned warning, and the image itself still arrives as before.
+        """
+        file_ids = legacy_file_ids(draft)
+        if not file_ids:
+            return None
+        wait = self._broker._settings.presented_durable.inline_upload_timeout_seconds
+        problems: list[str] = []
+        try:
+            async with asyncio.timeout(wait):
+                for file_id in file_ids:
+                    try:
+                        await self._ensure_durable(file_id, timeout=wait)
+                    except ForgeApiError as exc:
+                        problems.append(f"{file_id}: {exc.detail}")
+        except TimeoutError:
+            problems.append(
+                f"not durable on Forge within {wait:g} s "
+                "(presented_durable.inline_upload_timeout_seconds)"
+            )
+        if not problems:
+            return None
+        return (
+            "the notification was sent, but Forge could not keep a durable copy of "
+            + "; ".join(problems)
+            + ". Its attachment entry for that file is recorded missing; the image and "
+            "links are shown as before"
+        )
+
+    async def _ensure_durable(self, file_id: str, *, timeout: float | None = None) -> None:
         """Make sure Forge holds its durable copy of a presented file (F2) now."""
         root = Path(self._broker._settings.presented_files_path).expanduser()
         try:
@@ -262,7 +311,12 @@ class BrokerForgeMcpHost(ForgeMcpHost):
             )
         try:
             receipt = await upload_presented_file(
-                self._broker, file_id, staged, name=record["name"], mime=record["mime"]
+                self._broker,
+                file_id,
+                staged,
+                name=record["name"],
+                mime=record["mime"],
+                timeout=timeout,
             )
         except PresentedFileQuotaRefusedError as exc:
             raise ForgeApiError(f"storage_full: {exc}", status=507) from exc

@@ -107,10 +107,21 @@ FROM forge_notification_attachments
 WHERE notification_id = ANY($1::uuid[])
 ORDER BY notification_id, idx"""
 
-SUPERSEDE_SQL = """UPDATE forge_notifications SET superseded_by_notification_id = $4
-WHERE owner_id = $1 AND correlation_id = $2 AND seq < $3
-  AND superseded_by_notification_id IS NULL AND id <> $4
+# Run in the projection transaction of the superseding row: the same owner, the same
+# stream (the one sent, else the session), an earlier seq.
+SUPERSEDE_SQL = """UPDATE forge_notifications SET superseded_by_notification_id = $5
+WHERE owner_id = $1 AND correlation_id = $2
+  AND COALESCE(metadata->>'stream', session_id::text) IS NOT DISTINCT FROM $3
+  AND seq < $4 AND superseded_by_notification_id IS NULL AND id <> $5
 RETURNING id"""
+
+SELECT_SUPERSEDED_BY_SQL = """SELECT id FROM forge_notifications
+WHERE superseded_by_notification_id = $1 ORDER BY seq"""
+
+SELECT_EXISTING_IDS_SQL = "SELECT id FROM forge_notifications WHERE id = ANY($1::uuid[])"
+
+SELECT_REFERENCED_DIGESTS_SQL = """SELECT DISTINCT sha256 FROM forge_notification_attachments
+WHERE state = 'ready' AND sha256 = ANY($1::text[])"""
 
 INSERT_DELIVERY_SQL = """INSERT INTO forge_notification_deliveries
     (id, notification_id, rule_id, sink)
@@ -416,6 +427,15 @@ class PostgresNotificationRepository(NotificationRepository):
                         notification = notification.model_copy(
                             update={"attachments": list(candidate.attachments)}
                         )
+                    if notification.supersedes:
+                        await conn.fetch(
+                            SUPERSEDE_SQL,
+                            notification.owner_id,
+                            notification.supersedes,
+                            notification.stream,
+                            notification.seq,
+                            notification.id,
+                        )
                     created.append(notification)
                 if created:
                     await self._schedule_deliveries(conn, created)
@@ -622,18 +642,21 @@ class PostgresNotificationRepository(NotificationRepository):
         )
         return await self._reread([row["id"] for row in rows])
 
-    async def supersede(
-        self,
-        owner_id: str,
-        correlation_id: str,
-        *,
-        before_seq: int,
-        superseded_by: UUID,
-    ) -> list[Notification]:
-        rows = await self._pool.fetch(
-            SUPERSEDE_SQL, owner_id, correlation_id, before_seq, superseded_by
-        )
+    async def list_superseded_by(self, notification_id: UUID) -> list[Notification]:
+        rows = await self._pool.fetch(SELECT_SUPERSEDED_BY_SQL, notification_id)
         return await self._reread([row["id"] for row in rows])
+
+    async def existing_ids(self, notification_ids: list[UUID]) -> set[UUID]:
+        if not notification_ids:
+            return set()
+        rows = await self._pool.fetch(SELECT_EXISTING_IDS_SQL, notification_ids)
+        return {row["id"] for row in rows}
+
+    async def referenced_attachment_digests(self, digests: list[str]) -> set[str]:
+        if not digests:
+            return set()
+        rows = await self._pool.fetch(SELECT_REFERENCED_DIGESTS_SQL, digests)
+        return {row["sha256"] for row in rows}
 
     async def latest_milestone_seqs(self, session_ids: list[UUID]) -> dict[UUID, int]:
         if not session_ids:

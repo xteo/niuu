@@ -825,6 +825,29 @@ class NotificationDraft(BaseModel):
         return value.strip()
 
 
+_PRESENTED_FILE_ID = re.compile(PRESENTED_FILE_ID_PATTERN)
+
+
+def legacy_file_ids(draft: NotificationDraft) -> list[str]:
+    """The present-file ids an old-shape draft names, in attachment order.
+
+    ``image.file_id`` first, then every ``links[kind=file]`` that is a present-file
+    id. These stand for the draft's attachments (LEX-3057 legacy mapping); a draft
+    that sends ``attachments`` itself names none.
+    """
+    if draft.attachments is not None:
+        return []
+    ids: list[str] = []
+    if draft.image is not None and draft.image.file_id is not None:
+        ids.append(draft.image.file_id)
+    for link in draft.links:
+        if link.kind is NotificationLinkKind.FILE and _PRESENTED_FILE_ID.fullmatch(
+            link.file_id or ""
+        ):
+            ids.append(link.file_id)
+    return ids
+
+
 def draft_payload(draft: NotificationDraft) -> dict[str, Any]:
     """The JSON a producer sends for a draft (a turn's notification, a submit body).
 

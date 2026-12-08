@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 
 
 def notification_event(
-    notification: Notification, instance_fields: Mapping[str, str]
+    notification: Notification, instance_fields: Mapping[str, str], *, rich: bool = True
 ) -> RealtimeEvent:
     """The ``session_notification`` live event for a recorded notification.
 
@@ -57,7 +57,7 @@ def notification_event(
     """
     return RealtimeEvent(
         type=EventType.SESSION_NOTIFICATION,
-        data={**notification.wire(), **instance_fields},
+        data={**notification.wire(rich=rich), **instance_fields},
         timestamp=notification.created_at,
     )
 
@@ -96,8 +96,10 @@ class NotificationImageWorker(NotificationImageScheduler):
         *,
         broadcaster: EventBroadcaster | None,
         guild_instance: GuildInstance | None = None,
+        rich: bool = True,
     ) -> None:
         self._images = images
+        self._rich = rich
         self._notifications = notifications
         self._fetcher = fetcher
         self._processor = processor
@@ -240,4 +242,6 @@ class NotificationImageWorker(NotificationImageScheduler):
         notification = await self._notifications.get(notification_id)
         if notification is None:
             return
-        await self._broadcaster.publish(notification_event(notification, self._instance_fields))
+        await self._broadcaster.publish(
+            notification_event(notification, self._instance_fields, rich=self._rich)
+        )

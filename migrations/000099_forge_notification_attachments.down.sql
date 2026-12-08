@@ -1,3 +1,4 @@
+DROP INDEX IF EXISTS idx_forge_notifications_superseded_by;
 DROP INDEX IF EXISTS idx_forge_notifications_unsuperseded_correlation;
 ALTER TABLE forge_notifications DROP COLUMN IF EXISTS superseded_by_notification_id;
 DROP INDEX IF EXISTS idx_forge_notification_attachments_sha256;

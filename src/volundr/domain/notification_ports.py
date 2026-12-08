@@ -44,7 +44,19 @@ class NotificationRepository(ABC):
 
         Every notification this port returns carries its ``image`` state (``None``
         when it has no image); none of them carries image bytes.
+
+        In the same transaction, each new row with ``supersedes`` marks the owner's
+        earlier rows of that ``correlation_id`` in the same stream (LEX-3057) as
+        superseded by it; :meth:`list_superseded_by` reads them back.
         """
+
+    @abstractmethod
+    async def existing_ids(self, notification_ids: list[UUID]) -> set[UUID]:
+        """Which of these notifications are recorded already."""
+
+    @abstractmethod
+    async def referenced_attachment_digests(self, digests: list[str]) -> set[str]:
+        """Which of these sha256 digests a recorded attachment names (LEX-3057)."""
 
     @abstractmethod
     async def get(self, notification_id: UUID) -> Notification | None:
@@ -117,16 +129,8 @@ class NotificationRepository(ABC):
         """
 
     @abstractmethod
-    async def supersede(
-        self,
-        owner_id: str,
-        correlation_id: str,
-        *,
-        before_seq: int,
-        superseded_by: UUID,
-    ) -> list[Notification]:
-        """Mark the owner's earlier notifications of ``correlation_id`` superseded by
-        ``superseded_by`` (LEX-3057); return the rows changed, in feed order."""
+    async def list_superseded_by(self, notification_id: UUID) -> list[Notification]:
+        """The rows ``notification_id`` superseded when it was projected, in feed order."""
 
     @abstractmethod
     async def latest_milestone_seqs(self, session_ids: list[UUID]) -> dict[UUID, int]:

@@ -25,9 +25,17 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+)
 
 from niuu.domain.notifications import (
     MAX_ATTACHMENTS,
@@ -40,6 +48,7 @@ from niuu.domain.notifications import (
     NotificationSeverity,
     NotificationSource,
     NotificationSpeak,
+    with_primary,
 )
 from niuu.domain.presented_files import (
     PRESENTED_FILE_DURABLE_CACHE,
@@ -54,6 +63,7 @@ from niuu.domain.services.token_scope import (
 from volundr.adapters.inbound.auth import extract_principal
 from volundr.domain.models import Principal, Session
 from volundr.domain.notifications import (
+    RICH_WIRE_KEYS,
     DeliveryStatus,
     Notification,
     NotificationAttachmentError,
@@ -281,6 +291,18 @@ class NotificationResponse(BaseModel):
     )
     instance_name: str | None = None
     instance_slug: str | None = None
+    #: False while ``notifications.attachments.enabled`` is off: the LEX-3057 keys are
+    #: left out, so the item keeps its old shape.
+    _rich: bool = PrivateAttr(default=True)
+
+    @model_serializer(mode="wrap")
+    def _drop_rich_keys(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if self._rich:
+            return data
+        for key in (*RICH_WIRE_KEYS, "attachment_receipts"):
+            data.pop(key, None)
+        return data
 
     @classmethod
     def build(
@@ -290,13 +312,17 @@ class NotificationResponse(BaseModel):
         read_ids: set[UUID] | frozenset[UUID] = frozenset(),
         instance_fields: Mapping[str, str] | None = None,
         question_host: str = "",
+        *,
+        rich: bool = True,
     ) -> NotificationResponse:
-        return cls(
-            **notification.wire(),
+        built = cls(
+            **notification.wire(rich=rich),
             **(instance_fields or {}),
             question_ref=notification.question_ref(question_host) if question_host else None,
             read=notification.seq <= read_through_seq or notification.id in read_ids,
         )
+        built._rich = rich
+        return built
 
 
 class AttachmentReceiptResponse(BaseModel):
@@ -364,6 +390,14 @@ class NotificationAttachmentsStageRequest(BaseModel):
 
     attachments: list[NotificationAttachmentRef] = Field(min_length=1, max_length=MAX_ATTACHMENTS)
 
+    @field_validator("attachments")
+    @classmethod
+    def _one_primary(
+        cls, value: list[NotificationAttachmentRef]
+    ) -> list[NotificationAttachmentRef]:
+        # The same rule as the notify body: two primaries is a 422, not a 500.
+        return with_primary(value)
+
 
 class StagedAttachmentResponse(BaseModel):
     index: int
@@ -387,6 +421,17 @@ class NotificationAttachmentsStageResponse(BaseModel):
         )
     )
     attachments: list[StagedAttachmentResponse]
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """``If-None-Match`` names this ETag (or ``*``); weak tags compare equal (RFC 9110)."""
+    if not if_none_match:
+        return False
+    for tag in if_none_match.split(","):
+        tag = tag.strip()
+        if tag == "*" or tag.removeprefix("W/") == etag:
+            return True
+    return False
 
 
 def _attachment_http_error(exc: NotificationAttachmentError) -> HTTPException:
@@ -562,7 +607,12 @@ def create_notifications_router(
         return NotificationFeedResponse(
             items=[
                 NotificationResponse.build(
-                    n, feed.read_through_seq, feed.read_ids, instance_fields, question_host
+                    n,
+                    feed.read_through_seq,
+                    feed.read_ids,
+                    instance_fields,
+                    question_host,
+                    rich=notification_service.attachments_enabled,
                 )
                 for n in feed.items
             ],
@@ -658,7 +708,12 @@ def create_notifications_router(
         state = await notification_service.get_read_state(principal)
         read_ids = await notification_service.read_ids(principal, [notification])
         return NotificationResponse.build(
-            notification, state.read_through_seq, read_ids, instance_fields, question_host
+            notification,
+            state.read_through_seq,
+            read_ids,
+            instance_fields,
+            question_host,
+            rich=notification_service.attachments_enabled,
         )
 
     @router.put(
@@ -809,7 +864,14 @@ def create_notifications_router(
         )
         read_ids = await notification_service.read_ids(principal, items)
         return [
-            NotificationResponse.build(item, read_through, read_ids, instance_fields, question_host)
+            NotificationResponse.build(
+                item,
+                read_through,
+                read_ids,
+                instance_fields,
+                question_host,
+                rich=notification_service.attachments_enabled,
+            )
             for item in items
         ]
 
@@ -822,6 +884,7 @@ def create_notifications_router(
             404: {"description": "No such session, or an attached file_id it never presented"},
             413: {"description": "An attachment over 50 MiB, or more than 100 MiB in all"},
             422: {"description": "Invalid fields, or a url attachment Forge could not copy"},
+            429: {"description": "attachment_rate_limited: the session's hourly budget"},
             503: {"description": "Attachments sent to a Forge with no presented-file store"},
             507: {"description": "storage_full: the presented-file store is full"},
         },
@@ -871,11 +934,14 @@ def create_notifications_router(
             await notification_service.read_ids(principal, [notification]),
             instance_fields,
             question_host,
+            rich=notification_service.attachments_enabled,
         )
-        return NotificationSubmitResponse(
+        submitted = NotificationSubmitResponse(
             **built.model_dump(),
             attachment_receipts=[a.receipt() for a in notification.attachments],
         )
+        submitted._rich = notification_service.attachments_enabled
+        return submitted
 
     @router.post(
         "/sessions/{session_id}/notifications/attachments",
@@ -887,6 +953,7 @@ def create_notifications_router(
             413: {"description": "A file over 50 MiB, or more than 100 MiB in all"},
             422: {"description": "A url Forge could not copy, or an invalid reference"},
             503: {"description": "This Forge keeps no attachments (no presented-file store)"},
+            429: {"description": "attachment_rate_limited: the session's hourly budget"},
             507: {"description": "storage_full: the presented-file store is full"},
         },
     )
@@ -905,9 +972,13 @@ def create_notifications_router(
         if not notification_service.attachments_enabled:
             return NotificationAttachmentsStageResponse(enabled=False, attachments=[])
         try:
-            staged = await notification_service.stage_attachments(session, body.attachments)
+            batch = await notification_service.stage_attachments(session, body.attachments)
         except NotificationAttachmentError as exc:
             raise _attachment_http_error(exc) from exc
+        # Handed to the broker, which writes the turn; a turn that never comes leaves
+        # them unreferenced, and the sweep frees them after the grace period.
+        notification_service.settle_staged(batch)
+        staged = batch.attachments
         return NotificationAttachmentsStageResponse(
             enabled=True,
             attachments=[
@@ -934,14 +1005,16 @@ def create_notifications_router(
         dependencies=[Depends(require_scope(FORGE_SESSION_READ_SCOPE))],
         responses={
             200: {"description": "The attached file (range requests supported)"},
+            304: {"description": "If-None-Match named the ETag (the sha256): unchanged"},
             404: {"description": "No such notification for this reader, or no such attachment"},
         },
     )
     async def get_notification_attachment(
+        request: Request,
         notification_id: UUID = Path(description="Notification id"),
         index: int = Path(ge=0, description="Attachment index"),
         principal: Principal = Depends(extract_principal),
-    ) -> FileResponse:
+    ) -> Response:
         """One attached document, for whoever may read the notification.
 
         Served from Forge's pinned copy, so it works after the session is deleted
@@ -958,16 +1031,20 @@ def create_notifications_router(
         media_type = attachment.mime
         if media_type.startswith("text/"):
             media_type += "; charset=utf-8"
+        etag = f'"{attachment.sha256}"'
+        headers = {
+            "cache-control": PRESENTED_FILE_DURABLE_CACHE,
+            "etag": etag,
+            **presented_file_safety_headers(attachment.mime),
+        }
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
         return FileResponse(
             path=path,
             media_type=media_type,
             filename=attachment.name,
             content_disposition_type="inline",
-            headers={
-                "cache-control": PRESENTED_FILE_DURABLE_CACHE,
-                "etag": f'"{attachment.sha256}"',
-                **presented_file_safety_headers(attachment.mime),
-            },
+            headers=headers,
         )
 
     @router.get(

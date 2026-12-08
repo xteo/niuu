@@ -104,6 +104,13 @@ class PresentedFile:
     size: int
     sha256: str
     stored_at: datetime
+    #: Who made the copy: empty for a file the session presented, ``notification_url``
+    #: for the copy Forge made of a url attachment (LEX-3057).
+    origin: str = ""
+
+
+#: ``PresentedFile.origin`` of the copy Forge keeps of a url attachment.
+ORIGIN_NOTIFICATION_URL = "notification_url"
 
 
 class PresentedFileStore(ABC):
@@ -111,10 +118,21 @@ class PresentedFileStore(ABC):
 
     @abstractmethod
     async def put(
-        self, session_id: UUID, file_id: str, *, name: str, mime: str, data: bytes
+        self,
+        session_id: UUID,
+        file_id: str,
+        *,
+        name: str,
+        mime: str,
+        data: bytes,
+        origin: str = "",
     ) -> PresentedFile:
         """Store a file once. Re-storing identical bytes returns the stored record;
         different bytes under the same id raise :class:`PresentedFileConflictError`."""
+
+    @abstractmethod
+    async def delete(self, session_id: UUID, file_id: str) -> bool:
+        """Remove one stored file; ``False`` when it was not stored."""
 
     @abstractmethod
     async def get(self, session_id: UUID, file_id: str) -> tuple[PresentedFile, Path] | None:
@@ -133,14 +151,31 @@ class PresentedFileStore(ABC):
     async def pin(self, session_id: UUID, file_id: str) -> PresentedFile:
         """Keep this file's bytes past its session (LEX-3057): a notification holds it.
 
-        The bytes are kept once per ``sha256``, forever (D2), and survive
-        :meth:`delete_session`. Raises ``LookupError`` when the file is not stored.
-        Pinning a file already pinned changes nothing.
+        The bytes are kept once per ``sha256``, forever (D2) while a notification
+        references them, and survive :meth:`delete_session`. Raises ``LookupError``
+        when the file is not stored. Pinning a file already pinned keeps the bytes
+        and renews the pin's time (see :meth:`pinned_before`).
         """
 
     @abstractmethod
     async def get_pinned(self, sha256: str) -> Path | None:
         """The path of the pinned bytes with this digest, or ``None`` when absent."""
+
+    @abstractmethod
+    async def unpin(self, sha256: str) -> bool:
+        """Drop the pin with this digest (the session copies stay); ``False`` when none.
+
+        Only for pins no notification references: a staged attachment whose send
+        failed or never came.
+        """
+
+    @abstractmethod
+    async def pinned_before(self, cutoff: datetime) -> list[str]:
+        """Digests of the pins last pinned before ``cutoff``."""
+
+    @abstractmethod
+    async def files_with_origin(self, origin: str, stored_before: datetime) -> list[PresentedFile]:
+        """Every stored file with this ``origin`` stored before ``stored_before``."""
 
 
 def is_tailnet_host(host: str) -> bool:

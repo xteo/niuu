@@ -546,16 +546,18 @@ _NOTIFY_SCHEMA = _object(
             "type": "string",
             "enum": [value.value for value in NotificationSensitivity],
             "description": (
-                "normal (default) or private: only when the content itself is sensitive; "
-                "the lock screen then hides the title."
+                "normal (default) or private: only when the content itself is sensitive. "
+                "Stored and shown in the app's feed. Push alerts do not act on it yet: the "
+                "lock screen still shows the title and body, so keep secrets out of both."
             ),
         },
         "delivery": {
             "type": "string",
             "enum": [value.value for value in NotificationDeliveryLevel],
             "description": (
-                "auto (default, from kind), alert, passive (quiet: routine reports, "
-                "digests) or silent (feed only)."
+                "auto (default, from kind), alert, passive (routine reports, digests) or "
+                "silent. Stored and shown in the app's feed. Push alerts do not act on it "
+                "yet: a notification your push rules match still alerts as usual."
             ),
         },
         "stream": {

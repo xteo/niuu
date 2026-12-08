@@ -500,19 +500,26 @@ The fixture shared with the app is `tests/fixtures/notify-attachments-golden.jso
 |---|---|
 | `attachments` | 1-6 items, each `{"file_id": "pf_…"}` (a file **this session** presented) **or** `{"url": "https://…"}` (no credentials), plus optional `role` (`primary`/`supporting`), `label` (≤200) and `alt` (≤300). Exactly one is primary: the one marked, else the first; two marked is an error. Extra keys (a host `path`) are refused. |
 | `details` | Markdown, ≤32 KiB UTF-8. Shown in the app and the expanded notification; never sent to APNs. |
-| `sensitivity` | `normal` (default) or `private`: the agent marks content sensitive; the lock screen then shows only "New document from <agent>" (S3/S7). |
-| `delivery` | `auto` (default), `alert`, `passive` or `silent`. Stored and served; the push side acts on it (S3). |
+| `sensitivity` | `normal` (default) or `private`: the agent marks content sensitive. **Today** it is stored and served in the feed only; push alerts ignore it, so the lock screen still shows the title and body. Lock-screen masking ("New document from <agent>") arrives with the push update (S3, LEX-3059). |
+| `delivery` | `auto` (default), `alert`, `passive` or `silent`. **Today** it is stored and served in the feed only; push alerts ignore it. Passive and silent push delivery arrive with S3 (LEX-3059). |
 | `stream` | `[a-z0-9-]{1,40}`, a grouping key. Served as the session id when omitted. |
-| `supersedes` | A `correlation_id`. Every earlier notification of the same owner with that correlation id gets `superseded_by` = this one (and is re-sent on the live stream). |
+| `supersedes` | A `correlation_id`. Every earlier notification of the same owner **in the same stream** with that correlation id gets `superseded_by` = this one, in the new notification's own transaction (and is re-sent on the live stream). Without an explicit `stream`, that is the sending session's earlier notifications only. |
 
 **Limits, checked when the notification is sent.** One file ≤50 MiB, all files ≤100
 MiB. A refusal fails the whole send and nothing is kept: `404 attachment_not_found`
 (a `file_id` this session never presented, or one Forge holds no durable copy of),
 `413 attachment_too_large` / `attachments_too_large`, `422 attachment_url_refused`
 (the URL could not be copied; the reason is in the message), `503
-attachments_unavailable` (this Forge has no presented-file store), `507 storage_full`
-(the presented-file store's `presented_files.max_total_bytes` is reached). HTTP answers
-carry `detail: {code, message}`; the MCP tool returns the message as its error.
+attachments_unavailable` (this Forge has no presented-file store), `429
+attachment_rate_limited` (the session staged more than
+`notifications.attachments.session_staging_bytes_per_hour` in the last hour, 500 MiB by
+default), `507 storage_full` (the presented-file store's
+`presented_files.max_total_bytes` is reached). All url copies of one send share one
+deadline, `notifications.attachments.fetch_timeout_seconds` (every hop and byte; no
+proxy from the environment; https and no credentials on every redirect). HTTP answers
+carry `detail: {code, message}`; the MCP tool returns the message as its error. A
+send that fails **after** staging (the database is down when it is recorded) releases
+the url copies and the new pins it made.
 
 **Kind.** Detected from the bytes, never the name: `image` (png/jpeg/gif/webp/heic),
 `pdf`, `html`, `markdown` (text named `.md`), `text`, `media` (mp4/m4a/mov/mp3),
@@ -523,15 +530,31 @@ HTML is `html` and is served as `text/html` under `Content-Security-Policy: sand
 store `present-file` writes. A `url` is fetched once at send time (https on every hop;
 public hosts unless `notifications.attachments.allow_private_networks`) and stored as a
 new presented file of the session. Each attached file is **pinned**: a hard link at
-`{store}/_pinned/{sha256}`, so deleting the session removes only its own copy and the
-attachment stays. Attachments are kept forever (no expiry, no sweeper); identical
-bytes are kept once; the quota counts pinned bytes too. Rows live in
+`{store}/_pinned/{sha256}` (a copy where the filesystem has no hard links), so
+deleting the session removes only its own copy and the attachment stays. Attachments a
+notification references are kept forever (D2); identical bytes are kept once; the
+quota counts pinned bytes too. A pin or url copy that **no** notification references
+(its send failed, or a broker staged and never wrote the turn) is freed by a sweep
+once it is older than `notifications.attachments.unreferenced_grace_seconds` (24 h;
+every `sweep_interval_seconds`, 1 h). The counters are on `GET /health` under
+`notification_attachments`. Rows live in
 `forge_notification_attachments` (migration `000099`, which also adds
 `forge_notifications.superseded_by_notification_id`).
 
 **Transcript notify.** The broker first makes sure Forge holds a durable copy of each
 `file_id` (uploading it now if the present-file upload has not landed), then calls
-`POST /sessions/{id}/notifications/attachments` (`forge:notify`, own session only).
+`POST /sessions/{id}/notifications/attachments` (`forge:notify`, own session only; the
+Guild facade routes it to the session's node and passes its answer through whole).
+Both run under one deadline, `forge_mcp.attachments_timeout_s`; past it the call fails
+and no turn is written. The layers outwait each other, and a config that breaks the
+order is refused at start: node url copies (`fetch_timeout_seconds`, 60 s) < Guild
+facade (`guild_notification_attachment_timeout_seconds`, 90 s) < broker
+(`attachments_timeout_s`, 120 s) < the stdio tool call
+(`broker_request_timeout_s`, 150 s) < the engine (`tool_timeout_s`, 180 s), so a slow
+but legal send is never reported as a timeout while it still commits. An old-shape
+`notify` with `image.file_id` or file links gets the same durable upload first (within
+`presented_durable.inline_upload_timeout_seconds`); if that fails the send still goes,
+with `attachments_warning` naming the file.
 Forge checks, copies and pins, and answers `{enabled, attachments: [{index, file_id,
 role, kind, name, mime, size, sha256, label, alt, state}]}`. The turn then names only
 `file_id`s. With `enabled: false` the broker sends without them and says so in
@@ -540,8 +563,9 @@ role, kind, name, mime, size, sha256, label, alt, state}]}`. The turn then names
 **Legacy mapping (new rows).** A notification without `attachments` whose `image` is a
 `file_id` gets it as its primary attachment, and every `links[kind=file]` with a
 present-file id as a supporting one. `image` and `links` are served exactly as before.
-A legacy file Forge does not hold is recorded `state: missing` (and logged), never
-dropped; old rows are backfilled later (S9).
+A legacy file Forge does not hold is recorded `state: missing` (and logged once),
+never dropped; old rows are backfilled later (S9). A replayed projection resolves
+nothing again.
 
 **Returned.** MCP `notify`: `{notification_id, …, state, attachments: [{index, file_id,
 kind, mime, size, sha256, state}]}`. The submit response is the item plus
@@ -558,12 +582,13 @@ bytes with the detected type (`; charset=utf-8` for text), `X-Content-Type-Optio
 nosniff`, `Content-Security-Policy: sandbox` (not for PDF), `Cache-Control: private,
 max-age=86400, immutable`, `ETag: "<sha256>"` and range requests. It works after the
 session is deleted and without its broker, for exactly those who may read the item;
-404 otherwise. `…/attachments/{i}/thumb` answers 404 until S6. Through the Guild
-facade every `content_url` carries `instance_id=<owning node>` and the facade proxies
-the bytes with the node's safety headers (whole files: range requests go to the node
-directly).
+404 otherwise. `If-None-Match` naming the ETag answers 304. `…/attachments/{i}/thumb`
+answers 404 until S6. Through the Guild facade every `content_url` carries
+`instance_id=<owning node>`, and the facade streams the node's answer without holding
+it: `Range`, `If-Range` and `If-None-Match` go to the node, and its 200/206/304 come
+back with `Content-Range`, `Accept-Ranges`, `Content-Length` and the safety headers.
 
 **Flag.** `notifications.attachments.enabled` (default `true`). Off: the fields above
-are accepted and ignored; items carry `attachments: []`, `details: null`, the default
-`sensitivity`/`delivery`, the session as `stream`, and nothing is pinned. On without
+are accepted and ignored, nothing is pinned, and no item (feed, session list, submit,
+live event) carries any of the keys this section added: the old shape exactly. On without
 `presented_files.enabled`: sends with `attachments` are refused (503) with that remedy.
