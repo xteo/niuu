@@ -191,14 +191,23 @@ class Session:
         return step
 
     def declined(self) -> None:
-        """Esc, as Claude Code 2.1.331 records it: the tool fails and the turn is
-        interrupted, with no Stop hook and no ``turn_duration`` record after it."""
+        """Esc, as Claude Code 2.1.331 records it: the tool fails, a prompt-snapshot
+        attachment follows, and the turn is interrupted, with no Stop hook and no
+        ``turn_duration`` record after it."""
         self.result(answers=None, content=ESC_RESULT, is_error=True)
+        self.record(
+            {
+                "type": "attachment",
+                "uuid": "att1",
+                "parentUuid": "u1",
+                "attachment": {"type": "prompt_snapshot"},
+            }
+        )
         self.record(
             {
                 "type": "user",
                 "uuid": "u2",
-                "parentUuid": "u1",
+                "parentUuid": "att1",
                 "message": {
                     "role": "user",
                     "content": [

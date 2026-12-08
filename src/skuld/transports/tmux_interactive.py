@@ -3215,6 +3215,13 @@ class TmuxInteractiveTransport(CLITransport):
                     # question: this interrupt record is where its turn ends (LEX-3081).
                     found["turn_completed"] = True
                     return found
+                if record.get("type") not in {"user", "assistant"} and isinstance(
+                    record.get("uuid"), str
+                ):
+                    # Bookkeeping between the result and its interrupt (2.1.331 writes a
+                    # prompt-snapshot attachment there) continues the same chain. A user
+                    # or assistant message is another turn's, and never does.
+                    descendants.add(record["uuid"])
                 continue
             if record.get("type") != "user":
                 continue
