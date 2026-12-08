@@ -407,6 +407,20 @@ class NotificationThumbnailRepository(ABC):
         """Settle the claim as ``failed`` or ``none`` with the reason."""
 
     @abstractmethod
+    async def release_for_retry(self, pending: PendingAttachmentThumb, *, error: str) -> bool:
+        """Keep the render pending but drop its lease, so it is claimed again at once.
+
+        Fenced like the settles; ``error`` records why the attempt did not settle.
+        """
+
+    @abstractmethod
+    async def settle_all_pending(self, *, outcome: ThumbnailOutcome, error: str) -> int:
+        """Settle every pending render (claimed or not) with ``outcome``; returns how many.
+
+        Used when this Forge renders no thumbnails, so none is left pending for ever.
+        """
+
+    @abstractmethod
     async def get_thumb(self, notification_id: UUID, index: int) -> AttachmentThumbContent | None:
         """Return the stored thumbnail of a ``ready`` attachment thumbnail, else ``None``."""
 

@@ -8,6 +8,10 @@ import pytest
 import yaml
 
 CHART_DIR = Path(__file__).parent.parent.parent / "charts" / "volundr"
+#: What the chart renders for thumbnails by default (LEX-3062 r1).
+THUMBNAILS_ON_TMP = {
+    "attachments": {"thumbnails": {"kwargs": {"work_dir": "/tmp/notification-thumbnails"}}}
+}
 RESIDENT_ISSUER = "https://kubernetes.default.svc"
 
 
@@ -677,7 +681,8 @@ class TestConfigMapTemplate:
             )
             return yaml.safe_load(configmap["data"]["config.yaml"])
 
-        assert "notifications" not in render()
+        # Only the thumbnail renderer's workspace, on the writable /tmp volume.
+        assert render()["notifications"] == THUMBNAILS_ON_TMP
         sinks = '[{"name":"ops","adapter":"a.B","url":"https://x"}]'
         config = render(
             "--set-json",
@@ -701,6 +706,68 @@ class TestConfigMapTemplate:
         assert parsed.dispatcher.max_attempts == 5
         assert parsed.dispatcher.default_rate_limit is None
         assert parsed.sinks[0]["secret_kwargs_env"] == {"secret": "FORGE_OPS_WEBHOOK_SECRET"}
+
+    def test_the_thumbnail_renderer_works_on_the_writable_tmp_volume(self):
+        """LEX-3062 r1 (Codex P1): the root filesystem is read-only, so the renderer's
+        workspace must be on the /tmp scratch volume or Forge cannot start."""
+        from volundr.config import Settings
+
+        def render(*extra: str) -> list[dict]:
+            result = subprocess.run(
+                ["helm", "template", "test", str(CHART_DIR), *extra],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+
+        def config(documents: list[dict]) -> dict:
+            configmap = next(
+                doc
+                for doc in documents
+                if doc.get("kind") == "ConfigMap"
+                and doc.get("metadata", {}).get("name") == "test-volundr"
+            )
+            return yaml.safe_load(configmap["data"]["config.yaml"])
+
+        documents = render("--set-json", 'presentedFiles={"enabled":true}')
+        thumbnails = Settings(
+            notifications=config(documents)["notifications"]
+        ).notifications.attachments.thumbnails
+        work_dir = thumbnails.kwargs["work_dir"]
+        assert work_dir == "/tmp/notification-thumbnails"
+        assert thumbnails.kwargs["chromium_sandbox"] is True  # the other defaults stay
+        deployment = next(
+            doc
+            for doc in documents
+            if doc.get("kind") == "Deployment"
+            and doc.get("metadata", {}).get("name") == "test-volundr"
+        )
+        container = deployment["spec"]["template"]["spec"]["containers"][0]
+        assert container["securityContext"]["readOnlyRootFilesystem"] is True
+        mounts = {m["mountPath"]: m["name"] for m in container["volumeMounts"]}
+        assert work_dir.startswith("/tmp/") and mounts["/tmp"] == "scratch"
+        volumes = {v["name"]: v for v in deployment["spec"]["template"]["spec"]["volumes"]}
+        assert "emptyDir" in volumes["scratch"]
+
+        own = config(
+            render(
+                "--set-json",
+                'notifications={"attachments":{"thumbnails":{"kwargs":'
+                '{"work_dir":"/data/thumbs","chromium_path":"/opt/chrome"}}}}',
+            )
+        )
+        assert own["notifications"]["attachments"]["thumbnails"]["kwargs"] == {
+            "work_dir": "/data/thumbs",
+            "chromium_path": "/opt/chrome",
+        }
+        other = config(
+            render(
+                "--set-json",
+                'notifications={"attachments":{"thumbnails":{"adapter":"x.Renderer"}}}',
+            )
+        )
+        assert other["notifications"]["attachments"]["thumbnails"] == {"adapter": "x.Renderer"}
 
     def test_push_renders_with_the_sink_the_needs_input_push_needs(self):
         from volundr.config import Settings
@@ -735,7 +802,7 @@ class TestConfigMapTemplate:
 
         off = config(render())
         assert off["push"]["enabled"] is False
-        assert "notifications" not in off
+        assert off["notifications"] == THUMBNAILS_ON_TMP
         assert Settings(push=off["push"]).push.adapter.endswith("LoggingNotificationChannel")
 
         documents = render(
@@ -808,7 +875,7 @@ class TestConfigMapTemplate:
         )
         config = yaml.safe_load(configmap["data"]["config.yaml"])
         # The gateway alerts for the needs-input moment itself: no push sink is added.
-        assert "notifications" not in config
+        assert config["notifications"] == THUMBNAILS_ON_TMP  # no needs-input sink
         push = Settings(push=config["push"]).push
         assert push.enabled and push.gateway.enabled
         assert push.device_registry == "postgres"

@@ -160,7 +160,7 @@ class TestHealthCheck:
 
         app = create_app()
         stats = ThumbnailWorkerStats(rendered=4, failed=2, timed_out=1, too_large=1)
-        app.state.notification_thumbnail_worker = SimpleNamespace(
+        app.state.notification_thumbnails = SimpleNamespace(
             health=lambda: {**stats.__dict__, "renderer": {"chromium": None}}
         )
         body = TestClient(app).get("/health").json()
@@ -168,6 +168,22 @@ class TestHealthCheck:
         assert (thumbnails["rendered"], thumbnails["failed"], thumbnails["timed_out"]) == (4, 2, 1)
         assert thumbnails["too_large"] == 1
         assert thumbnails["renderer"] == {"chromium": None}
+
+    def test_health_says_why_thumbnails_are_off(self):
+        """LEX-3062 r1: a workspace that cannot be made turns rendering off, visibly."""
+        from fastapi.testclient import TestClient
+
+        from volundr.notification_composition import NotificationThumbnails
+
+        app = create_app()
+        app.state.notification_thumbnails = NotificationThumbnails(
+            MagicMock(), None, "the workspace /x cannot be created"
+        )
+        body = TestClient(app).get("/health").json()
+        assert body["notification_thumbnails"] == {
+            "enabled": False,
+            "reason": "the workspace /x cannot be created",
+        }
 
 
 class TestCORSMiddleware:

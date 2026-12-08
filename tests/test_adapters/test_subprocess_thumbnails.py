@@ -15,6 +15,7 @@ the HTML/Markdown and PDF renders; those tests are skipped where they are missin
 
 from __future__ import annotations
 
+import base64
 import http.server
 import io
 import json
@@ -33,11 +34,18 @@ from niuu.domain.notifications import AttachmentKind
 from volundr import thumbnail_render
 from volundr.adapters.outbound import subprocess_thumbnails
 from volundr.adapters.outbound.subprocess_thumbnails import (
+    RENDER_MODULE,
     SubprocessThumbnailRenderer,
     find_chromium,
     find_pdftoppm,
+    render_command,
+    source_path,
 )
-from volundr.domain.notifications import ThumbnailOutcome, ThumbnailRenderError
+from volundr.domain.notifications import (
+    ThumbnailOutcome,
+    ThumbnailRenderError,
+    ThumbnailRendererUnavailableError,
+)
 from volundr.thumbnail_markdown import markdown_document
 
 CHROMIUM = find_chromium("")
@@ -55,6 +63,7 @@ def renderer(tmp_path: Path, **overrides) -> SubprocessThumbnailRenderer:
     values = {
         "work_dir": str(tmp_path / "thumbs"),
         "timeout_seconds": TEST_TIMEOUT,
+        "startup_timeout_seconds": TEST_TIMEOUT,
         "warm_up_timeout_seconds": 30.0,
         "max_edge": 1024,
         "max_bytes": MAX_BYTES,
@@ -63,8 +72,19 @@ def renderer(tmp_path: Path, **overrides) -> SubprocessThumbnailRenderer:
         "jpeg_quality": 85,
         "min_jpeg_quality": 40,
         "jpeg_quality_step": 10,
+        "memory_limit_bytes": 2 * 1024 * 1024 * 1024,
+        "max_image_pixels": 64_000_000,
+        "max_reported_blocked_urls": 10,
+        "max_reported_url_chars": 200,
     }
     return SubprocessThumbnailRenderer(**{**values, **overrides})
+
+
+def fake_python(path: Path, script: str) -> str:
+    """A stand-in for the interpreter: a shell script run with the program's argv."""
+    path.write_text("#!/bin/sh\n" + script)
+    path.chmod(0o755)
+    return str(path)
 
 
 def png(path: Path, size: tuple[int, int] = (3000, 2000), color=(30, 90, 200)) -> Path:
@@ -248,7 +268,8 @@ class TestSecurity:
         monkeypatch.setenv("FORGE_EXAMPLE_TOKEN", "do-not-pass")
         monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
         env = renderer(tmp_path)._environment()
-        assert set(env) == {"HOME", "PATH", "LANG", "TMPDIR"}
+        assert set(env) == {"HOME", "PATH", "LANG", "TMPDIR", "PYTHONPATH"}
+        assert env["PYTHONPATH"] == source_path()
         assert env["HOME"] == str(tmp_path / "thumbs" / "home")
 
     def test_chromium_runs_headless_with_its_sandbox_and_no_network(self, tmp_path):
@@ -270,10 +291,10 @@ class TestSecurity:
 class TestDeadlineAndFailures:
     async def test_a_render_past_its_deadline_is_killed_with_its_process_group(self, tmp_path):
         pidfile = tmp_path / "grandchild.pid"
-        slow = tmp_path / "slow-python"
-        slow.write_text(f"#!/bin/sh\nsleep 60 &\necho $! > {pidfile}\nsleep 60\n")
-        slow.chmod(0o755)
-        r = renderer(tmp_path, timeout_seconds=0.5, python_executable=str(slow))
+        slow = fake_python(
+            tmp_path / "slow-python", f"echo ready\nsleep 60 &\necho $! > {pidfile}\nsleep 60\n"
+        )
+        r = renderer(tmp_path, timeout_seconds=0.5, python_executable=slow)
         started = time.monotonic()
         with pytest.raises(ThumbnailRenderError) as caught:
             await r.render(AttachmentKind.IMAGE, png(tmp_path / "a.png"))
@@ -304,7 +325,7 @@ class TestDeadlineAndFailures:
     async def test_bytes_over_the_bound_from_the_renderer_are_refused(self, tmp_path):
         liar = tmp_path / "liar-python"
         liar.write_text(
-            "#!/bin/sh\nhead -c 9000 /dev/zero > thumb\n"
+            "#!/bin/sh\necho ready\nhead -c 9000 /dev/zero > thumb\n"
             'echo \'{"ok": true, "mime": "image/jpeg", "width": 1, "height": 1}\'\n'
         )
         liar.chmod(0o755)
@@ -385,6 +406,251 @@ def _alive(pid: int) -> bool:
 # -- the render program, in process --------------------------------------------------
 
 
+class TestReviewR1Renderer:
+    """LEX-3062 review r1: start-up on read-only hosts, the imported tree, relative
+    paths, the start-up allowance, the JPEG floor and resource limits."""
+
+    def test_an_unwritable_workspace_is_unavailable_with_the_remedy(self, tmp_path):
+        # Codex P1: on Helm the root filesystem is read-only; Forge must still start.
+        blocker = tmp_path / "not-a-directory"
+        blocker.write_text("")
+        with pytest.raises(ThumbnailRendererUnavailableError) as caught:
+            renderer(tmp_path, work_dir=str(blocker / "thumbs"))
+        assert "thumbnails.kwargs.work_dir" in str(caught.value)
+        assert "/tmp" in str(caught.value)
+
+    def test_the_program_is_started_with_the_servers_own_tree(self):
+        # Opus M1: -I dropped PYTHONPATH, so a Forge run from a tree on PYTHONPATH
+        # rendered with whatever volundr the interpreter's site-packages held.
+        import niuu
+        import volundr
+
+        command = render_command("/usr/bin/python3")
+        assert command == ["/usr/bin/python3", "-P", "-s", "-m", RENDER_MODULE]
+        roots = source_path().split(os.pathsep)
+        assert str(Path(volundr.__file__).resolve().parents[1]) in roots
+        assert str(Path(niuu.__file__).resolve().parents[1]) in roots
+
+    async def test_the_program_comes_from_python_path_not_site_packages(self, tmp_path):
+        tree = tmp_path / "tree" / "volundr"
+        tree.mkdir(parents=True)
+        (tree / "__init__.py").write_text("")
+        (tree / "thumbnail_render.py").write_text(
+            "import json, sys\n"
+            "print('ready', flush=True)\n"
+            "request = json.loads(sys.stdin.read())\n"
+            "open(request['work_dir'] + '/thumb', 'wb').write(b'from-the-tree')\n"
+            "print(json.dumps({'ok': True, 'mime': 'image/x-tree', 'width': 1, 'height': 1}))\n"
+        )
+        r = renderer(tmp_path, python_path=str(tmp_path / "tree"))
+        thumb = await r.render(AttachmentKind.IMAGE, png(tmp_path / "a.png", size=(10, 10)))
+        assert (thumb.mime, thumb.content) == ("image/x-tree", b"from-the-tree")
+
+    async def test_a_relative_source_path_is_resolved_before_the_program_runs(
+        self, tmp_path, monkeypatch
+    ):
+        # Codex P2: a relative presented_files.store.root gives relative pinned paths,
+        # and the program runs in its own directory.
+        png(tmp_path / "a.png")
+        monkeypatch.chdir(tmp_path)
+        thumb = await renderer(tmp_path).render(AttachmentKind.IMAGE, Path("a.png"))
+        assert (thumb.width, thumb.height) == (1024, 683)
+
+    async def test_start_up_has_its_own_allowance_outside_the_render_deadline(self, tmp_path):
+        # Opus M3: a slow start (a compiled binary unpacking) must not use up the
+        # one-second render deadline.
+        slow_start = fake_python(
+            tmp_path / "slow-start",
+            "sleep 0.8\necho ready\ncat > /dev/null\nprintf thumb > thumb\n"
+            'echo \'{"ok": true, "mime": "image/jpeg", "width": 1, "height": 1}\'\n',
+        )
+        r = renderer(
+            tmp_path, timeout_seconds=0.5, startup_timeout_seconds=5, python_executable=slow_start
+        )
+        thumb = await r.render(AttachmentKind.IMAGE, png(tmp_path / "a.png", size=(10, 10)))
+        assert thumb.content == b"thumb"
+
+    async def test_a_program_that_never_starts_times_out_on_the_start_up_allowance(self, tmp_path):
+        stuck = fake_python(tmp_path / "stuck", "sleep 60\n")
+        r = renderer(tmp_path, startup_timeout_seconds=0.3, python_executable=stuck)
+        started = time.monotonic()
+        with pytest.raises(ThumbnailRenderError) as caught:
+            await r.render(AttachmentKind.IMAGE, png(tmp_path / "a.png", size=(10, 10)))
+        assert time.monotonic() - started < 5
+        assert caught.value.reason_code == "timed_out"
+        assert "startup_timeout_seconds=0.3" in str(caught.value)
+
+    async def test_a_program_that_dies_before_it_is_ready_fails_with_its_last_words(self, tmp_path):
+        broken = fake_python(
+            tmp_path / "broken", "echo 'ModuleNotFoundError: No module named PIL' >&2\nexit 1\n"
+        )
+        with pytest.raises(ThumbnailRenderError) as caught:
+            await renderer(tmp_path, python_executable=broken).render(
+                AttachmentKind.IMAGE, png(tmp_path / "a.png", size=(10, 10))
+            )
+        assert caught.value.reason_code == "render_failed"
+        assert "failed to start (exit 1)" in str(caught.value)
+        assert "No module named PIL" in str(caught.value)
+
+    def test_the_minimum_jpeg_quality_is_always_tried(self, tmp_path):
+        # Codex P2: 85/40/10 stopped at 45.
+        request = thumbnail_render.RenderRequest.from_json(render_request(tmp_path))
+        assert thumbnail_render.jpeg_qualities(request) == [85, 75, 65, 55, 45, 40]
+        exact = thumbnail_render.RenderRequest.from_json(
+            render_request(tmp_path, jpeg_quality=80, min_jpeg_quality=40)
+        )
+        assert thumbnail_render.jpeg_qualities(exact) == [80, 70, 60, 50, 40]
+        single = thumbnail_render.RenderRequest.from_json(
+            render_request(tmp_path, jpeg_quality=40, min_jpeg_quality=40)
+        )
+        assert thumbnail_render.jpeg_qualities(single) == [40]
+
+    def test_a_thumbnail_that_fits_only_at_the_minimum_quality_is_kept(self, tmp_path):
+        noise = Image.frombytes("RGB", (512, 512), random.Random(11).randbytes(512 * 512 * 3))
+        sizes = {}
+        for quality in (40, 45):
+            buffer = io.BytesIO()
+            noise.save(buffer, format="JPEG", quality=quality, optimize=True, progressive=True)
+            sizes[quality] = buffer.tell()
+        assert sizes[40] < sizes[45]
+        request = thumbnail_render.RenderRequest.from_json(
+            render_request(tmp_path, max_bytes=sizes[40])
+        )
+        encoded = thumbnail_render.fit(noise, request)
+        assert (encoded.mime, len(encoded.content)) == ("image/jpeg", sizes[40])
+        tighter = thumbnail_render.RenderRequest.from_json(
+            render_request(tmp_path, max_bytes=sizes[40] - 1)
+        )
+        with pytest.raises(thumbnail_render.RenderError) as caught:
+            thumbnail_render.fit(noise, tighter)
+        assert "at JPEG quality 40 (tried 85, 75, 65, 55, 45, 40)" in str(caught.value)
+
+    def test_an_image_over_max_image_pixels_is_refused(self, tmp_path):
+        png(tmp_path / "in", size=(400, 300))
+        request = thumbnail_render.RenderRequest.from_json(
+            render_request(tmp_path, max_image_pixels=100_000)
+        )
+        with pytest.raises(thumbnail_render.RenderError) as caught:
+            thumbnail_render.render(request)
+        assert caught.value.code == "too_many_pixels"
+        assert "max_image_pixels=100000" in str(caught.value)
+
+    def test_only_attachment_image_formats_are_decoded(self, tmp_path):
+        Image.new("RGB", (20, 20), "white").save(tmp_path / "in", format="BMP")
+        request = thumbnail_render.RenderRequest.from_json(render_request(tmp_path))
+        with pytest.raises(thumbnail_render.RenderError, match="could not be decoded"):
+            thumbnail_render.render(request)
+
+    def test_image_and_pdf_renders_run_under_resource_limits(self, tmp_path, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            thumbnail_render.resource, "setrlimit", lambda *args: calls.append(args)
+        )
+        for kind in ("image", "pdf"):
+            thumbnail_render.limit_resources(
+                thumbnail_render.RenderRequest.from_json(render_request(tmp_path, kind=kind))
+            )
+        largest = 4 * 1024 * 1024 + MAX_BYTES
+        limits = (2 * 1024 * 1024 * 1024,) * 2
+        assert (
+            calls
+            == [
+                (thumbnail_render.resource.RLIMIT_AS, limits),
+                (thumbnail_render.resource.RLIMIT_FSIZE, (largest, largest)),
+            ]
+            * 2
+        )
+        calls.clear()
+        for kind in ("html", "markdown"):
+            thumbnail_render.limit_resources(
+                thumbnail_render.RenderRequest.from_json(render_request(tmp_path, kind=kind))
+            )
+        assert calls == []  # Chromium reserves far more address space than it uses
+
+    async def test_the_memory_limit_holds_in_the_render_process(self, tmp_path):
+        with pytest.raises(ThumbnailRenderError) as caught:
+            await renderer(tmp_path, memory_limit_bytes=64 * 1024 * 1024).render(
+                AttachmentKind.IMAGE, png(tmp_path / "a.png")
+            )
+        assert caught.value.outcome is ThumbnailOutcome.FAILED
+
+    def test_the_refused_requests_report_is_bounded_and_says_so(self, tmp_path, monkeypatch):
+        urls = [f"https://example.com/{i}.png" for i in range(14)] + ["https://x/" + "a" * 500]
+        monkeypatch.setattr(thumbnail_render, "_BLOCKED", urls)
+        request = thumbnail_render.RenderRequest.from_json(
+            render_request(tmp_path, max_reported_blocked_urls=3, max_reported_url_chars=30)
+        )
+        report = thumbnail_render._blocked_report(request)
+        assert report["blocked_count"] == 15
+        assert report["blocked"] == urls[:3]
+        monkeypatch.setattr(thumbnail_render, "_BLOCKED", urls[-1:])
+        [long] = thumbnail_render._blocked_report(request)["blocked"]
+        assert long.startswith("https://x/aaaa") and long.endswith("…[480 more chars]")
+
+    async def test_the_log_lists_what_was_reported_and_counts_the_rest(self, tmp_path, caplog):
+        many = fake_python(
+            tmp_path / "many",
+            "echo ready\ncat > /dev/null\nprintf t > thumb\n"
+            'echo \'{"ok": true, "mime": "image/jpeg", "width": 1, "height": 1, '
+            '"blocked": ["https://a.example/1"], "blocked_count": 40}\'\n',
+        )
+        with caplog.at_level("INFO", logger=subprocess_thumbnails.__name__):
+            await renderer(tmp_path, python_executable=many).render(
+                AttachmentKind.IMAGE, png(tmp_path / "a.png", size=(10, 10))
+            )
+        [line] = [r.getMessage() for r in caplog.records if "refused" in r.getMessage()]
+        assert "refused 40 request(s): https://a.example/1 (and 39 more not listed)" in line
+
+    @needs_chromium
+    def test_fetch_interception_alone_refuses_every_request(
+        self, tmp_path, monkeypatch, local_server
+    ):
+        # Opus L9: with the resolver and proxy wall taken away, interception alone
+        # keeps the local server unreached and the file:// image unread.
+        original = thumbnail_render.chromium_argv
+
+        def without_the_wall(request, profile):
+            return [
+                arg
+                for arg in original(request, profile)
+                if not arg.startswith(("--host-resolver-rules", "--proxy-server", "--proxy-bypass"))
+            ]
+
+        monkeypatch.setattr(thumbnail_render, "chromium_argv", without_the_wall)
+        red = png(tmp_path / "red.png", size=(64, 64), color=(255, 0, 0))
+        (tmp_path / "in").write_text(
+            "<body style='margin:0;background:#ffffff'>"
+            f"<img src='{local_server}/pixel.png' width='10' height='10'>"
+            f"<img src='file://{red}' style='position:absolute;left:0;top:0;"
+            "width:1024px;height:1366px'></body>"
+        )
+        monkeypatch.setattr(thumbnail_render, "_BLOCKED", [])
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        request = thumbnail_render.RenderRequest.from_json(render_request(tmp_path, kind="html"))
+        encoded = thumbnail_render.render(request)
+        time.sleep(0.2)
+        assert Hits.log == []
+        assert f"{local_server}/pixel.png" in thumbnail_render._BLOCKED
+        # The file:// image is refused before it is even a request: the document's
+        # origin is https://attachment.invalid, which may not load local resources.
+        assert not any(url.startswith("file:") for url in thumbnail_render._BLOCKED)
+        image = decoded(encoded.content).convert("RGB")
+        assert not is_red(image.getpixel((380, 500)))
+        # Negative control: the same overlay paints red when its image does load
+        # (inline data, no request), so the pixel check above can see a leak.
+        inline = base64.b64encode(red.read_bytes()).decode()
+        (tmp_path / "in").write_text(
+            "<body style='margin:0;background:#ffffff'>"
+            f"<img src='data:image/png;base64,{inline}' style='position:absolute;left:0;"
+            "top:0;width:1024px;height:1366px'></body>"
+        )
+        (tmp_path / "work" / "chromium-profile").rename(tmp_path / "profile-1")
+        control = decoded(thumbnail_render.render(request).content).convert("RGB")
+        assert is_red(control.getpixel((380, 500)))
+
+
 def render_request(tmp_path: Path, **overrides) -> dict:
     work = tmp_path / "work"
     work.mkdir(exist_ok=True)
@@ -399,6 +665,10 @@ def render_request(tmp_path: Path, **overrides) -> dict:
         "jpeg_quality_step": 10,
         "viewport_width": 1024,
         "viewport_height": 1366,
+        "memory_limit_bytes": 2 * 1024 * 1024 * 1024,
+        "max_image_pixels": 64_000_000,
+        "max_reported_blocked_urls": 10,
+        "max_reported_url_chars": 200,
         "chromium": CHROMIUM,
         "chromium_sandbox": True,
         "pdftoppm": PDFTOPPM,
@@ -413,7 +683,9 @@ def run_main(tmp_path: Path, monkeypatch, **overrides) -> dict:
     monkeypatch.setattr("sys.stdout", out)
     monkeypatch.setattr(thumbnail_render, "_BLOCKED", [])
     assert thumbnail_render.main() == 0
-    return json.loads(out.getvalue())
+    ready, answer = out.getvalue().split("\n", 1)
+    assert ready + "\n" == thumbnail_render.READY_LINE
+    return json.loads(answer)
 
 
 class TestRenderProgram:
@@ -426,6 +698,7 @@ class TestRenderProgram:
             "width": 1024,
             "height": 683,
             "blocked": [],
+            "blocked_count": 0,
         }
         assert decoded((tmp_path / "work" / "thumb").read_bytes()).size == (1024, 683)
 
@@ -555,7 +828,8 @@ def test_render_command_for_an_interpreter_and_a_compiled_binary(monkeypatch):
 
     assert subprocess_thumbnails.render_command("/py") == [
         "/py",
-        "-I",
+        "-P",
+        "-s",
         "-m",
         "volundr.thumbnail_render",
     ]
@@ -583,4 +857,34 @@ def test_the_compiled_binary_subcommand_runs_the_render_program(tmp_path, monkey
     monkeypatch.setattr(thumbnail_render, "_BLOCKED", [])
     result = CliRunner().invoke(platform, ["thumbnail-render"], input=request)
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)["ok"] is True
+    ready, answer = result.stdout.split("\n", 1)
+    assert ready == "ready"
+    assert json.loads(answer)["ok"] is True
+
+
+def test_the_compiled_binary_reaches_the_program_without_building_the_cli(tmp_path):
+    """LEX-3062 r1 (Opus M3): ``niuu platform thumbnail-render`` is spawned per render;
+    building the CLI first cost about 0.7 s of start-up, so it is dispatched before."""
+    import subprocess
+    import sys
+
+    png(tmp_path / "in")
+    child = (
+        "import atexit, sys\n"
+        "atexit.register(lambda: sys.stderr.write(f\"cli.app={'cli.app' in sys.modules}\"))\n"
+        "sys.argv = ['niuu', 'platform', 'thumbnail-render']\n"
+        "from niuu.__main__ import main\n"
+        "main()\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-P", "-c", child],
+        input=json.dumps(render_request(tmp_path)),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    ready, answer = result.stdout.split("\n", 1)
+    assert ready == "ready" and json.loads(answer)["ok"] is True
+    assert result.stderr.endswith("cli.app=False")

@@ -207,6 +207,15 @@ previewCache:
   # max_edge 1600. Example: {default_edge: 400, min_edge: 320, max_edge: 2048}
   edges: {}
 
+# Attachment thumbnails (LEX-3062): the default renderer's workspace (its HOME with
+# the font caches, and one directory per render, removed afterwards). The root
+# filesystem is read-only, so it lives on the /tmp scratch volume. Rendered into
+# config.yaml's notifications.attachments.thumbnails.kwargs.work_dir unless that is
+# set, or another renderer adapter is configured.
+notificationThumbnails:
+  # -- Writable directory for the thumbnail renderer (on the /tmp scratch volume)
+  workDir: /tmp/notification-thumbnails
+
 scratch:
   # -- Size limit for the /tmp emptyDir (the root filesystem is read-only). It holds
   # temporary files such as a resident workspace migration's archive and read-back
@@ -541,7 +550,8 @@ sleipnir:
 #     attachments: {enabled: true, fetch_timeout_seconds: 60}  # needs presented_files.enabled
 #     # Thumbnails of attachments (LEX-3062): PDF needs pdftoppm and HTML/Markdown a
 #     # Chromium in the image; without them those settle failed (counted on /health).
-#     # attachments: {thumbnails: {enabled: true, render_timeout_seconds: 1.0, chromium_path: ""}}
+#     # attachments: {thumbnails: {enabled: true, render_timeout_seconds: 1.0,
+#     #                             kwargs: {chromium_path: ""}}}  # work_dir: notificationThumbnails
 #     sinks:
 #       - name: ops-webhook
 #         label: Ops webhook

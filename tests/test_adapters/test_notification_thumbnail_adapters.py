@@ -27,11 +27,19 @@ from volundr.adapters.outbound.postgres_notifications import (
     INSERT_ATTACHMENT_SQL,
     MARK_THUMB_READY_SQL,
     MARK_THUMB_SETTLED_SQL,
+    RELEASE_THUMB_SQL,
     SELECT_THUMB_SQL,
+    SETTLE_ALL_PENDING_THUMBS_SQL,
     PostgresNotificationRepository,
     PostgresNotificationThumbnailRepository,
 )
-from volundr.config import NotificationThumbnailsConfig, Settings
+from volundr.config import (
+    DEFAULT_THUMBNAIL_RENDERER,
+    DEFAULT_THUMBNAIL_RENDERER_KWARGS,
+    NotificationThumbnailsConfig,
+    Settings,
+)
+from volundr.domain.notification_ports import AttachmentThumbnailRenderer
 from volundr.domain.notifications import (
     NotificationAttachmentState,
     NotificationQuery,
@@ -41,7 +49,11 @@ from volundr.domain.notifications import (
     ThumbnailOutcome,
     initial_thumb_state,
 )
-from volundr.notification_composition import create_notification_thumbnail_worker
+from volundr.notification_composition import (
+    NotificationThumbnails,
+    create_notification_thumbnail_worker,
+    create_thumbnail_renderer,
+)
 
 ROOT = Path(__file__).parents[2]
 UP = ROOT / "migrations" / "000100_forge_notification_attachment_thumbs.up.sql"
@@ -233,23 +245,71 @@ class TestThumbnailRepository:
         assert "thumb_state = 'ready'" in SELECT_THUMB_SQL
 
 
+class RecordingRenderer(AttachmentThumbnailRenderer):
+    """A renderer selected by class path, to prove the adapter is dynamic."""
+
+    def __init__(self, **kwargs) -> None:
+        self.kwargs = kwargs
+
+    async def render(self, kind, source):
+        raise NotImplementedError
+
+    def describe(self) -> dict[str, object]:
+        return {"recording": True}
+
+    async def warm_up(self) -> None:
+        return None
+
+
+class NotARenderer:
+    def __init__(self, **kwargs) -> None:
+        pass
+
+
+def _compose(settings: Settings):
+    return create_notification_thumbnail_worker(
+        settings,
+        MagicMock(),
+        notifications=MagicMock(),
+        pinned_path=AsyncMock(return_value=None),
+        broadcaster=None,
+    )
+
+
 class TestConfigAndComposition:
     def test_defaults_follow_the_design(self):
         config = Settings().notifications.attachments.thumbnails
         assert config.enabled is True
+        assert config.adapter == DEFAULT_THUMBNAIL_RENDERER
         assert config.render_timeout_seconds == 1.0
+        assert config.startup_timeout_seconds == 5.0
+        assert config.max_attempts == 2
         assert config.max_edge == 1024
         assert config.max_bytes == 512 * 1024
         assert (config.viewport_width, config.viewport_height) == (1024, 1366)
-        assert config.chromium_sandbox is True
+        assert config.kwargs == DEFAULT_THUMBNAIL_RENDERER_KWARGS
+        assert config.kwargs["chromium_sandbox"] is True
 
-    def test_the_lease_must_outlast_a_render(self):
-        with pytest.raises(ValidationError, match="lease_seconds"):
-            NotificationThumbnailsConfig(render_timeout_seconds=5, lease_seconds=5)
+    def test_the_lease_must_outlast_start_up_and_render(self):
+        # Opus L7: the lease covers one whole render, start-up included.
+        with pytest.raises(ValidationError, match="lease_seconds must exceed"):
+            NotificationThumbnailsConfig(
+                render_timeout_seconds=1, startup_timeout_seconds=5, lease_seconds=6
+            )
+        NotificationThumbnailsConfig(
+            render_timeout_seconds=1, startup_timeout_seconds=5, lease_seconds=6.5
+        )
 
     def test_the_lowest_quality_must_not_exceed_the_first(self):
         with pytest.raises(ValidationError, match="min_jpeg_quality"):
             NotificationThumbnailsConfig(jpeg_quality=50, min_jpeg_quality=60)
+
+    def test_kwargs_for_the_default_renderer_replace_its_defaults_one_by_one(self):
+        config = NotificationThumbnailsConfig(kwargs={"chromium_path": "/opt/chrome"})
+        assert config.kwargs["chromium_path"] == "/opt/chrome"
+        assert config.kwargs["work_dir"] == DEFAULT_THUMBNAIL_RENDERER_KWARGS["work_dir"]
+        other = NotificationThumbnailsConfig(adapter="x.Y", kwargs={"a": 1})
+        assert other.kwargs == {"a": 1}  # another adapter gets only its own kwargs
 
     def test_off_when_attachments_are_off_or_without_a_store(self):
         pinned = AsyncMock(return_value=None)
@@ -268,44 +328,120 @@ class TestConfigAndComposition:
 
     def test_rendering_off_keeps_the_repository_without_a_worker(self):
         off = Settings(notifications={"attachments": {"thumbnails": {"enabled": False}}})
-        built = create_notification_thumbnail_worker(
-            off,
-            MagicMock(),
-            notifications=MagicMock(),
-            pinned_path=AsyncMock(return_value=None),
-            broadcaster=None,
-        )
-        assert built is not None
-        repository, worker = built
-        assert isinstance(repository, PostgresNotificationThumbnailRepository)
-        assert worker is None
+        built = _compose(off)
+        assert isinstance(built, NotificationThumbnails)
+        assert isinstance(built.repository, PostgresNotificationThumbnailRepository)
+        assert built.worker is None
+        assert built.health() == {
+            "enabled": False,
+            "reason": "notifications.attachments.thumbnails.enabled is false",
+        }
 
     def test_builds_the_repository_and_worker_from_config(self, tmp_path):
         settings = Settings(
             notifications={
                 "attachments": {
                     "thumbnails": {
-                        "work_dir": str(tmp_path / "thumbs"),
+                        "kwargs": {"work_dir": str(tmp_path / "thumbs")},
                         "max_concurrent_renders": 3,
                         "render_timeout_seconds": 2.0,
+                        "startup_timeout_seconds": 3.0,
+                        "max_attempts": 4,
                     }
                 }
             }
         )
-        built = create_notification_thumbnail_worker(
-            settings,
-            MagicMock(),
-            notifications=MagicMock(),
-            pinned_path=AsyncMock(return_value=None),
-            broadcaster=None,
-        )
-        assert built is not None
-        repository, worker = built
-        assert isinstance(repository, PostgresNotificationThumbnailRepository)
+        built = _compose(settings)
+        assert built is not None and built.worker is not None
+        worker = built.worker
         assert worker._settings.max_concurrent_renders == 3
-        assert worker._settings.render_timeout_seconds == 2.0
+        assert worker._settings.render_budget_seconds == 5.0
+        assert worker._settings.max_attempts == 4
         assert (tmp_path / "thumbs" / "home").is_dir()
-        assert worker.health()["renderer"]["timeout_seconds"] == 2.0
+        health = built.health()
+        assert health["enabled"] is True
+        assert health["renderer"]["timeout_seconds"] == 2.0
+        assert health["renderer"]["startup_timeout_seconds"] == 3.0
+
+    def test_the_renderer_is_a_dynamic_adapter(self):
+        # Codex P2: adapter class path + kwargs, no code change to swap it.
+        settings = Settings(
+            notifications={
+                "attachments": {
+                    "thumbnails": {
+                        "adapter": f"{__name__}.RecordingRenderer",
+                        "kwargs": {"endpoint": "https://render.example"},
+                    }
+                }
+            }
+        )
+        built = _compose(settings)
+        renderer = built.worker._renderer
+        assert isinstance(renderer, RecordingRenderer)
+        assert renderer.kwargs == {
+            "timeout_seconds": 1.0,
+            "startup_timeout_seconds": 5.0,
+            "max_edge": 1024,
+            "max_bytes": 512 * 1024,
+            "viewport_width": 1024,
+            "viewport_height": 1366,
+            "jpeg_quality": 85,
+            "min_jpeg_quality": 40,
+            "jpeg_quality_step": 10,
+            "endpoint": "https://render.example",
+        }
+        assert create_thumbnail_renderer(settings.notifications.attachments.thumbnails)
+
+    def test_a_class_that_is_not_a_renderer_is_refused(self):
+        config = NotificationThumbnailsConfig(adapter=f"{__name__}.NotARenderer", kwargs={})
+        with pytest.raises(TypeError, match="not an AttachmentThumbnailRenderer"):
+            create_thumbnail_renderer(config)
+
+    def test_an_unwritable_workspace_starts_forge_without_thumbnails(self, tmp_path, caplog):
+        # Codex P1: Helm runs with a read-only root filesystem; start-up must not die.
+        blocker = tmp_path / "read-only"
+        blocker.write_text("")
+        settings = Settings(
+            notifications={
+                "attachments": {"thumbnails": {"kwargs": {"work_dir": str(blocker / "w")}}}
+            }
+        )
+        with caplog.at_level("ERROR"):
+            built = _compose(settings)
+        assert built is not None and built.worker is None
+        assert "thumbnails.kwargs.work_dir" in built.disabled_reason
+        health = built.health()
+        assert health["enabled"] is False and "cannot be created" in health["reason"]
+        errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert len(errors) == 1 and errors[0].startswith("Attachment thumbnails are off")
+
+    async def test_renders_left_pending_are_settled_none_when_rendering_is_off(self):
+        # Opus L8: nothing stays pending for ever on a Forge that renders nothing.
+        pool, _ = _pool()
+        pool.execute.return_value = "UPDATE 3"
+        repository = PostgresNotificationThumbnailRepository(pool, max_error_chars=200)
+        off = NotificationThumbnails(
+            repository, None, "notifications.attachments.thumbnails.enabled is false"
+        )
+        assert await off.settle_left_pending() == 3
+        sql, state, error = pool.execute.await_args.args
+        assert sql == SETTLE_ALL_PENDING_THUMBS_SQL and state == "none"
+        assert "thumbnails are off on this Forge" in error
+        assert "WHERE thumb_state = 'pending'" in SETTLE_ALL_PENDING_THUMBS_SQL
+        on = NotificationThumbnails(repository, MagicMock())
+        assert await on.settle_left_pending() == 0
+
+    async def test_release_for_retry_keeps_it_pending_without_a_lease(self):
+        pool, _ = _pool()
+        pool.execute.return_value = "UPDATE 1"
+        pending = _pending()
+        repository = PostgresNotificationThumbnailRepository(pool, max_error_chars=100)
+        assert await repository.release_for_retry(pending, error="took longer")
+        args = pool.execute.await_args.args
+        assert args == (RELEASE_THUMB_SQL, pending.notification_id, 1, 2, "took longer")
+        assert "thumb_lease_until = NULL" in RELEASE_THUMB_SQL
+        assert "thumb_state = 'pending'" in RELEASE_THUMB_SQL  # fenced, stays pending
+        assert "SET thumb_state" not in RELEASE_THUMB_SQL
 
 
 class TestMigration:

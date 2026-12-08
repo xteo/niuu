@@ -9,16 +9,24 @@ pinned bytes from the presented-file store, renders through
 :class:`AttachmentThumbnailRenderer` (out of process, under a hard deadline, with
 bounded concurrency) and settles the attachment ``ready``, ``failed`` or ``none``.
 
+Claims are sized to the free render slots: a render is claimed only when it can
+start at once, so its lease runs while it renders, never while it waits its turn.
+
 The notification is committed and announced before any of this runs, so a
-thumbnail can never delay or fail its notification. When a thumbnail is ready the
-notification is announced again (``session_notification``, same id), so live
-clients pick up ``thumb_url`` in place, as they do for a superseded item.
+thumbnail can never delay or fail its notification. When the last pending
+thumbnail of a notification settles and at least one is ready, the notification is
+announced again (``session_notification``, same id), so live clients pick up
+``thumb_url`` in place, as they do for a superseded item. While the notification's
+own image is still pending nothing is announced: the image worker announces it
+once the image settles, with the thumbnails stored by then.
 
 Failure is explicit: a refused, crashed or timed-out render settles ``failed`` with
 the reason; a thumbnail that cannot fit ``max_bytes`` settles ``none`` and is
-logged at error (a cap hit). Every outcome is counted on ``/health``. A defect (an
-unexpected exception) leaves the claim in place; it is logged, counted and retried
-after its lease.
+logged at error (a cap hit). A timed-out render is tried again while it has
+attempts left (``max_attempts``). A defect (an unexpected exception) leaves the
+claim in place; it is logged, counted and retried after its lease, and a render
+claimed for the ``max_attempts + 1``-th time settles ``failed``
+(``attempts_exhausted``). Every outcome is counted on ``/health``.
 """
 
 from __future__ import annotations
@@ -39,6 +47,8 @@ from volundr.domain.notification_ports import (
     NotificationThumbnailScheduler,
 )
 from volundr.domain.notifications import (
+    NotificationImageState,
+    NotificationThumbState,
     PendingAttachmentThumb,
     ThumbnailOutcome,
     ThumbnailRenderError,
@@ -55,16 +65,23 @@ PinnedPath = Callable[[str], Awaitable[Path | None]]
 @dataclass(frozen=True)
 class ThumbnailWorkerSettings:
     poll_interval_seconds: float
-    batch_size: int
     lease_seconds: float
-    render_timeout_seconds: float
+    #: The longest one claim can take to render: the renderer's start-up allowance
+    #: plus its render deadline. A lease must outlast it.
+    render_budget_seconds: float
     max_concurrent_renders: int
+    max_attempts: int
 
     def __post_init__(self) -> None:
-        if self.render_timeout_seconds >= self.lease_seconds:
-            raise ValueError("render_timeout_seconds must be shorter than lease_seconds")
-        if self.batch_size < 1 or self.max_concurrent_renders < 1:
-            raise ValueError("batch_size and max_concurrent_renders must be at least 1")
+        if self.render_budget_seconds >= self.lease_seconds:
+            raise ValueError(
+                "lease_seconds must exceed a render's whole budget "
+                "(startup_timeout_seconds + render_timeout_seconds)"
+            )
+        if self.max_concurrent_renders < 1 or self.max_attempts < 1:
+            raise ValueError("max_concurrent_renders and max_attempts must be at least 1")
+        if self.poll_interval_seconds <= 0:
+            raise ValueError("poll_interval_seconds must be positive")
 
 
 @dataclass
@@ -75,10 +92,13 @@ class ThumbnailWorkerStats:
     rendered: int = 0
     failed: int = 0
     timed_out: int = 0
+    retried: int = 0
+    attempts_exhausted: int = 0
     none: int = 0
     too_large: int = 0
     unavailable: int = 0
     missing_bytes: int = 0
+    announced: int = 0
     loop_errors: int = 0
 
 
@@ -115,7 +135,7 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
 
     def health(self) -> dict[str, object]:
         """The counters plus what the renderer can render with."""
-        return {**self.stats.__dict__, "renderer": self._renderer.describe()}
+        return {"enabled": True, **self.stats.__dict__, "renderer": self._renderer.describe()}
 
     def wake(self) -> None:
         self._woken.set()
@@ -126,24 +146,25 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
         self._stopping = asyncio.Event()
         self._task = asyncio.create_task(self._loop(), name="notification-thumbnail-worker")
         logger.info(
-            "Notification thumbnail worker started (batch=%d, concurrency=%d, timeout=%gs)",
-            self._settings.batch_size,
+            "Notification thumbnail worker started (concurrency=%d, budget=%gs, attempts=%d)",
             self._settings.max_concurrent_renders,
-            self._settings.render_timeout_seconds,
+            self._settings.render_budget_seconds,
+            self._settings.max_attempts,
         )
 
     async def stop(self) -> None:
-        """Stop polling; in-flight renders get ``render_timeout_seconds`` to finish.
+        """Stop claiming; the renders in flight finish and settle.
 
-        A render still in flight after that is cancelled (its process killed) and its
-        attachment re-claimed after the lease expires.
+        Every render ends within its budget, which is shorter than the lease, so the
+        wait is bounded by ``lease_seconds``; a render still running after that (a
+        stuck settle) is cancelled and re-claimed when its lease expires.
         """
         task = self._task
         if task is None:
             return
         self._stopping.set()
         self._woken.set()
-        done, _ = await asyncio.wait({task}, timeout=self._settings.render_timeout_seconds)
+        done, _ = await asyncio.wait({task}, timeout=self._settings.lease_seconds)
         if not done:
             task.cancel()
         with suppress(asyncio.CancelledError):
@@ -168,57 +189,93 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
         while not self._stopping.is_set():
             self._woken.clear()
             try:
-                claimed = await self.run_once()
+                await self.run_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 self.stats.loop_errors += 1
                 logger.exception("Notification thumbnail poll failed")
-                claimed = 0
-            if claimed >= self._settings.batch_size:
-                continue  # A full batch: more renders are probably pending right now.
+            if self._stopping.is_set():
+                return
             with suppress(TimeoutError):
                 await asyncio.wait_for(
                     self._woken.wait(), timeout=self._settings.poll_interval_seconds
                 )
 
     async def run_once(self) -> int:
-        """Claim one batch of pending renders and settle it; returns how many were claimed."""
-        batch = await self._thumbnails.claim_pending(
-            limit=self._settings.batch_size, lease_seconds=self._settings.lease_seconds
-        )
-        if not batch:
-            return 0
-        self.stats.claimed += len(batch)
-        slots = asyncio.Semaphore(self._settings.max_concurrent_renders)
-        ready = await asyncio.gather(*(self._process(pending, slots) for pending in batch))
-        # One announcement per notification that gained a thumbnail in this batch.
-        for notification_id in dict.fromkeys(
-            pending.notification_id for pending, done in zip(batch, ready, strict=True) if done
-        ):
-            await self._announce(notification_id)
-        return len(batch)
+        """Render pending thumbnails until none is left to claim; returns how many
+        were claimed.
 
-    async def _process(self, pending: PendingAttachmentThumb, slots: asyncio.Semaphore) -> bool:
-        """Render and settle one claim; returns whether it settled ``ready``."""
+        Only as many renders are claimed as there are free slots, so each lease
+        starts when its render does. A slot that frees is refilled at once.
+        """
+        claimed = 0
+        in_flight: set[asyncio.Task[None]] = set()
+        drained = False
         try:
-            async with slots:
-                return await self._render(pending)
+            while True:
+                free = self._settings.max_concurrent_renders - len(in_flight)
+                if free > 0 and not drained and not self._stopping.is_set():
+                    batch = await self._thumbnails.claim_pending(
+                        limit=free, lease_seconds=self._settings.lease_seconds
+                    )
+                    drained = len(batch) < free
+                    claimed += len(batch)
+                    self.stats.claimed += len(batch)
+                    in_flight.update(asyncio.create_task(self._process(p)) for p in batch)
+                if not in_flight:
+                    return claimed
+                _, in_flight = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            for task in in_flight:
+                task.cancel()
+            await asyncio.gather(*in_flight, return_exceptions=True)
+            raise
+        except BaseException:
+            # A failed claim: the renders already running still finish and settle.
+            await asyncio.gather(*in_flight, return_exceptions=True)
+            raise
+
+    async def _process(self, pending: PendingAttachmentThumb) -> None:
+        """Render and settle one claim, then announce its notification if it is done."""
+        try:
+            if pending.attempts > self._settings.max_attempts:
+                settled = await self._give_up(pending)
+            else:
+                settled = await self._render(pending)
+            if settled:
+                await self._announce(pending.notification_id)
         except asyncio.CancelledError:
             raise
         except Exception:
-            # A defect in one render must not stall the batch; the claim stays and is
-            # retried after its lease.
+            # A defect in one render must not stall the others; the claim stays and
+            # is retried after its lease (until max_attempts).
             self.stats.loop_errors += 1
             logger.exception(
-                "Thumbnail of attachment %d of notification %s failed unexpectedly; "
-                "retried after its lease",
+                "Thumbnail of attachment %d of notification %s failed unexpectedly on "
+                "attempt %d of %d; retried after its lease",
                 pending.index,
                 pending.notification_id,
+                pending.attempts,
+                self._settings.max_attempts,
             )
-            return False
+
+    async def _give_up(self, pending: PendingAttachmentThumb) -> bool:
+        self.stats.attempts_exhausted += 1
+        return await self._settle(
+            pending,
+            ThumbnailRenderError(
+                f"no thumbnail after {pending.attempts - 1} attempts "
+                f"(notifications.attachments.thumbnails.max_attempts="
+                f"{self._settings.max_attempts}); see the Forge log",
+                outcome=ThumbnailOutcome.FAILED,
+                reason_code="attempts_exhausted",
+            ),
+        )
 
     async def _render(self, pending: PendingAttachmentThumb) -> bool:
+        """Render one claim; returns whether it settled (a retry or a fenced-out
+        claim did not)."""
         source = await self._pinned_path(pending.sha256)
         if source is None:
             self.stats.missing_bytes += 1
@@ -229,7 +286,7 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
                 pending.notification_id,
                 pending.sha256,
             )
-            await self._settle(
+            return await self._settle(
                 pending,
                 ThumbnailRenderError(
                     "the attachment's bytes are no longer on this Forge",
@@ -237,12 +294,12 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
                     reason_code="missing_bytes",
                 ),
             )
-            return False
         try:
             thumb = await self._renderer.render(pending.kind, source)
         except ThumbnailRenderError as exc:
-            await self._settle(pending, exc)
-            return False
+            if exc.reason_code == "timed_out" and pending.attempts < self._settings.max_attempts:
+                return await self._retry(pending, exc)
+            return await self._settle(pending, exc)
         settled = await self._thumbnails.mark_ready(pending, thumb)
         if settled:
             self.stats.rendered += 1
@@ -258,10 +315,27 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
             )
         return settled
 
-    async def _settle(self, pending: PendingAttachmentThumb, exc: ThumbnailRenderError) -> None:
+    async def _retry(self, pending: PendingAttachmentThumb, exc: ThumbnailRenderError) -> bool:
+        """A timed-out render with attempts left: release it to be claimed again now."""
+        self.stats.timed_out += 1
+        if await self._thumbnails.release_for_retry(pending, error=str(exc)):
+            self.stats.retried += 1
+            logger.warning(
+                "Thumbnail of attachment %d of notification %s timed out on attempt %d of "
+                "%d; trying again: %s",
+                pending.index,
+                pending.notification_id,
+                pending.attempts,
+                self._settings.max_attempts,
+                exc,
+            )
+            self.wake()
+        return False
+
+    async def _settle(self, pending: PendingAttachmentThumb, exc: ThumbnailRenderError) -> bool:
         settled = await self._thumbnails.mark_settled(pending, outcome=exc.outcome, error=str(exc))
         if not settled:
-            return
+            return False
         if exc.outcome is ThumbnailOutcome.NONE:
             self.stats.none += 1
         else:
@@ -284,12 +358,29 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
             exc.reason_code,
             exc,
         )
+        return True
 
     async def _announce(self, notification_id: UUID) -> None:
-        """Announce the notification again now that it carries a thumbnail."""
+        """Announce the notification again once its thumbnails are all settled and at
+        least one is ready.
+
+        Nothing is announced while another of its thumbnails is pending (the last
+        one announces) or while its image is pending (the image worker announces it
+        once the image settles, and reads the thumbnails stored by then).
+        """
         if self._broadcaster is None:
             return
         notification = await self._notifications.get(notification_id)
         if notification is None:
             return
+        if notification.image is not None and (
+            notification.image.state is NotificationImageState.PENDING
+        ):
+            return
+        attachments = notification.attachments
+        if any(a.thumb_state is NotificationThumbState.PENDING for a in attachments):
+            return
+        if not any(a.thumb_ready for a in attachments):
+            return
         await self._broadcaster.publish(notification_event(notification, self._instance_fields))
+        self.stats.announced += 1

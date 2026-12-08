@@ -198,7 +198,6 @@ from volundr.domain.services.event_ingestion import EventIngestionService
 from volundr.domain.services.mount_strategies import SecretMountStrategyRegistry
 from volundr.domain.services.notification_attachments import NotificationAttachmentSweeper
 from volundr.domain.services.notification_images import NotificationImageWorker
-from volundr.domain.services.notification_thumbnails import NotificationThumbnailWorker
 from volundr.domain.services.notifications import NotificationService, engine_resolver_for
 from volundr.domain.services.resident_runtime import (
     ResidentRuntimeNotFoundError,
@@ -215,6 +214,7 @@ from volundr.infrastructure.database import database_pool
 from volundr.integration_definitions import load_integration_definition_configs
 from volundr.notification_composition import (
     NotificationDelivery,
+    NotificationThumbnails,
     create_notification_attachment_resolver,
     create_notification_delivery,
     create_notification_image_worker,
@@ -299,9 +299,9 @@ def _create_notification_service(
     guild_instance: GuildInstance | None = None,
     presented_file_store: PresentedFileStore | None = None,
     presented_file_quota: PresentedFileQuota | None = None,
-) -> tuple[NotificationService, NotificationImageWorker, NotificationThumbnailWorker | None] | None:
+) -> tuple[NotificationService, NotificationImageWorker, NotificationThumbnails | None] | None:
     """Compose the notification feed, rules, outbox, image worker and attachment
-    thumbnail worker (``notifications.enabled``)."""
+    thumbnails (``notifications.enabled``)."""
     config = settings.notifications
     if not config.enabled:
         logger.info("Forge notifications disabled (notifications.enabled=false)")
@@ -341,7 +341,6 @@ def _create_notification_service(
         broadcaster=broadcaster,
         guild_instance=guild_instance,
     )
-    thumbnail_repository, thumbnail_worker = thumbnails or (None, None)
     service = NotificationService(
         repository,
         PostgresNotificationRuleRepository(pool),
@@ -373,10 +372,10 @@ def _create_notification_service(
         question_host=resolve_host(settings),
         attachments_enabled=config.attachments.enabled,
         attachments=attachment_resolver,
-        thumbnails=thumbnail_repository,
-        thumbnail_scheduler=thumbnail_worker,
+        thumbnails=thumbnails.repository if thumbnails else None,
+        thumbnail_scheduler=thumbnails.worker if thumbnails else None,
     )
-    return service, image_worker, thumbnail_worker
+    return service, image_worker, thumbnails
 
 
 def _create_notification_delivery(
@@ -1194,8 +1193,11 @@ def create_app(
                 presented_file_store=presented_file_store,
                 presented_file_quota=presented_file_quota,
             )
-            notification_service, notification_image_worker, notification_thumbnail_worker = (
+            notification_service, notification_image_worker, notification_thumbnails = (
                 notification_feed or (None, None, None)
+            )
+            notification_thumbnail_worker = (
+                notification_thumbnails.worker if notification_thumbnails else None
             )
             app.state.notification_service = notification_service
             resident_notification_relay = _create_resident_notification_relay(
@@ -1206,6 +1208,7 @@ def create_app(
             )
             app.state.resident_notification_relay = resident_notification_relay
             app.state.notification_image_worker = notification_image_worker
+            app.state.notification_thumbnails = notification_thumbnails
             app.state.notification_thumbnail_worker = notification_thumbnail_worker
             attachment_sweeper: NotificationAttachmentSweeper | None = None
             if notification_service is not None and notification_service.attachment_resolver:
@@ -2122,6 +2125,8 @@ def create_app(
                 await notification_image_worker.start()
             if notification_thumbnail_worker is not None:
                 await notification_thumbnail_worker.start()
+            elif notification_thumbnails is not None:
+                await notification_thumbnails.settle_left_pending()
             if attachment_sweeper is not None:
                 await attachment_sweeper.start()
             artifact_hold: ArtifactHold | None = None
@@ -2254,10 +2259,11 @@ def create_app(
         if resolver is not None:
             # Refusals, missing files and what the sweep freed (LEX-3057).
             health["notification_attachments"] = asdict(resolver.stats)
-        thumbnail_worker = getattr(app.state, "notification_thumbnail_worker", None)
-        if thumbnail_worker is not None:
-            # rendered / failed / timed_out / none / too_large … and the tools found.
-            health["notification_thumbnails"] = thumbnail_worker.health()
+        thumbnails = getattr(app.state, "notification_thumbnails", None)
+        if thumbnails is not None:
+            # rendered / failed / timed_out / none / too_large … and the tools found,
+            # or {"enabled": false, "reason": …} when rendering is off.
+            health["notification_thumbnails"] = thumbnails.health()
         return health
 
     return app

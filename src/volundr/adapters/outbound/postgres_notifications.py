@@ -1058,6 +1058,14 @@ MARK_THUMB_SETTLED_SQL = f"""UPDATE forge_notification_attachments
 SET thumb_state = $4, thumb_error = $5, thumb_lease_until = NULL, thumb_updated_at = now()
 {_THUMB_SETTLE_GUARD}"""
 
+RELEASE_THUMB_SQL = f"""UPDATE forge_notification_attachments
+SET thumb_error = $4, thumb_lease_until = NULL, thumb_updated_at = now()
+{_THUMB_SETTLE_GUARD}"""
+
+SETTLE_ALL_PENDING_THUMBS_SQL = """UPDATE forge_notification_attachments
+SET thumb_state = $1, thumb_error = $2, thumb_lease_until = NULL, thumb_updated_at = now()
+WHERE thumb_state = 'pending'"""
+
 SELECT_THUMB_SQL = """SELECT thumb_mime, thumb_sha256, thumb FROM forge_notification_attachments
 WHERE notification_id = $1 AND idx = $2 AND thumb_state = 'ready'"""
 
@@ -1120,6 +1128,22 @@ class PostgresNotificationThumbnailRepository(NotificationThumbnailRepository):
             scrub_text(error[: self._max_error_chars]),
         )
         return result == "UPDATE 1"
+
+    async def release_for_retry(self, pending: PendingAttachmentThumb, *, error: str) -> bool:
+        result = await self._pool.execute(
+            RELEASE_THUMB_SQL,
+            pending.notification_id,
+            pending.index,
+            pending.attempts,
+            scrub_text(error[: self._max_error_chars]),
+        )
+        return result == "UPDATE 1"
+
+    async def settle_all_pending(self, *, outcome: ThumbnailOutcome, error: str) -> int:
+        result = await self._pool.execute(
+            SETTLE_ALL_PENDING_THUMBS_SQL, outcome.value, scrub_text(error[: self._max_error_chars])
+        )
+        return int(result.rsplit(" ", 1)[-1])
 
     async def get_thumb(self, notification_id: UUID, index: int) -> AttachmentThumbContent | None:
         row = await self._pool.fetchrow(SELECT_THUMB_SQL, notification_id, index)

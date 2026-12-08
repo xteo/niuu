@@ -1,13 +1,21 @@
 """The thumbnail render program (LEX-3062, rich notifications S6; design §4 and §12).
 
-Run as ``python -I -m volundr.thumbnail_render`` by
+Run as ``python -P -s -m volundr.thumbnail_render`` by
 :class:`volundr.adapters.outbound.subprocess_thumbnails.SubprocessThumbnailRenderer`,
 one process per render, in its own process group under a hard deadline: the parent
 kills the whole group (this program, Chromium, pdftoppm) when the deadline passes.
-It reads one JSON request on stdin and writes one JSON answer on stdout; the
-thumbnail bytes go to ``<work_dir>/thumb``. It imports only the standard library,
-Pillow and markdown-it so it starts fast; it is deliberately not part of the
-adapter package (whose imports are heavy).
+Once its imports are loaded it writes :data:`READY_LINE` (the start-up deadline ends
+there and the render deadline starts), then reads one JSON request on stdin and
+writes one JSON answer on stdout; the thumbnail bytes go to ``<work_dir>/thumb``. It
+imports only the standard library, Pillow, pillow-heif and markdown-it so it starts
+fast; it is deliberately not part of the adapter package (whose imports are heavy).
+
+Image and PDF renders run under ``RLIMIT_AS`` (``memory_limit_bytes``) and
+``RLIMIT_FSIZE`` (the largest page image ``max_edge`` allows), Pillow opens only the
+image formats attachments may be, and an image over ``max_image_pixels`` is refused
+as a decompression bomb. Chromium is not limited this way (it reserves far more
+address space than it uses); its own sandbox, the throwaway profile and the refused
+network confine it.
 
 Kinds:
 
@@ -33,14 +41,21 @@ import fcntl
 import io
 import json
 import os
+import resource
 import signal
 import subprocess
 import sys
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pillow_heif
 from PIL import Image, ImageOps
+
+from volundr.thumbnail_markdown import markdown_document
+
+pillow_heif.register_heif_opener()
 
 #: The URL the document is served at inside Chromium. ``.invalid`` never resolves,
 #: and the request is answered from the attachment's bytes before any lookup.
@@ -50,7 +65,14 @@ DOCUMENT_URL = "https://attachment.invalid/document"
 OUTCOME_FAILED = "failed"
 OUTCOME_NONE = "none"
 
-#: Requests the page made that were refused, reported to the parent as ``blocked``.
+#: What the program writes once it has loaded, before it reads the request.
+READY_LINE = "ready\n"
+
+#: The image formats an ``image`` attachment may be (niuu.domain.attachment_sniff).
+IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP", "HEIF")
+
+#: Requests the page made that were refused, reported to the parent as ``blocked``
+#: (the first ``max_reported_blocked_urls``) and ``blocked_count`` (all of them).
 _BLOCKED: list[str] = []
 
 
@@ -75,6 +97,10 @@ class RenderRequest:
     jpeg_quality_step: int
     viewport_width: int
     viewport_height: int
+    memory_limit_bytes: int
+    max_image_pixels: int
+    max_reported_blocked_urls: int
+    max_reported_url_chars: int
     chromium: str
     chromium_sandbox: bool
     pdftoppm: str
@@ -92,6 +118,10 @@ class RenderRequest:
             jpeg_quality_step=int(data["jpeg_quality_step"]),
             viewport_width=int(data["viewport_width"]),
             viewport_height=int(data["viewport_height"]),
+            memory_limit_bytes=int(data["memory_limit_bytes"]),
+            max_image_pixels=int(data["max_image_pixels"]),
+            max_reported_blocked_urls=int(data["max_reported_blocked_urls"]),
+            max_reported_url_chars=int(data["max_reported_url_chars"]),
             chromium=str(data.get("chromium") or ""),
             chromium_sandbox=bool(data["chromium_sandbox"]),
             pdftoppm=str(data.get("pdftoppm") or ""),
@@ -131,39 +161,64 @@ def fit(image: Image.Image, request: RenderRequest) -> Encoded:
         background.paste(rgba, mask=rgba.getchannel("A"))
         image = background
     rgb = image.convert("RGB")
-    quality = request.jpeg_quality
-    smallest = 0
-    while quality >= request.min_jpeg_quality:
+    tried = jpeg_qualities(request)
+    size = 0
+    for quality in tried:
         buffer = io.BytesIO()
         rgb.save(buffer, format="JPEG", quality=quality, optimize=True, progressive=True)
-        smallest = buffer.tell()
-        if smallest <= request.max_bytes:
+        size = buffer.tell()
+        if size <= request.max_bytes:
             return Encoded("image/jpeg", width, height, buffer.getvalue())
-        quality -= request.jpeg_quality_step
     raise RenderError(
-        f"the thumbnail is {smallest} bytes at JPEG quality {request.min_jpeg_quality}, over "
-        f"notifications.attachments.thumbnails.max_bytes={request.max_bytes}; raise max_bytes "
-        "or lower min_jpeg_quality",
+        f"the thumbnail is {size} bytes at JPEG quality {tried[-1]} (tried "
+        f"{', '.join(map(str, tried))}), over notifications.attachments.thumbnails."
+        f"max_bytes={request.max_bytes}; raise max_bytes or lower min_jpeg_quality",
         outcome=OUTCOME_NONE,
         code="too_large",
     )
+
+
+def jpeg_qualities(request: RenderRequest) -> list[int]:
+    """The JPEG qualities tried, best first: down from ``jpeg_quality`` by the step,
+    always ending at ``min_jpeg_quality`` even when the step does not land on it."""
+    qualities = list(
+        range(request.jpeg_quality, request.min_jpeg_quality - 1, -request.jpeg_quality_step)
+    )
+    if qualities[-1] != request.min_jpeg_quality:
+        qualities.append(request.min_jpeg_quality)
+    return qualities
 
 
 # -- kinds --------------------------------------------------------------------------
 
 
 def render_image(request: RenderRequest) -> Encoded:
-    import pillow_heif  # Imported here: only image renders pay for it.
-
-    pillow_heif.register_heif_opener()
+    default_pixels = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = request.max_image_pixels
     try:
-        with Image.open(request.input) as image:
-            image.seek(0)
-            image.load()
-            return fit(image, request)
+        return _decode_and_fit(request)
+    finally:
+        Image.MAX_IMAGE_PIXELS = default_pixels
+
+
+def _decode_and_fit(request: RenderRequest) -> Encoded:
+    try:
+        with warnings.catch_warnings():
+            # Over MAX_IMAGE_PIXELS Pillow only warns (it raises at twice that).
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(request.input, formats=IMAGE_FORMATS) as image:
+                image.seek(0)
+                image.load()
+                return fit(image, request)
     except RenderError:
         raise
-    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+    except (Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
+        raise RenderError(
+            f"the image is too large to decode ({exc}); the limit is "
+            f"notifications.attachments.thumbnails.max_image_pixels={request.max_image_pixels}",
+            code="too_many_pixels",
+        ) from exc
+    except (OSError, ValueError, MemoryError) as exc:
         raise RenderError(f"the image could not be decoded: {exc}") from exc
 
 
@@ -171,7 +226,7 @@ def render_pdf(request: RenderRequest) -> Encoded:
     if not request.pdftoppm:
         raise RenderError(
             "no pdftoppm for PDF thumbnails (install poppler-utils or set "
-            "notifications.attachments.thumbnails.pdftoppm_path)",
+            "notifications.attachments.thumbnails.kwargs.pdftoppm_path)",
             code="unavailable",
         )
     prefix = request.work_dir / "page"
@@ -207,8 +262,6 @@ def render_pdf(request: RenderRequest) -> Encoded:
 
 
 def render_markdown(request: RenderRequest) -> Encoded:
-    from volundr.thumbnail_markdown import markdown_document
-
     try:
         text = request.input.read_bytes().decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -343,7 +396,8 @@ def screenshot_html(request: RenderRequest, document: bytes) -> Encoded:
     if not request.chromium:
         raise RenderError(
             "no Chromium for HTML and Markdown thumbnails (install Playwright's "
-            "chromium-headless-shell or set notifications.attachments.thumbnails.chromium_path)",
+            "chromium-headless-shell or set "
+            "notifications.attachments.thumbnails.kwargs.chromium_path)",
             code="unavailable",
         )
     profile = request.work_dir / "chromium-profile"
@@ -468,8 +522,35 @@ def render(request: RenderRequest) -> Encoded:
     return renderer(request)
 
 
+def limit_resources(request: RenderRequest) -> None:
+    """Bound what an image or PDF render (and the pdftoppm it starts) may use."""
+    if request.kind not in ("image", "pdf"):
+        return
+    resource.setrlimit(resource.RLIMIT_AS, (request.memory_limit_bytes, request.memory_limit_bytes))
+    # The largest file a render writes is pdftoppm's page: at most max_edge squared
+    # pixels of 8-bit RGB(A), plus the encoded thumbnail.
+    largest = 4 * request.max_edge * request.max_edge + request.max_bytes
+    resource.setrlimit(resource.RLIMIT_FSIZE, (largest, largest))
+
+
+def _blocked_report(request: RenderRequest) -> dict[str, Any]:
+    """The refused requests, bounded: the first ``max_reported_blocked_urls``, each cut
+    to ``max_reported_url_chars`` (marked), and how many there were in all."""
+    limit = request.max_reported_url_chars
+    return {
+        "blocked": [
+            url if len(url) <= limit else f"{url[:limit]}…[{len(url) - limit} more chars]"
+            for url in _BLOCKED[: request.max_reported_blocked_urls]
+        ],
+        "blocked_count": len(_BLOCKED),
+    }
+
+
 def main() -> int:
+    sys.stdout.write(READY_LINE)
+    sys.stdout.flush()
     request = RenderRequest.from_json(json.loads(sys.stdin.read()))
+    limit_resources(request)
     try:
         encoded = render(request)
     except RenderError as exc:
@@ -478,7 +559,7 @@ def main() -> int:
             "outcome": exc.outcome,
             "code": exc.code,
             "reason": str(exc),
-            "blocked": _BLOCKED,
+            **_blocked_report(request),
         }
     else:
         (request.work_dir / "thumb").write_bytes(encoded.content)
@@ -487,7 +568,7 @@ def main() -> int:
             "mime": encoded.mime,
             "width": encoded.width,
             "height": encoded.height,
-            "blocked": _BLOCKED,
+            **_blocked_report(request),
         }
     sys.stdout.write(json.dumps(answer))
     sys.stdout.flush()

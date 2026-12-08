@@ -1742,52 +1742,118 @@ class NotificationImagesConfig(BaseModel):
         return self
 
 
+#: The renderer Forge uses unless ``notifications.attachments.thumbnails.adapter`` names
+#: another ``AttachmentThumbnailRenderer``.
+DEFAULT_THUMBNAIL_RENDERER = (
+    "volundr.adapters.outbound.subprocess_thumbnails.SubprocessThumbnailRenderer"
+)
+
+#: The default renderer's own kwargs; keys set in ``kwargs`` replace these one by one.
+DEFAULT_THUMBNAIL_RENDERER_KWARGS: dict[str, Any] = {
+    # Its HOME (font caches) and a fresh subdirectory per render (Chromium profile,
+    # output), removed afterwards. Must be writable: the Helm chart puts it on /tmp.
+    "work_dir": "~/.niuu/notification-thumbnails",
+    # Deadline for the one warm-up render at start, which builds the font caches
+    # (the first build takes over a second).
+    "warm_up_timeout_seconds": 30.0,
+    # Chromium for HTML and Markdown. Empty: the newest Playwright
+    # chromium-headless-shell under ~/.cache/ms-playwright, else a system Chromium;
+    # none found -> those thumbnails settle failed with the remedy. A path that does
+    # not exist is fatal at start.
+    "chromium_path": "",
+    # Keep Chromium's own sandbox; off only where it cannot start.
+    "chromium_sandbox": True,
+    # pdftoppm (poppler-utils) for PDF. Empty: the one on PATH.
+    "pdftoppm_path": "",
+    # RLIMIT_AS of an image or PDF render (Pillow and pdftoppm): a 64 Mpx RGBA image
+    # and its scaled copy, with room for the interpreter.
+    "memory_limit_bytes": 2 * 1024 * 1024 * 1024,
+    # The most pixels decoded for one image: a 48 Mpx phone photo fits; more is
+    # refused as a decompression bomb (failed, too_many_pixels).
+    "max_image_pixels": 64_000_000,
+    # Refused page requests listed in the log per render (all are counted), each
+    # cut to max_reported_url_chars (marked).
+    "max_reported_blocked_urls": 10,
+    "max_reported_url_chars": 200,
+}
+
+
 class NotificationThumbnailsConfig(BaseModel):
     """Attachment thumbnails (posters) rendered at send time (LEX-3062, design §4).
 
     After a notification is recorded, a background worker renders a thumbnail for
     each image, PDF, HTML or Markdown attachment (other kinds get none: the app draws
     a type glyph), stores it next to the attachment and serves it at
-    ``/notifications/{id}/attachments/{i}/thumb``. The send never waits for it. Each
-    render runs in its own process group under a hard deadline and is killed when
-    the deadline passes; HTML and Markdown render in headless Chromium with
-    JavaScript off and every request but the document refused.
+    ``/notifications/{id}/attachments/{i}/thumb``. The send never waits for it.
+
+    The renderer is a dynamic adapter (``adapter`` + ``kwargs``). It is given the
+    fields below that shape a thumbnail (``timeout_seconds`` = render_timeout_seconds,
+    ``startup_timeout_seconds``, ``max_edge``, ``max_bytes``, the JPEG qualities and
+    the viewport) plus ``kwargs``. The default renders each thumbnail in its own
+    process group and kills it when a deadline passes; HTML and Markdown render in
+    headless Chromium with JavaScript off and every request but the document refused.
     """
 
     enabled: bool = Field(
         default=True,
         description=(
             "Render attachment thumbnails. Off: new attachments are recorded with "
-            "thumb_state none (thumb_url null, …/thumb 404); thumbnails already rendered "
-            "stay served."
+            "thumb_state none (thumb_url null, …/thumb 404), renders left pending are "
+            "settled none at start, and thumbnails already rendered stay served."
+        ),
+    )
+    adapter: str = Field(
+        default=DEFAULT_THUMBNAIL_RENDERER,
+        description="Fully-qualified AttachmentThumbnailRenderer class path.",
+    )
+    kwargs: dict[str, Any] = Field(
+        default_factory=lambda: dict(DEFAULT_THUMBNAIL_RENDERER_KWARGS),
+        description=(
+            "The renderer's own constructor kwargs. For the default renderer, keys set "
+            "here replace its defaults one by one (work_dir, warm_up_timeout_seconds, "
+            "chromium_path, chromium_sandbox, pdftoppm_path, memory_limit_bytes, "
+            "max_image_pixels, max_reported_blocked_urls, max_reported_url_chars)."
         ),
     )
     render_timeout_seconds: float = Field(
         default=1.0,
         gt=0,
         description=(
-            "Hard deadline for one render, process start included (design §4: about a "
-            "second keeps posters current with the notification). Past it the render's "
-            "processes are killed and the thumbnail settles failed (counted as timed_out)."
+            "Hard deadline for one render, counted from the request once the renderer "
+            "has started (design §4: about a second keeps posters current with the "
+            "notification). Past it the render's processes are killed; the thumbnail is "
+            "tried again while attempts are left, else settles failed (timed_out)."
         ),
     )
-    warm_up_timeout_seconds: float = Field(
-        default=30.0,
+    startup_timeout_seconds: float = Field(
+        default=5.0,
         gt=0,
         description=(
-            "Deadline for the one warm-up render at start, which builds the renderer's "
-            "font caches (the first build takes over a second)."
+            "Hard deadline for the renderer process to load before a render (the "
+            "interpreter and imports; in a compiled binary also unpacking and the CLI), "
+            "kept out of render_timeout_seconds. Past it the process is killed and the "
+            "render counts as timed out."
+        ),
+    )
+    max_attempts: int = Field(
+        default=2,
+        ge=1,
+        description=(
+            "Claims of one render before it settles failed: a timed-out render is tried "
+            "again at once while attempts are left; one that hits an unexpected error is "
+            "re-claimed after its lease; claimed once more than this, it settles failed "
+            "(attempts_exhausted, counted)."
         ),
     )
     max_concurrent_renders: int = Field(
         default=2,
         ge=1,
         description=(
-            "Renders at once. Each HTML or Markdown render is a Chromium; bounded so a "
-            "burst of attachments cannot take over the host's CPUs."
+            "Renders at once, and so renders claimed at once (a render is claimed only "
+            "when a slot is free). Each HTML or Markdown render is a Chromium; bounded so "
+            "a burst of attachments cannot take over the host's CPUs."
         ),
     )
-    batch_size: int = Field(default=8, ge=1, description="Pending thumbnails claimed per poll.")
     poll_interval_seconds: float = Field(
         default=30.0,
         gt=0,
@@ -1801,7 +1867,8 @@ class NotificationThumbnailsConfig(BaseModel):
         gt=0,
         description=(
             "How long a claimed render is held before another worker may take it over "
-            "(after a crash). Must exceed render_timeout_seconds."
+            "(after a crash). Must exceed startup_timeout_seconds + "
+            "render_timeout_seconds, the longest one render can take."
         ),
     )
     max_edge: int = Field(
@@ -1821,7 +1888,10 @@ class NotificationThumbnailsConfig(BaseModel):
     )
     jpeg_quality: int = Field(default=85, ge=1, le=95, description="First JPEG quality tried.")
     min_jpeg_quality: int = Field(
-        default=40, ge=1, le=95, description="Lowest JPEG quality tried before giving up."
+        default=40,
+        ge=1,
+        le=95,
+        description="Lowest JPEG quality tried before giving up; always tried last.",
     )
     jpeg_quality_step: int = Field(
         default=10, ge=1, description="How much the JPEG quality drops between tries."
@@ -1834,52 +1904,25 @@ class NotificationThumbnailsConfig(BaseModel):
         ge=64,
         description="Height of the HTML/Markdown screenshot: the top of the page is the poster.",
     )
-    chromium_path: str = Field(
-        default="",
-        description=(
-            "Chromium for HTML and Markdown thumbnails. Empty: the newest Playwright "
-            "chromium-headless-shell under ~/.cache/ms-playwright, else a system Chromium; "
-            "when none is found those thumbnails settle failed with the remedy. A path "
-            "that does not exist is fatal at start."
-        ),
-    )
-    chromium_sandbox: bool = Field(
-        default=True,
-        description=(
-            "Keep Chromium's own sandbox. Turn off only where it cannot start (some "
-            "containers without user namespaces)."
-        ),
-    )
-    pdftoppm_path: str = Field(
-        default="",
-        description=(
-            "pdftoppm (poppler-utils) for PDF thumbnails. Empty: the one on PATH; when "
-            "there is none PDF thumbnails settle failed with the remedy. A path that does "
-            "not exist is fatal at start."
-        ),
-    )
-    work_dir: str = Field(
-        default="~/.niuu/notification-thumbnails",
-        description=(
-            "The renderer's own directory: its HOME (font caches) and a fresh "
-            "subdirectory per render (Chromium profile, output), removed afterwards."
-        ),
-    )
     max_error_chars: int = Field(
         default=1000, ge=1, description="Longest stored thumb_error (the reason readers see)."
     )
 
     @model_validator(mode="after")
     def _check(self):
-        if self.lease_seconds <= self.render_timeout_seconds:
+        budget = self.startup_timeout_seconds + self.render_timeout_seconds
+        if self.lease_seconds <= budget:
             raise ValueError(
                 "notifications.attachments.thumbnails.lease_seconds must exceed "
-                "render_timeout_seconds"
+                f"startup_timeout_seconds + render_timeout_seconds ({budget:g}), the "
+                "longest one render can take"
             )
         if self.min_jpeg_quality > self.jpeg_quality:
             raise ValueError(
                 "notifications.attachments.thumbnails.min_jpeg_quality must not exceed jpeg_quality"
             )
+        if self.adapter == DEFAULT_THUMBNAIL_RENDERER:
+            self.kwargs = {**DEFAULT_THUMBNAIL_RENDERER_KWARGS, **self.kwargs}
         return self
 
 

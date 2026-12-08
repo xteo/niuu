@@ -108,6 +108,23 @@ data:
     {{- $_ := set $notifications "sinks" (append $sinks $pushSink) }}
     {{- end }}
     {{- end }}
+    {{- /*
+    Attachment thumbnails (LEX-3062): the default renderer's workspace must be writable
+    and the root filesystem is read-only, so it goes on the /tmp scratch volume unless
+    the operator set work_dir or configured another renderer adapter.
+    */}}
+    {{- $attachments := get $notifications "attachments" | default dict }}
+    {{- $thumbnails := get $attachments "thumbnails" | default dict }}
+    {{- $defaultRenderer := "volundr.adapters.outbound.subprocess_thumbnails.SubprocessThumbnailRenderer" }}
+    {{- if eq (get $thumbnails "adapter" | default $defaultRenderer) $defaultRenderer }}
+    {{- $rendererKwargs := get $thumbnails "kwargs" | default dict }}
+    {{- if not (hasKey $rendererKwargs "work_dir") }}
+    {{- $_ := set $rendererKwargs "work_dir" .Values.notificationThumbnails.workDir }}
+    {{- $_ := set $thumbnails "kwargs" $rendererKwargs }}
+    {{- $_ := set $attachments "thumbnails" $thumbnails }}
+    {{- $_ := set $notifications "attachments" $attachments }}
+    {{- end }}
+    {{- end }}
     {{- with $notifications }}
 
     notifications: {{ toJson . }}

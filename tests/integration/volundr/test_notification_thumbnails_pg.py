@@ -170,3 +170,43 @@ class TestRepository:
         assert second.attempts == first.attempts + 1
         assert not await thumbs.mark_settled(first, outcome=ThumbnailOutcome.NONE, error="late")
         assert await thumbs.mark_settled(second, outcome=ThumbnailOutcome.NONE, error="too big")
+
+    async def test_a_timed_out_render_is_released_and_claimed_again_at_once(
+        self, repository, thumbs
+    ):
+        created = await _sent(repository)
+        first = [
+            c
+            for c in await thumbs.claim_pending(limit=10, lease_seconds=60)
+            if c.notification_id == created.id and c.index == 0
+        ][0]
+        assert await thumbs.release_for_retry(first, error="timed out")
+        again = [
+            c
+            for c in await thumbs.claim_pending(limit=10, lease_seconds=60)
+            if c.notification_id == created.id and c.index == 0
+        ]
+        assert [c.attempts for c in again] == [first.attempts + 1]
+        stored = await repository.get(created.id)
+        assert (stored.attachments[0].thumb_state, stored.attachments[0].thumb_error) == (
+            "pending",
+            "timed out",
+        )
+        # The old claim is fenced out once the render was claimed again.
+        assert not await thumbs.release_for_retry(first, error="late")
+
+    async def test_settle_all_pending_leaves_settled_rows_alone(self, repository, thumbs):
+        created = await _sent(repository)
+        [mine] = [
+            c
+            for c in await thumbs.claim_pending(limit=10, lease_seconds=60)
+            if c.notification_id == created.id and c.index == 1
+        ]
+        thumb = RenderedThumbnail(mime="image/jpeg", width=768, height=1024, content=THUMB)
+        assert await thumbs.mark_ready(mine, thumb)
+        assert await thumbs.settle_all_pending(outcome=ThumbnailOutcome.NONE, error="off") >= 1
+        stored = await repository.get(created.id)
+        assert [(a.thumb_state, a.thumb_error) for a in stored.attachments] == [
+            ("none", "off"),
+            ("ready", None),
+        ]
