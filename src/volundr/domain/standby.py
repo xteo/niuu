@@ -29,9 +29,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from niuu.domain.notifications import NOTIFICATION_IMAGE_STANDBY_VARIANT, notification_image_url
 from volundr.domain.push import GuildNotification, clip, swift_reference_seconds
 
 # -- Contract with the app ------------------------------------------------------
@@ -301,6 +300,10 @@ class StandbyPolicy:
             return "its session name carries an excluded word"
         if agent is None:
             return None
+        return self.agent_hidden_reason(agent)
+
+    def agent_hidden_reason(self, agent: AgentIdentity) -> str | None:
+        """Why the sessions of ``agent`` may not be slides, else ``None``."""
         if agent.agent_id.lower() in self.exclude_agents:
             return f"agent {agent.agent_id!r} is excluded"
         if agent.words() & self.exclude_words:
@@ -313,10 +316,11 @@ class StandbyPolicy:
 
 @dataclass(frozen=True)
 class SlideImage:
-    """A message's image as a slide may show it: the node-routed path of its StandBy
-    rendition, its aspect (width / height) and its caption."""
+    """A message's image as a slide may show it: the node's signed link to its StandBy
+    rendition (``None`` when its node serves none: the slide stays text), its aspect
+    (width / height) and its caption."""
 
-    path: str
+    path: str | None
     aspect: float
     caption: str | None
 
@@ -344,15 +348,19 @@ class SlideMessage:
 
 
 def standby_image_path(notification: GuildNotification) -> str | None:
-    """The node-routed path of ``notification``'s StandBy rendition, when it has a
-    stored image of a known size (a pending copy has none yet)."""
+    """The node's signed, node-routed link to ``notification``'s StandBy rendition
+    (LEX-3052 r1), when it has a stored image of a known size; ``None`` while the
+    image is copied, or when its node serves no signed links (the phone fetches the
+    thumbnail without a credential, so an unsigned path would never load)."""
     if not notification.image_url or not notification.image_width or not notification.image_height:
         return None
-    return notification_image_url(
-        notification.id,
-        instance_id=notification.instance_id,
-        variant=NOTIFICATION_IMAGE_STANDBY_VARIANT,
-    )
+    return notification.image_standby_url
+
+
+def standby_link_expires(link: str) -> int | None:
+    """The expiry (Unix seconds) a signed StandBy link carries, ``None`` if none."""
+    values = parse_qs(urlsplit(link).query).get("expires", [""])
+    return int(values[0]) if values[0].isdigit() else None
 
 
 def slide_message(
@@ -362,10 +370,9 @@ def slide_message(
     if not notification.session_id or not notification.session_name:
         raise ValueError(f"Notification {notification.id} is not a session message")
     image: SlideImage | None = None
-    path = standby_image_path(notification)
-    if path is not None and notification.image_width and notification.image_height:
+    if notification.image_url and notification.image_width and notification.image_height:
         image = SlideImage(
-            path=path,
+            path=standby_image_path(notification),
             aspect=notification.image_width / notification.image_height,
             caption=notification.image_alt,
         )
@@ -501,6 +508,8 @@ def fit_slide(
 
 SHOW_NEW = "new"
 SHOW_CYCLE = "cycle"
+#: The newest slide put back up after a gateway restart (see :meth:`SlideShow.restore`).
+SHOW_RESUME = "resume"
 
 
 @dataclass(frozen=True)
@@ -541,6 +550,7 @@ class SlideShow:
     _pending: list[SlideMessage] = field(default_factory=list)
     _history: list[SlideMessage] = field(default_factory=list)
     _cycle: deque[SlideMessage] | None = None
+    _resume: SlideMessage | None = None
 
     def __post_init__(self) -> None:
         if self.dwell_seconds <= 0 or self.cycle_slides < 1:
@@ -576,11 +586,24 @@ class SlideShow:
         """The last slides shown, newest message first."""
         return tuple(self._history)
 
+    def restore(self, messages: list[SlideMessage]) -> None:
+        """Rebuild a show after a gateway restart from messages already alerted.
+
+        They become the last slides (none is new): the newest goes back up at the
+        next :meth:`advance`, then the show holds. Only an empty show is restored.
+        """
+        if self.current is not None or self._pending or self._history:
+            raise ValueError("Only a new, empty show can be restored")
+        unique = {message.notification_id: message for message in messages}
+        history = sorted(unique.values(), key=_newest_first, reverse=True)
+        self._history = history[: self.cycle_slides]
+        self._resume = self._history[0] if self._history else None
+
     def next_due(self, now: datetime) -> datetime | None:
         """When :meth:`advance` can next put a slide up; ``None`` when nothing would
         change until a new message is offered (an empty show, or holding)."""
         if self.current is None:
-            return now if self._pending else None
+            return now if self._pending or self._resume is not None else None
         if self.holding and not self._pending:
             return None
         return self.current.dwell_ends
@@ -593,6 +616,11 @@ class SlideShow:
         """
         if self.current is not None and now < self.current.dwell_ends:
             return ShowAdvance()
+        if self._resume is not None and not self._pending:
+            message, self._resume = self._resume, None
+            self.holding = True  # A restart puts the newest back, it starts no cycle.
+            return ShowAdvance(step=self._show(message, now, SHOW_RESUME))
+        self._resume = None
         if self._pending:
             message = self._pending.pop(0)
             history = sorted([message, *self._history], key=_newest_first, reverse=True)

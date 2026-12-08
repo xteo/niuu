@@ -12,13 +12,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from niuu.utils import import_class
 from volundr.adapters.outbound.apns_client import (
     ApnsClient,
     ApnsConfigurationError,
     load_signing_key,
 )
 from volundr.adapters.outbound.http_guild_feed import HttpGuildFeed
-from volundr.adapters.outbound.json_agent_directory import JsonAgentDirectory
 from volundr.adapters.outbound.postgres_push_gateway import PostgresPushDeliveryRepository
 from volundr.config import (
     ApnsConfig,
@@ -27,6 +27,7 @@ from volundr.config import (
     PushStandbyConfig,
 )
 from volundr.domain.ports import DeviceTokenRepository, EventBroadcaster, PushTokenRegistry
+from volundr.domain.push_ports import AgentDirectory
 from volundr.domain.services.push_gateway import (
     AlertSettings,
     BackgroundSettings,
@@ -73,6 +74,23 @@ def read_reader_token(path: str) -> str:
     if not token:
         raise ValueError(f"push.gateway.reader_token_path {path} is empty")
     return token
+
+
+def create_agent_directory(standby: PushStandbyConfig) -> AgentDirectory | None:
+    """The StandBy agent registry from its dynamic adapter config (LEX-3052), or
+    ``None`` when the show is off or no registry is configured. A registry that
+    cannot be built raises here, at startup."""
+    config = standby.agent_directory
+    if not standby.enabled or not config:
+        return None
+    path = str(config["adapter"]).strip()
+    adapter = import_class(path)
+    if not (isinstance(adapter, type) and issubclass(adapter, AgentDirectory)):
+        raise ValueError(
+            f"push.gateway.live_activity.standby.agent_directory.adapter {path} is not an "
+            "AgentDirectory"
+        )
+    return adapter(**{key: value for key, value in config.items() if key != "adapter"})
 
 
 def standby_settings(standby: PushStandbyConfig) -> StandbySettings:
@@ -182,10 +200,8 @@ def create_push_gateway(
             "push.device_registry: postgres, or disable push.gateway"
         )
     gateway = push.gateway
-    standby = gateway.live_activity.standby
-    agents_path = standby.agents_path.strip()
-    # LEX-3052: an unreadable registry raises here, at startup.
-    agents = JsonAgentDirectory(agents_path) if standby.enabled and agents_path else None
+    # LEX-3052: a registry that cannot be built raises here, at startup.
+    agents = create_agent_directory(gateway.live_activity.standby)
     return PushGateway(
         HttpGuildFeed(
             guild_url=gateway.guild_url.strip(),

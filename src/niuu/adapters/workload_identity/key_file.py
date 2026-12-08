@@ -44,7 +44,40 @@ def load_or_create_rsa_key_pem(path: str | Path, *, key_size: int) -> str:
     return _read(key_path)
 
 
+def load_or_create_secret(path: str | Path, *, size_bytes: int) -> bytes:
+    """Return the random secret at ``path`` (hex), creating it (0600) when absent.
+
+    For an HMAC key that a node both signs and verifies with (LEX-3052's StandBy
+    image links): the same private-file rules as the RSA key apply.
+    """
+    if size_bytes < 16:
+        raise ValueError("A secret needs at least 16 bytes")
+    key_path = Path(path).expanduser()
+    if not key_path.exists():
+        _write_new(key_path, os.urandom(size_bytes).hex().encode("ascii"))
+    _check_private(key_path)
+    try:
+        secret = bytes.fromhex(key_path.read_text(encoding="ascii").strip())
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise SigningKeyFileError(
+            f"the secret {key_path} is not readable hex; delete it to have a new one "
+            "generated (links it signed stop working)"
+        ) from exc
+    if len(secret) < size_bytes:
+        raise SigningKeyFileError(
+            f"the secret {key_path} is shorter than {size_bytes} bytes; delete it to have a "
+            "new one generated"
+        )
+    return secret
+
+
 def _create(key_path: Path, *, key_size: int) -> None:
+    key = rsa.generate_private_key(public_exponent=RSA_PUBLIC_EXPONENT, key_size=key_size)
+    _write_new(key_path, key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+
+
+def _write_new(key_path: Path, pem: bytes) -> None:
+    """Write ``pem`` to ``key_path`` (0600) unless another process created it first."""
     try:
         key_path.parent.mkdir(mode=_PRIVATE_DIR_MODE, parents=True, exist_ok=True)
     except OSError as exc:
@@ -52,8 +85,6 @@ def _create(key_path: Path, *, key_size: int) -> None:
             f"cannot create the directory for the signing key {key_path}: {exc}; "
             "create it or point the signing key setting at a writable location"
         ) from exc
-    key = rsa.generate_private_key(public_exponent=RSA_PUBLIC_EXPONENT, key_size=key_size)
-    pem = key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
     try:
         fd, temp_name = tempfile.mkstemp(prefix=".signing-key-", dir=key_path.parent)
     except OSError as exc:
@@ -76,6 +107,24 @@ def _create(key_path: Path, *, key_size: int) -> None:
 
 
 def _read(key_path: Path) -> str:
+    _check_private(key_path)
+    try:
+        pem = key_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SigningKeyFileError(f"cannot read the signing key {key_path}: {exc}") from exc
+    try:
+        key = load_pem_private_key(pem.encode("utf-8"), password=None)
+    except (ValueError, TypeError) as exc:
+        raise SigningKeyFileError(
+            f"the signing key {key_path} is not a valid PEM private key; delete it to have a "
+            "new key generated (tokens it signed stop working)"
+        ) from exc
+    if not isinstance(key, RSAPrivateKey):
+        raise SigningKeyFileError(f"the signing key {key_path} is not an RSA private key")
+    return pem
+
+
+def _check_private(key_path: Path) -> None:
     try:
         info = key_path.stat()
     except OSError as exc:
@@ -92,17 +141,3 @@ def _read(key_path: Path) -> str:
             f"the signing key {key_path} is readable by other users; run "
             f"`chmod 600 {key_path}` (or delete it to have a new key generated)"
         )
-    try:
-        pem = key_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise SigningKeyFileError(f"cannot read the signing key {key_path}: {exc}") from exc
-    try:
-        key = load_pem_private_key(pem.encode("utf-8"), password=None)
-    except (ValueError, TypeError) as exc:
-        raise SigningKeyFileError(
-            f"the signing key {key_path} is not a valid PEM private key; delete it to have a "
-            "new key generated (tokens it signed stop working)"
-        ) from exc
-    if not isinstance(key, RSAPrivateKey):
-        raise SigningKeyFileError(f"the signing key {key_path} is not an RSA private key")
-    return pem

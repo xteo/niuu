@@ -98,10 +98,18 @@ push:
     live_activity:
       standby:
         enabled: true
-        projects: ["ec956870-f116-4730-85be-ae5c97c0e89c"]  # empty (default): nothing shows
-        agents_path: "~/.lexi/config/agents.json"         # empty: titles are session names
+        projects: ["ec956870-f116-4730-85be-ae5c97c0e89c"]  # ids, not names; empty: nothing shows
+        agent_directory:                                   # empty: titles are session names
+          adapter: volundr.adapters.outbound.json_agent_directory.JsonAgentDirectory
+          path: "~/.lexi/config/agents.json"
         # exclude_agents: ["mail"]  discreet: false  images: true  (see config.py for all keys)
+notifications:
+  images:
+    standby_links: true   # on every node whose images should show on StandBy (default false)
 ```
+
+Guard rails, refused at start: `dwell_seconds` at least 10, `priority` 5 or 1, and
+`heartbeat_seconds` shorter than `stale_seconds`.
 
 - **Order and timing.** The newest message not yet shown goes first; with nothing new
   the show cycles the last `cycle_slides` (12) once, starting after the newest and ending
@@ -110,34 +118,64 @@ push:
   there is something to show, none while holding. Attention, decision and error items
   still go out at once at `live_activity.priority` (10) and become the next slide; a
   notification that is not a slide (filtered) still updates the Lock Screen card at once.
-- **Heartbeat.** With no Live Activity push for `heartbeat_seconds` (600) the gateway sends
-  the same content again; every push's `stale-date` is now + `stale_seconds` (1200), so an
-  outage shows as "not updated" on the phone. When iOS ends the activity (8 hours), a
+- **Heartbeat.** Every owner with a show gets one: with no Live Activity push for
+  `heartbeat_seconds` (600) the gateway sends the same content again, slide or not (an empty
+  allowlist sends heartbeats only). An owner with a show gets `stale-date` = now +
+  `stale_seconds` (1200), so an outage shows as "not updated" on the phone; other owners
+  keep `live_activity.stale_seconds`.
+- **When a push cannot go out.** With no Live Activity token, or no Guild node answering, the
+  show waits a poll interval and tries again (it never spins the loop). A slide APNs asks to
+  retry (429, 5xx, no answer) is sent again after the alerts' backoff
+  (`alerts.backoff_base_seconds`, doubling), at most `alerts.max_attempts` times in a row;
+  then it is logged at error, counted in `standby_push_failures`, and left to the next
+  heartbeat.
+- **After a restart.** The first tick rebuilds each owner's show from the newest feed page:
+  the messages already alerted become the last slides (nothing is alerted again), the newest
+  goes back up at once, then the show holds and heartbeats. Messages new in that tick are
+  new slides as usual. When iOS ends the activity (8 hours), a
   `live_activity_start` token gets a quiet push-to-start titled `resume_title`, at most once
   per `live_activity.start.min_interval_seconds` (needs `live_activity.start.enabled`).
 - **Privacy, before anything leaves the server.** Only sessions of projects in
   `projects`; never sessions whose name matches `exclude_session_patterns`
   (`*voice-runner*`, `*voice-call*`) or carries an `exclude_words` word (`private`,
-  `personal`, `health`, `family`), nor agents in `exclude_agents` or whose registry
-  id, names or role carry one of those words (Lexi, Health and Travel today). Only `agent`
+  `personal`, `health`, `family`, `voice`, `call`; words are runs of letters and digits, so
+  `call-notes` is hidden and `recall` is not), nor agents in `exclude_agents` or whose
+  registry id, names or role carry one of those words (Lexi, Health and Travel today).
+  A registry entry with a `host` titles a session only on the node whose Guild slug or name
+  is that host; an agent's exclusion hides its session name on every node. Only `agent`
   sources by default (`sources`; add `system` for reply_ready replies). Every string is
   redacted: secrets, e-mail addresses, URLs (host kept), long hex/base64 runs, home
   directories. Then the Markdown is cut at a block boundary to 1500 bytes and the whole
   `aps` payload is kept within 3800 bytes (further blocks, then the caption); every trim is
   logged and counted. `discreet: true` sends who and when only; `images: false` sends text
   only.
-- **Images.** A message with a stored image carries `standby_thumbnail: {key, url}` on its
-  alert (`key` = `<notification id>.png`, `url` = the node's
-  `/notifications/{id}/image?variant=standby`, a PNG of at most
-  `notifications.images.standby_max_side` 600 px and `standby_max_bytes` 100 KB rendered
-  from the stored original). The phone's notification service stores it in the app group;
-  the slide names `media.key` only after that alert was accepted. An alert the policy holds
-  back means a text slide. PDFs and decks are not rendered: a notification can only carry a
-  raster image.
+- **Images.** The phone's notification service fetches a thumbnail with no Forge
+  credential, so the node that stores the image signs a link to its StandBy rendition
+  (`notifications.images.standby_links`): `/notifications/{id}/standby-image?expires=…
+  &signature=…`, an HMAC-SHA256 over the notification id, `standby` and the expiry with the
+  node's key (`standby_link_key_file`, created once with mode 0600), valid
+  `standby_link_ttl_seconds` (900 at most) from the feed read. The link opens that one PNG
+  and nothing else (at most `standby_max_side` 600 px and `standby_max_bytes` 100 KB,
+  rendered from the stored original); a forged, moved or expired link gets 403. The Guild
+  facade passes it to the node with no identity; the auth middleware and the Guild and
+  Forge Envoy `jwt_authn` rules exempt exactly GET of that path. (A Kubernetes deployment
+  with the Cedar authorization gateway also needs that route allowed; Thor and the Macs run
+  mini mode without it.)
+  A message with a stored image and a valid link carries `standby_thumbnail: {key, url}` on
+  its alert (`key` = `<notification id>.png`); the slide names `media.key` only after that
+  alert was accepted. A text slide instead (counted in `standby_text_fallbacks`): an alert
+  the policy holds back, a node without signed links, a link that expired before the alert
+  went out (a retried alert), or an image still being copied when the alert left (the
+  thumbnail rides only the alert, so that slide stays text). PDFs and decks are not
+  rendered: a notification can only carry a raster image.
 - **Checking it.** `GET /push/status` has `standby` (enabled, shows, holding, pending) and
   the counters `standby_slides`, `standby_heartbeats`, `standby_cycles`, `standby_holds`,
   `standby_media_slides`, `standby_text_fallbacks`, `standby_trims`, `standby_hidden`,
-  `standby_superseded` and `standby_thumbnails_attached`.
+  `standby_superseded`, `standby_thumbnails_attached`, `standby_retries` and
+  `standby_push_failures`; `standby.agents` reports the registry (`reload_failures`,
+  `entries_skipped`, `last_error`). A registry that cannot be read at start stops the
+  gateway; one that turns bad later keeps the last good registry, logs once per change,
+  and skips only a bad entry.
 
 ## Rotating the key
 

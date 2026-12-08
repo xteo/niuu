@@ -97,13 +97,14 @@ from volundr.domain.standby import (
     STANDBY_PAYLOAD_MAX_BYTES,
     STANDBY_THUMBNAIL_PAYLOAD_KEY,
     AgentIdentity,
-    ShowStep,
+    SlideMessage,
     SlideShow,
     StandbyPolicy,
     build_slide,
     fit_slide,
     slide_message,
     standby_image_path,
+    standby_link_expires,
     thumbnail_key,
 )
 
@@ -322,6 +323,9 @@ class PushGatewayStats:
     standby_hidden: int = 0
     standby_superseded: int = 0
     standby_thumbnails_attached: int = 0
+    #: LEX-3052 r1: show pushes APNs asked to retry, and those given up on.
+    standby_retries: int = 0
+    standby_push_failures: int = 0
     last_tick_at: datetime | None = None
     last_error: str = ""
 
@@ -414,6 +418,15 @@ class PushGateway:
         self._media_sent: set[str] = set()
         self._live_owed: set[str] = set()
         self._last_live_push: dict[str, datetime] = {}
+        #: LEX-3052 r1: a show that could not push (no device, no node answering, or
+        #: APNs asked for a retry) waits until this time instead of spinning the loop;
+        #: ``_show_retry`` holds the push it owes (True: a slide not yet counted) and
+        #: ``_show_attempts`` the failed attempts in a row.
+        self._show_wait_until: dict[str, datetime] = {}
+        self._show_retry: dict[str, bool] = {}
+        self._show_attempts: dict[str, int] = {}
+        #: Shows are rebuilt from the newest page once after a start (LEX-3052 r1).
+        self._shows_restored = False
 
     # -- Lifecycle ---------------------------------------------------------
 
@@ -474,8 +487,12 @@ class PushGateway:
                 await asyncio.wait_for(self._wake.wait(), timeout=self._wait_seconds())
 
     def _wait_seconds(self) -> float:
-        """Until the next tick: the poll interval, or sooner when a slide's dwell or a
-        heartbeat ends first (LEX-3052)."""
+        """Until the next tick: the poll interval, or sooner when a slide's dwell, a
+        heartbeat or a show's retry comes first (LEX-3052).
+
+        A show that cannot push waits (``_show_wait_until``), so a due time is never
+        left in the past: the wait is 0 only when a show is due now and can run.
+        """
         wait = self._settings.poll_interval_seconds
         now = self._clock()
         for due in self._show_due_times(now):
@@ -527,6 +544,7 @@ class PushGateway:
         # (the feed, the database), the next one still owes them their surfaces.
         self._retry_owners |= {notification.owner_id for notification in fresh}
         if self._standby.enabled:
+            await self._restore_shows(tick, fresh, now)
             self._offer_slides(fresh, now)
             await self._run_shows(tick)
         for owner_id in sorted(self._retry_owners):
@@ -1050,7 +1068,18 @@ class PushGateway:
             return True  # No node answers right now: the update stays owed.
         now = self._clock()
         items = self._owner_items(owner_id, page)
-        slide = self._current_slide(owner_id, page, items, now, new_slide=new_slide)
+        # The alert a push-to-start would carry: the slide is fitted to that payload
+        # too, since it is the larger one (LEX-3052 r1).
+        if resume or not items:
+            alert_title = self._standby.resume_title
+            alert_body = self._settings.origin_label
+        else:
+            alert_title = clip(items[0].title, LIVE_ACTIVITY_TITLE_CHARS)
+            alert_body = items[0].session_name or self._settings.origin_label
+        start_alert = (alert_title, alert_body) if starts and settings.start_enabled else None
+        slide = self._current_slide(
+            owner_id, page, items, now, new_slide=new_slide, start_alert=start_alert
+        )
         if not items and slide is None:
             return False
         state = self._content_state(items, page, now, slide=slide)
@@ -1071,12 +1100,6 @@ class PushGateway:
         if running or not settings.start_enabled:
             return retry
         # No activity is running for this owner: start one where the app allowed it.
-        if resume or not items:
-            alert_title = self._standby.resume_title
-            alert_body = self._settings.origin_label
-        else:
-            alert_title = clip(items[0].title, LIVE_ACTIVITY_TITLE_CHARS)
-            alert_body = items[0].session_name or self._settings.origin_label
         for device in starts:
             claimed = await self._devices.claim_push(
                 device.id, min_interval_seconds=settings.start_min_interval_seconds
@@ -1149,7 +1172,7 @@ class PushGateway:
                 event,
                 state,
                 timestamp=timestamp,
-                stale_date=timestamp + self._stale_seconds(),
+                stale_date=timestamp + self._stale_seconds(device.owner_id),
                 relevance_score=settings.relevance_score,
                 alert_title=alert_title,
                 alert_body=alert_body,
@@ -1223,17 +1246,37 @@ class PushGateway:
     def _standby(self) -> StandbySettings:
         return self._settings.live_activity.standby
 
-    def _stale_seconds(self) -> int:
-        """How long a Live Activity push stays current: short while the show runs,
-        since its heartbeat keeps advancing it."""
-        if self._standby.enabled:
+    def _stale_seconds(self, owner_id: str) -> int:
+        """How long a Live Activity push stays current: short for an owner with a
+        show, whose heartbeat keeps advancing it (with or without a slide)."""
+        if self._standby.enabled and owner_id in self._shows:
             return self._standby.stale_seconds
         return self._settings.live_activity.stale_seconds
 
     def _agent(self, notification: GuildNotification) -> AgentIdentity | None:
+        """The registered agent of the notification's session on its node."""
         if self._agents is None or not notification.session_name:
             return None
-        return self._agents.lookup(notification.session_name)
+        nodes = tuple(
+            node for node in (notification.instance_slug, notification.instance_name) if node
+        )
+        return self._agents.lookup(notification.session_name, nodes)
+
+    def _hidden_reason(
+        self, notification: GuildNotification, agent: AgentIdentity | None
+    ) -> str | None:
+        """Why ``notification`` is no slide. An agent registered for the same session
+        name on another host hides it too: when the node cannot be told apart, the
+        privacy rule errs on hiding."""
+        policy = self._standby.policy
+        reason = policy.hidden_reason(notification, agent)
+        if reason is not None or self._agents is None or not notification.session_name:
+            return reason
+        for other in self._agents.agents(notification.session_name):
+            reason = policy.agent_hidden_reason(other)
+            if reason is not None:
+                return reason
+        return None
 
     def _standby_thumbnail(self, notification: GuildNotification) -> dict[str, str] | None:
         """What an alert carries so the phone stores the message's StandBy image:
@@ -1241,10 +1284,17 @@ class PushGateway:
         standby = self._standby
         if not standby.enabled or not standby.images or standby.discreet:
             return None
-        url = absolute_url(self._settings.public_api_url, standby_image_path(notification))
-        if url is None:
+        link = standby_image_path(notification)
+        url = absolute_url(self._settings.public_api_url, link)
+        if link is None or url is None:
             return None
-        if standby.policy.hidden_reason(notification, self._agent(notification)) is not None:
+        expires = standby_link_expires(link)
+        if expires is None or expires <= self._clock().timestamp():
+            # An alert retried past its link's life: the phone could not fetch it, so
+            # the slide stays text (counted as a text fallback when it goes up).
+            logger.info("StandBy thumbnail link of %s has expired; none attached", notification.id)
+            return None
+        if self._hidden_reason(notification, self._agent(notification)) is not None:
             return None
         return {"key": thumbnail_key(notification.id), "url": url}
 
@@ -1257,14 +1307,9 @@ class PushGateway:
         standby = self._standby
         for notification in fresh:
             owner_id = notification.owner_id
-            show = self._shows.get(owner_id)
-            if show is None:
-                show = SlideShow(
-                    dwell_seconds=standby.dwell_seconds, cycle_slides=standby.cycle_slides
-                )
-                self._shows[owner_id] = show
+            show = self._new_show(owner_id)
             agent = self._agent(notification)
-            reason = standby.policy.hidden_reason(notification, agent)
+            reason = self._hidden_reason(notification, agent)
             if reason is not None:
                 self.stats.standby_hidden += 1
                 self._live_owed.add(owner_id)
@@ -1285,61 +1330,149 @@ class PushGateway:
                     standby.cycle_slides,
                 )
 
-    def _heartbeat_at(self, owner_id: str, show: SlideShow) -> datetime | None:
+    def _new_show(self, owner_id: str) -> SlideShow:
+        show = self._shows.get(owner_id)
+        if show is None:
+            standby = self._standby
+            show = SlideShow(dwell_seconds=standby.dwell_seconds, cycle_slides=standby.cycle_slides)
+            self._shows[owner_id] = show
+        return show
+
+    async def _restore_shows(
+        self, tick: _Tick, fresh: list[GuildNotification], now: datetime
+    ) -> None:
+        """Once after a start, rebuild each owner's show from the newest page.
+
+        The feed positions survive a restart but the shows do not: without this, an
+        owner's slides and heartbeats would stop until their next message. The
+        messages already alerted come back as the last slides (no alert, no new
+        slide): the newest goes back up, then the show holds and heartbeats.
+        Messages new in this tick are left to :meth:`_offer_slides`.
+        """
+        if self._shows_restored:
+            return
+        page = await tick.newest()
+        if page is None:
+            return  # No node answers yet: the next tick tries again.
+        self._shows_restored = True
+        new_ids = {notification.id for notification in fresh}
+        by_owner: dict[str, list[SlideMessage]] = {}
+        for notification in page.items:
+            if notification.id in new_ids:
+                continue
+            by_owner.setdefault(notification.owner_id, [])
+            agent = self._agent(notification)
+            if self._hidden_reason(notification, agent) is not None:
+                continue
+            by_owner[notification.owner_id].append(slide_message(notification, agent, now=now))
+        for owner_id, messages in sorted(by_owner.items()):
+            if owner_id in self._shows:
+                continue
+            self._new_show(owner_id).restore(messages)
+            # Heartbeats count from now; a restored slide goes out at once.
+            self._last_live_push.setdefault(owner_id, now)
+        if by_owner:
+            logger.info("StandBy restored the shows of %d owner(s) after a start", len(by_owner))
+
+    def _heartbeat_at(self, owner_id: str) -> datetime | None:
+        """Every owner with a show gets heartbeats, slide or not, so the short
+        StandBy stale date never runs out on a healthy gateway."""
         last = self._last_live_push.get(owner_id)
-        if show.current is None or last is None:
+        if last is None:
             return None
         return last + timedelta(seconds=self._standby.heartbeat_seconds)
 
+    def _owner_due(self, owner_id: str, show: SlideShow, now: datetime) -> datetime | None:
+        """When the owner's show next needs a push: a dwell ending, a heartbeat or a
+        retry, never before a wait set when it could not push."""
+        times = [
+            due
+            for due in (
+                show.next_due(now),
+                self._heartbeat_at(owner_id),
+                now if owner_id in self._show_retry else None,
+            )
+            if due is not None
+        ]
+        if not times:
+            return None
+        due = min(times)
+        wait_until = self._show_wait_until.get(owner_id)
+        return due if wait_until is None else max(due, wait_until)
+
     def _show_due_times(self, now: datetime) -> list[datetime]:
-        """When each show next needs the loop: a dwell ending or a heartbeat."""
+        """When each show next needs the loop."""
         if not self._standby.enabled:
             return []
-        times: list[datetime] = []
-        for owner_id, show in self._shows.items():
-            for due in (show.next_due(now), self._heartbeat_at(owner_id, show)):
-                if due is not None:
-                    times.append(due)
-        return times
+        times = (self._owner_due(owner_id, show, now) for owner_id, show in self._shows.items())
+        return [due for due in times if due is not None]
+
+    def _wait_show(self, owner_id: str, now: datetime, seconds: float) -> None:
+        self._show_wait_until[owner_id] = now + timedelta(seconds=seconds)
 
     async def _run_shows(self, tick: _Tick) -> None:
-        """Put up each owner's next slide when its dwell is over, or send a heartbeat."""
+        """Put up each owner's next slide when its dwell is over, send a heartbeat, or
+        retry a push APNs could not take.
+
+        A show that cannot push waits a poll interval (no device to show it on, no
+        node answering) rather than staying due, which would spin the loop.
+        """
         if not self._settings.live_activity.enabled:
             return
         kinds = (PushTokenKind.LIVE_ACTIVITY, PushTokenKind.LIVE_ACTIVITY_START)
+        poll = self._settings.poll_interval_seconds
         for owner_id, show in sorted(self._shows.items()):
             if self._stopping.is_set():
                 return
             now = self._clock()
-            due = show.next_due(now)
-            heartbeat_at = self._heartbeat_at(owner_id, show)
-            heartbeat = heartbeat_at is not None and heartbeat_at <= now
-            if (due is None or due > now) and not heartbeat:
+            due = self._owner_due(owner_id, show, now)
+            if due is None or due > now:
                 continue
             devices = await self._ios_devices(owner_id, kinds)
             if not devices:
-                continue  # Nothing to show it on: the show waits for a device.
+                # Nothing to show it on: the show waits for a device.
+                self._show_retry.pop(owner_id, None)
+                self._show_attempts.pop(owner_id, None)
+                self._wait_show(owner_id, now, poll)
+                continue
             if await tick.newest() is None:
-                return  # No node answers: the slide stays due for the next tick.
+                self._wait_show(owner_id, now, poll)  # No node answers: try again later.
+                continue
+            self._show_wait_until.pop(owner_id, None)
+            heartbeat_at = self._heartbeat_at(owner_id)
+            heartbeat = heartbeat_at is not None and heartbeat_at <= now
             advance = show.advance(now)
             if advance.hold_started:
                 self.stats.standby_holds += 1
                 self.stats.standby_cycles += 1 if advance.cycle_completed else 0
-            if advance.step is None and not heartbeat:
+            retry = self._show_retry.pop(owner_id, None)
+            if advance.step is None and not heartbeat and retry is None:
                 continue
-            await self._push_show(owner_id, devices, advance.step, tick, now)
+            new_slide = advance.step is not None
+            await self._push_show(
+                owner_id,
+                devices,
+                tick,
+                now,
+                new_slide=new_slide,
+                count_slide=new_slide or bool(retry),
+            )
 
     async def _push_show(
         self,
         owner_id: str,
         devices: list[DeviceToken],
-        step: ShowStep | None,
         tick: _Tick,
         now: datetime,
+        *,
+        new_slide: bool,
+        count_slide: bool,
     ) -> None:
-        """One slide (``step``) or heartbeat (``None``) update to the owner's activity.
+        """One slide (``new_slide``), heartbeat or retry update to the owner's activity.
 
         An owner owed the immediate update gets it here at ``live_activity.priority``.
+        A push APNs could not take is retried after the alerts' backoff, at most
+        ``alerts.max_attempts`` times in a row, then left to the next heartbeat.
         """
         owed = owner_id in self._live_owed
         priority = self._settings.live_activity.priority if owed else self._standby.priority
@@ -1353,19 +1486,41 @@ class PushGateway:
             tick,
             priority=priority,
             resume=not owed,
-            new_slide=step is not None,
+            new_slide=new_slide,
         )
         # The heartbeat counts from the attempt, so a phone that takes nothing is not
-        # retried on every tick.
+        # pushed on every tick; a retryable failure is retried below instead.
         self._last_live_push[owner_id] = now
-        if not retry:
+        accepted = self.stats.live_activity_updates + self.stats.live_activity_starts > before
+        if retry:
+            self._retry_show(owner_id, now, count_slide=count_slide and not accepted)
+        else:
+            self._show_attempts.pop(owner_id, None)
             self._live_owed.discard(owner_id)
-        if self.stats.live_activity_updates + self.stats.live_activity_starts == before:
+        if not accepted:
             return
-        if step is None:
+        if not count_slide:
             self.stats.standby_heartbeats += 1
             return
         self.stats.standby_slides += 1
+
+    def _retry_show(self, owner_id: str, now: datetime, *, count_slide: bool) -> None:
+        alerts = self._settings.alerts
+        attempts = self._show_attempts.get(owner_id, 0) + 1
+        if attempts >= alerts.max_attempts:
+            self._show_attempts.pop(owner_id, None)
+            self.stats.standby_push_failures += 1
+            logger.error(
+                "StandBy gives up pushing owner %s's slide after %d attempts "
+                "(push.gateway.alerts.max_attempts); the next heartbeat tries again",
+                owner_id,
+                attempts,
+            )
+            return
+        self._show_attempts[owner_id] = attempts
+        self._show_retry[owner_id] = count_slide
+        self.stats.standby_retries += 1
+        self._wait_show(owner_id, now, self._backoff(attempts))
 
     def _current_slide(
         self,
@@ -1375,8 +1530,12 @@ class PushGateway:
         now: datetime,
         *,
         new_slide: bool = False,
+        start_alert: tuple[str, str] | None = None,
     ) -> dict[str, Any] | None:
         """The owner's slide on screen, fitted to the payload limit; ``None`` without one.
+
+        ``start_alert`` (title, body) fits it to the push-to-start payload as well,
+        which also carries the attributes and that alert.
 
         ``new_slide`` marks the first push of a slide: its trims, image and text
         fallback are counted and logged then, not again on later pushes of it.
@@ -1396,8 +1555,8 @@ class PushGateway:
         )
         fitted = fit_slide(
             built.slide,
-            lambda slide: self._update_size(
-                self._content_state(items, page, now, slide=slide), now
+            lambda slide: self._payload_size(
+                owner_id, self._content_state(items, page, now, slide=slide), now, start_alert
             ),
             STANDBY_PAYLOAD_MAX_BYTES,
         )
@@ -1418,18 +1577,34 @@ class PushGateway:
         self.stats.standby_text_fallbacks += 1 if built.text_fallback else 0
         return fitted.slide
 
-    def _update_size(self, state: dict[str, Any], now: datetime) -> int:
-        """Encoded bytes of the Live Activity update that would carry ``state``."""
+    def _payload_size(
+        self,
+        owner_id: str,
+        state: dict[str, Any],
+        now: datetime,
+        start_alert: tuple[str, str] | None,
+    ) -> int:
+        """Encoded bytes of the largest Live Activity push that would carry ``state``:
+        the update, or the push-to-start with ``start_alert`` when one may go out."""
         settings = self._settings.live_activity
         timestamp = int(now.timestamp())
-        payload = live_activity_payload(
-            LiveActivityEvent.UPDATE,
-            state,
-            timestamp=timestamp,
-            stale_date=timestamp + self._stale_seconds(),
-            relevance_score=settings.relevance_score,
-        )
-        return len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        events = [(LiveActivityEvent.UPDATE, "", "")]
+        if start_alert is not None:
+            events.append((LiveActivityEvent.START, *start_alert))
+        sizes = []
+        for event, title, body in events:
+            payload = live_activity_payload(
+                event,
+                state,
+                timestamp=timestamp,
+                stale_date=timestamp + self._stale_seconds(owner_id),
+                relevance_score=settings.relevance_score,
+                alert_title=title,
+                alert_body=body,
+            )
+            encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+            sizes.append(len(encoded.encode("utf-8")))
+        return max(sizes)
 
     def _standby_status(self) -> dict[str, Any]:
         shows = self._shows.values()
@@ -1441,6 +1616,7 @@ class PushGateway:
             "shows": len(self._shows),
             "holding": sum(1 for show in shows if show.holding),
             "pending": sum(len(show.pending) for show in shows),
+            "agents": self._agents.health() if self._agents is not None else None,
         }
 
     # -- Shared ------------------------------------------------------------
@@ -1526,7 +1702,14 @@ class PushGateway:
             if page is None:
                 raise GuildFeedError("No Guild node answers right now; try again in a moment")
             items = self._owner_items(owner_id, page)
-            slide = self._current_slide(owner_id, page, items, now)
+            start = kind is PushTestKind.LIVE_ACTIVITY_START
+            slide = self._current_slide(
+                owner_id,
+                page,
+                items,
+                now,
+                start_alert=(clip(title, LIVE_ACTIVITY_TITLE_CHARS), body) if start else None,
+            )
             state = self._content_state(items, page, now, slide=slide)
         results: list[PushTestResult] = []
         for device in devices:

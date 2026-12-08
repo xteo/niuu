@@ -80,6 +80,9 @@ def guild_notification(
     image_height: int | None = None,
     image_alt: str | None = None,
     engine: str | None = None,
+    image_standby_url: str | None = None,
+    instance_slug: str | None = None,
+    instance_name: str | None = None,
 ) -> GuildNotification:
     return GuildNotification(
         id=notification_id,
@@ -103,6 +106,9 @@ def guild_notification(
         image_height=image_height,
         image_alt=image_alt,
         engine=engine,
+        image_standby_url=image_standby_url,
+        instance_slug=instance_slug,
+        instance_name=instance_name,
     )
 
 

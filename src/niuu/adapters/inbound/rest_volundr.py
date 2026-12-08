@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Literal
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 from uuid import UUID
 
 import httpx
@@ -80,6 +80,7 @@ from niuu.domain.models import InstanceKind, Principal, RegisteredInstance
 from niuu.domain.notifications import (
     notification_attachment_url,
     notification_image_url,
+    notification_standby_link,
     notification_visible_to,
 )
 from niuu.domain.open_url import OPEN_URL_REQUEST_ID_PATTERN
@@ -515,7 +516,27 @@ def _tag_notification(item: Any, instance: RegisteredInstance) -> Any:
             notification_id, thumbnail=True, instance_id=instance.id
         ),
     }
+    tagged["image"].pop("standby_url", None)
+    standby_url = _routed_standby_link(image.get("standby_url"), notification_id, instance)
+    if standby_url is not None:
+        tagged["image"]["standby_url"] = standby_url
     return tagged
+
+
+def _routed_standby_link(
+    link: Any, notification_id: str, instance: RegisteredInstance
+) -> str | None:
+    """The node's signed StandBy image link, routed to that node (LEX-3052 r1); the
+    signature is the node's and passes through untouched."""
+    if not isinstance(link, str) or not link:
+        return None
+    query = parse_qs(urlsplit(link).query)
+    expires, signature = query.get("expires", [""])[0], query.get("signature", [""])[0]
+    if not expires.isdigit() or not signature:
+        return None
+    return notification_standby_link(
+        notification_id, expires=int(expires), signature=signature, instance_id=instance.id
+    )
 
 
 def _tag_notifications(payload: Any, instance: RegisteredInstance) -> list[Any]:
@@ -3272,6 +3293,39 @@ def create_volundr_router(
             ) from None
         # Whole, so the broker reads ``detail.code`` (storage_full, attachment_too_large…).
         return JSONResponse(payload, status_code=remote.status_code)
+
+    @router.get("/notifications/{notification_id}/standby-image")
+    async def get_standby_image_by_link(
+        request: Request,
+        notification_id: UUID,
+        instance_id: str = Query(min_length=1, description="The node holding the image"),
+        expires: int = Query(description="The link's expiry (signed by the node)"),
+        signature: str = Query(min_length=1, max_length=128, description="The node's HMAC"),
+    ) -> Response:
+        """LEX-3052 r1: a node's signed StandBy image link, with no credential.
+
+        The phone's notification service fetches a slide's thumbnail with no Forge
+        credential. The node that signed the link checks it and serves only that
+        rendition; this facade only routes the request there, carrying no identity.
+        """
+        instance = await service.get_enabled_forge(instance_id)
+        if instance is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"Target not found: {instance_id}")
+        remote = await _request_remote(
+            instance,
+            request,
+            method="GET",
+            path=f"/notifications/{notification_id}/standby-image",
+            params=[("expires", str(expires)), ("signature", signature)],
+            embedded_app=embedded_forge_app,
+            node_relay=True,
+        )
+        _ensure_remote_success(remote)
+        return Response(
+            content=remote.content,
+            media_type=remote.headers.get("content-type"),
+            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        )
 
     @router.get("/notifications/{notification_id}/deliveries")
     async def list_notification_deliveries(

@@ -628,6 +628,32 @@ def notification_attachment_url(
     return path
 
 
+#: LEX-3052 r1: a node's signed, expiring link to a notification's StandBy rendition.
+#: The phone's notification service fetches it with no credential: the signature,
+#: checked by the node that made it, is the authority. ``expires`` and ``signature``
+#: are its query parameters (``instance_id`` too through a Guild facade).
+NOTIFICATION_STANDBY_LINK_PATH = "/api/v1/forge/notifications/{notification_id}/standby-image"
+NOTIFICATION_STANDBY_LINK_PATTERN = (
+    r"/api/v1/forge/notifications/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/standby-image"
+)
+
+
+def notification_standby_link(
+    notification_id: uuid.UUID | str,
+    *,
+    expires: int,
+    signature: str,
+    instance_id: str | None = None,
+) -> str:
+    """The Forge-relative signed StandBy image link (see the path's comment)."""
+    params = [("expires", str(expires)), ("signature", signature)]
+    if instance_id:
+        params.append(("instance_id", instance_id))
+    path = NOTIFICATION_STANDBY_LINK_PATH.format(notification_id=notification_id)
+    return f"{path}?{urlencode(params)}"
+
+
 def notification_image_url(
     notification_id: uuid.UUID | str,
     *,

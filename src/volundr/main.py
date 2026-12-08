@@ -218,6 +218,7 @@ from volundr.notification_composition import (
     create_notification_delivery,
     create_notification_image_worker,
     create_push_channel,
+    create_standby_image_links,
 )
 from volundr.push_composition import create_push_gateway
 
@@ -328,6 +329,7 @@ def _create_notification_service(
         image_repository=images,
         image_scheduler=image_worker,
         image_renderer=image_worker,
+        standby_links=create_standby_image_links(config.images),
         broadcaster=broadcaster,
         reply_ready_enabled=config.reply_ready.enabled,
         reply_title_chars=config.reply_ready.title_chars,

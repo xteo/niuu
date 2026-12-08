@@ -61,6 +61,18 @@ class StubInstanceService:
     def __init__(self, instances: list[RegisteredInstance]) -> None:
         self.instances = instances
 
+    async def get_enabled_forge(self, instance_id: str) -> RegisteredInstance | None:
+        return next(
+            (
+                instance
+                for instance in self.instances
+                if instance.id == instance_id
+                and instance.kind == InstanceKind.VOLUNDR
+                and instance.enabled
+            ),
+            None,
+        )
+
     async def list_visible(
         self,
         principal: Principal,

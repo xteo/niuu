@@ -215,3 +215,58 @@ def test_live_notification_events_route_images_and_other_events_are_tagged(monke
     )
     assert "image" not in plain and plain["instance_id"] == "local"
     assert session["instance_id"] == "local"
+
+
+# -- LEX-3052 r1: the node's signed StandBy image link ----------------------------
+
+SIGNED = "expires=1790000000&signature=c2lnbmF0dXJl"
+
+
+@respx.mock
+def test_the_signed_standby_link_is_routed_to_its_node_untouched():
+    signed = {**_image(REMOTE_NID), "standby_url": f"{URL}/{REMOTE_NID}/standby-image?{SIGNED}"}
+    feed = [{**_with_image(_item(10, 2), REMOTE_NID), "image": signed}]
+    respx.get("http://remote/api/v1/forge/notifications").mock(
+        side_effect=lambda request: HttpxResponse(
+            200, json=_page(feed, request.url.params, default_limit=10)
+        )
+    )
+    client = _client([LOCAL, REMOTE], embedded_forge_app=_embedded())
+    items = client.get(URL, params={"all_instances": "true"}, headers=_headers()).json()["items"]
+    [item] = [item for item in items if item["id"] == REMOTE_NID]
+    assert item["image"]["standby_url"] == (
+        f"{URL}/{REMOTE_NID}/standby-image?{SIGNED}&instance_id=remote"
+    )
+
+
+@respx.mock
+def test_the_signed_link_proxy_needs_no_credential_and_forwards_none():
+    remote = respx.get(f"http://remote{URL}/{REMOTE_NID}/standby-image").mock(
+        return_value=HttpxResponse(200, content=PNG, headers={"content-type": "image/png"})
+    )
+    client = _client([LOCAL, REMOTE], embedded_forge_app=_embedded())
+
+    response = client.get(
+        f"{URL}/{REMOTE_NID}/standby-image?{SIGNED}&instance_id=remote"  # no headers at all
+    )
+
+    assert response.status_code == 200 and response.content == PNG
+    assert response.headers["cache-control"] == "private, no-store"
+    sent = remote.calls[0].request
+    assert dict(sent.url.params) == {"expires": "1790000000", "signature": "c2lnbmF0dXJl"}
+    assert "authorization" not in sent.headers
+    assert not any(name.startswith("x-auth-") for name in sent.headers)
+
+
+@respx.mock
+def test_the_signed_link_proxy_passes_the_node_refusal_and_needs_its_node():
+    respx.get(f"http://remote{URL}/{REMOTE_NID}/standby-image").respond(
+        403, json={"detail": "Invalid or expired link"}
+    )
+    client = _client([LOCAL, REMOTE], embedded_forge_app=_embedded())
+    refused = client.get(f"{URL}/{REMOTE_NID}/standby-image?{SIGNED}&instance_id=remote")
+    assert refused.status_code == 403
+    unknown = client.get(f"{URL}/{REMOTE_NID}/standby-image?{SIGNED}&instance_id=nope")
+    assert unknown.status_code == 404
+    unsigned = client.get(f"{URL}/{REMOTE_NID}/standby-image?instance_id=remote")
+    assert unsigned.status_code == 422

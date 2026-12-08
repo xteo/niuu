@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from niuu.adapters.notifications.integrations import IntegrationSinkResolver
+from niuu.adapters.workload_identity.key_file import load_or_create_secret
 from niuu.domain.guild_membership import GuildInstance
 from niuu.ports.credentials import CredentialStorePort
 from niuu.ports.integrations import IntegrationRepository
@@ -50,6 +51,7 @@ from volundr.domain.services.notification_images import (
     ImageWorkerSettings,
     NotificationImageWorker,
 )
+from volundr.domain.standby_links import StandbyImageLinks
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +172,20 @@ def image_worker_settings(config: NotificationImagesConfig) -> ImageWorkerSettin
         fetch_timeout_seconds=config.fetch_timeout_seconds,
         max_concurrent_fetches=config.max_concurrent_fetches,
     )
+
+
+#: HMAC-SHA256 key size for the StandBy image links: the hash's own block of entropy.
+STANDBY_LINK_KEY_BYTES = 32
+
+
+def create_standby_image_links(config: NotificationImagesConfig) -> StandbyImageLinks | None:
+    """The node's signed StandBy image links (LEX-3052 r1), or ``None`` when off
+    (``notifications.images.standby_links``). The key file is created once (0600);
+    one that cannot be created or trusted raises here, at startup."""
+    if not config.standby_links:
+        return None
+    key = load_or_create_secret(config.standby_link_key_file, size_bytes=STANDBY_LINK_KEY_BYTES)
+    return StandbyImageLinks(key, ttl_seconds=config.standby_link_ttl_seconds)
 
 
 def create_notification_image_worker(

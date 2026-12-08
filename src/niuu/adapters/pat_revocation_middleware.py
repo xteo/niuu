@@ -19,6 +19,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from identity.ports import AuthorizationEvaluationError
 from niuu.domain.health_paths import DEFAULT_HEALTH_PATHS
+from niuu.domain.notifications import NOTIFICATION_STANDBY_LINK_PATTERN
 from niuu.ports.identity import HeaderAuthenticationPort, InvalidTokenError
 
 #: Exact paths served without identity: the root and per-service health
@@ -39,6 +40,12 @@ _UNAUTHENTICATED_READ_PATHS = frozenset(
 #: route itself. Exempted here the same way the workload JWKS endpoint is:
 #: a different, but equally real, authentication mechanism for this path.
 _NODE_SIGNED_PATH = re.compile(r"/api/v1/niuu/guild/nodes/[^/]+/(heartbeat|leave)")
+
+#: LEX-3052 r1: a node's signed StandBy image link carries no bearer either: the
+#: phone's notification service holds no credential, and the HMAC in the link,
+#: checked by the node that signed it, is the authority for that one rendition. An
+#: exact match on the notification-id path, never a prefix.
+_SIGNED_LINK_PATH = re.compile(NOTIFICATION_STANDBY_LINK_PATTERN)
 
 
 class PATRevocationMiddleware:
@@ -76,7 +83,10 @@ class PATRevocationMiddleware:
         if (
             scope["type"] == "http"
             and scope.get("method") in ("GET", "HEAD")
-            and scope["path"] in _UNAUTHENTICATED_READ_PATHS
+            and (
+                scope["path"] in _UNAUTHENTICATED_READ_PATHS
+                or _SIGNED_LINK_PATH.fullmatch(scope["path"])
+            )
         ):
             # Served without identity, so a credential the caller happens to
             # present grants nothing here and must not refuse the read either.

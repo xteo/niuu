@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from niuu.domain.notifications import NotificationKind, NotificationSeverity, NotificationSource
 from tests.helpers.apns_keys import generate_rsa_pem, write_p8
-from tests.support.push_fakes import Clock, FakeDeviceRepository
+from tests.support.push_fakes import Clock, FakeDeviceRepository, guild_notification
 from volundr.adapters.outbound.apns_client import ApnsClient, ApnsConfigurationError
 from volundr.adapters.outbound.http_guild_feed import HttpGuildFeed
 from volundr.adapters.outbound.json_agent_directory import JsonAgentDirectory
@@ -23,12 +23,16 @@ from volundr.config import (
     PushStandbyConfig,
     Settings,
 )
+from volundr.domain.push_ports import AgentDirectory
 from volundr.domain.services.push_gateway import PushGateway
+from volundr.domain.standby import AgentIdentity
 from volundr.push_composition import (
+    create_agent_directory,
     create_apns_client,
     create_push_gateway,
     push_gateway_settings,
     read_reader_token,
+    standby_settings,
 )
 
 LOGGING = "volundr.adapters.outbound.push_channels.LoggingNotificationChannel"
@@ -284,6 +288,9 @@ class TestReaderToken:
         await gateway.stop()
 
 
+JSON_ADAPTER = "volundr.adapters.outbound.json_agent_directory.JsonAgentDirectory"
+
+
 class TestStandby:
     """LEX-3052: ``push.gateway.live_activity.standby``."""
 
@@ -296,9 +303,16 @@ class TestStandby:
         assert standby.stale_seconds == 1200
         assert standby.sources == [NotificationSource.AGENT]
         assert set(standby.kinds) == set(NotificationKind)
-        assert standby.exclude_words == ["private", "personal", "health", "family"]
+        assert standby.exclude_words == [
+            "private",
+            "personal",
+            "health",
+            "family",
+            "voice",
+            "call",
+        ]
         assert standby.exclude_session_patterns == ["*voice-runner*", "*voice-call*"]
-        assert standby.agents_path == ""
+        assert standby.agent_directory == {}
 
     def test_settings_mapping(self, tmp_path):
         push = PushNotificationConfig(
@@ -362,7 +376,11 @@ class TestStandby:
             **push_config(
                 write_p8(tmp_path),
                 live_activity={
-                    "standby": {"enabled": True, "images": False, "agents_path": str(registry)}
+                    "standby": {
+                        "enabled": True,
+                        "images": False,
+                        "agent_directory": {"adapter": JSON_ADAPTER, "path": str(registry)},
+                    }
                 },
             )
         )
@@ -375,7 +393,12 @@ class TestStandby:
         push = PushNotificationConfig(
             **push_config(
                 write_p8(tmp_path),
-                live_activity={"standby": {"enabled": False, "agents_path": "/nope.json"}},
+                live_activity={
+                    "standby": {
+                        "enabled": False,
+                        "agent_directory": {"adapter": JSON_ADAPTER, "path": "/nope.json"},
+                    }
+                },
             )
         )
         gateway = create_push_gateway(push, object(), FakeDeviceRepository(Clock()))
@@ -390,10 +413,89 @@ class TestStandby:
                     "standby": {
                         "enabled": True,
                         "images": False,
-                        "agents_path": str(tmp_path / "missing.json"),
+                        "agent_directory": {
+                            "adapter": JSON_ADAPTER,
+                            "path": str(tmp_path / "missing.json"),
+                        },
                     }
                 },
             )
         )
         with pytest.raises(ValueError, match="agent registry .* cannot be read"):
             create_push_gateway(push, object(), FakeDeviceRepository(Clock()))
+
+
+class TestStandbyReviewRound1:
+    """LEX-3052 r1: the registry is a dynamic adapter, and the guard rails hold."""
+
+    def test_the_registry_adapter_is_any_agent_directory_class(self, tmp_path):
+        push = PushNotificationConfig(
+            **push_config(
+                write_p8(tmp_path),
+                live_activity={
+                    "standby": {
+                        "enabled": True,
+                        "images": False,
+                        "agent_directory": {
+                            "adapter": "tests.test_push_composition.StaticAgents",
+                            "names": {"lc": "Steve"},
+                        },
+                    }
+                },
+            )
+        )
+        agents = create_agent_directory(push.gateway.live_activity.standby)
+        assert isinstance(agents, StaticAgents)
+        assert agents.lookup("lc").display_name == "Steve"
+
+    def test_an_adapter_that_is_no_agent_directory_is_refused(self):
+        standby = PushStandbyConfig(
+            enabled=True, images=False, agent_directory={"adapter": "pathlib.Path"}
+        )
+        with pytest.raises(ValueError, match="is not an AgentDirectory"):
+            create_agent_directory(standby)
+
+    def test_a_registry_without_an_adapter_is_refused(self):
+        with pytest.raises(ValidationError, match="needs 'adapter'"):
+            PushStandbyConfig(agent_directory={"path": "/x.json"})
+
+    @pytest.mark.parametrize(
+        ("values", "message"),
+        [
+            ({"dwell_seconds": 9}, "greater than or equal to 10"),
+            ({"priority": 10}, "Input should be 1 or 5"),
+            ({"heartbeat_seconds": 1200, "stale_seconds": 1200}, "shorter than"),
+        ],
+    )
+    def test_the_guard_rails_refuse_a_bad_config(self, values, message):
+        with pytest.raises(ValidationError, match=message):
+            PushStandbyConfig(**values)
+
+    def test_voice_and_call_sessions_never_show_by_default(self):
+        policy = standby_settings(PushStandbyConfig(enabled=True, projects=["p"])).policy
+        for name in ("grok-voice-test", "call-notes", "Voice-Memo"):
+            notification = guild_notification(
+                "n", session_name=name, session_id="s", project_id="p"
+            )
+            assert policy.hidden_reason(notification, None) is not None, name
+        notification = guild_notification(
+            "n", session_name="recall-index", session_id="s", project_id="p"
+        )
+        assert policy.hidden_reason(notification, None) is None
+
+
+class StaticAgents(AgentDirectory):
+    """Another AgentDirectory, built from config kwargs alone."""
+
+    def __init__(self, names: dict[str, str]) -> None:
+        self._agents = {
+            session: AgentIdentity(agent_id=name.lower(), display_name=name, session=session)
+            for session, name in names.items()
+        }
+
+    def agents(self, session_name: str) -> tuple[AgentIdentity, ...]:
+        agent = self._agents.get(session_name)
+        return (agent,) if agent else ()
+
+    def health(self) -> dict[str, object]:
+        return {}

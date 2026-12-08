@@ -282,6 +282,12 @@ class GuildNotification:
     image_width: int | None = None
     image_height: int | None = None
     image_alt: str | None = None
+    #: LEX-3052 r1: the node's signed, expiring link to the StandBy rendition, which
+    #: the phone fetches without credentials; ``None`` while copying or unsigned.
+    image_standby_url: str | None = None
+    #: The recording node's Guild slug and name (the agent registry's ``host``).
+    instance_slug: str | None = None
+    instance_name: str | None = None
 
     @classmethod
     def from_feed_item(cls, item: Mapping[str, Any]) -> GuildNotification:
@@ -301,12 +307,13 @@ class GuildNotification:
             raise ValueError(f"Feed item {notification_id} has no kind or title")
         image = item.get("image")
         width = height = None
-        alt = None
+        alt = standby_url = None
         if isinstance(image, Mapping):
             image_url = _optional_text(image.get("url"))
             thumbnail_url = _optional_text(image.get("thumbnail_url"))
             width, height = _positive_int(image.get("width")), _positive_int(image.get("height"))
             alt = _optional_text(image.get("alt"))
+            standby_url = _optional_text(image.get("standby_url"))
         elif item.get("image_state") == IMAGE_PENDING_STATE:
             # A push must not wait for the copy; the paths are the same once stored.
             image_url = notification_image_url(notification_id, instance_id=instance_id)
@@ -338,6 +345,9 @@ class GuildNotification:
             image_width=width,
             image_height=height,
             image_alt=alt,
+            image_standby_url=standby_url,
+            instance_slug=_optional_text(item.get("instance_slug")),
+            instance_name=_optional_text(item.get("instance_name")),
         )
 
     def stored(self) -> dict[str, Any]:
@@ -360,6 +370,8 @@ class GuildNotification:
             "read": self.read,
             "question_ref": self.question_ref,
             "project_id": self.project_id,
+            "instance_slug": self.instance_slug,
+            "instance_name": self.instance_name,
         }
         if self.image_url:
             data["image"] = {
@@ -368,6 +380,7 @@ class GuildNotification:
                 "width": self.image_width,
                 "height": self.image_height,
                 "alt": self.image_alt,
+                "standby_url": self.image_standby_url,
             }
         return data
 

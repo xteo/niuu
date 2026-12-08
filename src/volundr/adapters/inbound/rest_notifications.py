@@ -19,7 +19,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
@@ -86,6 +86,7 @@ from volundr.domain.services.notifications import (
     QuestionStoreUnavailableError,
 )
 from volundr.domain.services.session import SessionAccessDeniedError, SessionService
+from volundr.domain.standby_links import StandbyLinkError
 
 MAX_IDEMPOTENCY_KEY_CHARS = 200
 
@@ -99,6 +100,22 @@ class NotificationImageResponse(BaseModel):
     width: int
     height: int
     alt: str | None = None
+    standby_url: str | None = Field(
+        default=None,
+        description=(
+            "LEX-3052: a signed link to the StandBy rendition, fetchable without a "
+            "credential until it expires; absent when this node serves none."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _drop_absent_standby_url(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Without a signed link the image is what it was before LEX-3052 (the feed
+        stays byte-for-byte S1's contract while ``standby_links`` is off)."""
+        data = handler(self)
+        if data.get("standby_url") is None:
+            data.pop("standby_url", None)
+        return data
 
 
 class NotificationInputRequestResponse(BaseModel):
@@ -315,6 +332,7 @@ class NotificationResponse(BaseModel):
         question_host: str = "",
         *,
         rich: bool = True,
+        standby_link: Callable[[UUID], str | None] | None = None,
     ) -> NotificationResponse:
         built = cls(
             **notification.wire(rich=rich),
@@ -322,6 +340,8 @@ class NotificationResponse(BaseModel):
             question_ref=notification.question_ref(question_host) if question_host else None,
             read=notification.seq <= read_through_seq or notification.id in read_ids,
         )
+        if built.image is not None and standby_link is not None:
+            built.image.standby_url = standby_link(notification.id)
         built._rich = rich
         return built
 
@@ -543,6 +563,7 @@ def create_notifications_router(
     # Every served item names this node's Guild instance, like the Guild feed's.
     instance_fields = notification_service.instance_fields
     question_host = notification_service.question_host
+    standby_link = notification_service.standby_link
 
     async def _session_for(session_id: UUID, principal: Principal, action: str) -> Session:
         session = await session_service.get_session(session_id)
@@ -620,6 +641,7 @@ def create_notifications_router(
                     instance_fields,
                     question_host,
                     rich=notification_service.attachments_enabled,
+                    standby_link=standby_link,
                 )
                 for n in feed.items
             ],
@@ -721,6 +743,7 @@ def create_notifications_router(
             instance_fields,
             question_host,
             rich=notification_service.attachments_enabled,
+            standby_link=standby_link,
         )
 
     @router.put(
@@ -860,6 +883,44 @@ def create_notifications_router(
         )
 
     @router.get(
+        "/notifications/{notification_id}/standby-image",
+        response_class=Response,
+        responses={
+            200: {"description": "The StandBy PNG rendition", "content": {"image/png": {}}},
+            403: {"description": "The link is not valid or has expired"},
+            404: {"description": "No such notification, or no stored image"},
+            422: {"description": "The rendition cannot be made"},
+        },
+    )
+    async def get_standby_image_by_link(
+        notification_id: UUID = Path(description="Notification id"),
+        expires: int = Query(description="Unix time the link expires (part of the signature)"),
+        signature: str = Query(min_length=1, max_length=128, description="The link's HMAC"),
+    ) -> Response:
+        """LEX-3052 r1: a notification's StandBy rendition through the signed link the
+        feed served, with no credential (the phone's notification service fetches it).
+
+        The signature, made and checked by this node, is the authority, and it opens
+        this one rendition only, until it expires. Every refusal is the same 403.
+        """
+        try:
+            image = await notification_service.standby_image_by_link(
+                notification_id, expires=expires, signature=signature
+            )
+        except StandbyLinkError as exc:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid or expired link") from exc
+        except NotificationNotFoundError as exc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        except NotificationImageError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        return Response(
+            content=image.content,
+            media_type=image.mime,
+            # Not cached past the link: a fresh link is signed for every feed read.
+            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.get(
         "/sessions/{session_id}/notifications",
         response_model=list[NotificationResponse],
         tags=["Sessions"],
@@ -885,6 +946,7 @@ def create_notifications_router(
                 instance_fields,
                 question_host,
                 rich=notification_service.attachments_enabled,
+                standby_link=standby_link,
             )
             for item in items
         ]
@@ -949,6 +1011,7 @@ def create_notifications_router(
             instance_fields,
             question_host,
             rich=notification_service.attachments_enabled,
+            standby_link=standby_link,
         )
         submitted = NotificationSubmitResponse(
             **built.model_dump(),

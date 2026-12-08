@@ -1022,8 +1022,8 @@ class PushStandbyConfig(BaseModel):
     projects: list[str] = Field(
         default_factory=list,
         description=(
-            "Forge project ids whose sessions may show. Empty: no session shows (the "
-            "slide show only sends heartbeats)."
+            "Forge project ids (not names: the feed carries only the id) whose sessions "
+            "may show. Empty: no session shows (the slide show only sends heartbeats)."
         ),
     )
     kinds: list[NotificationKind] = Field(
@@ -1038,10 +1038,12 @@ class PushStandbyConfig(BaseModel):
         ),
     )
     exclude_words: list[str] = Field(
-        default_factory=lambda: ["private", "personal", "health", "family"],
+        default_factory=lambda: ["private", "personal", "health", "family", "voice", "call"],
         description=(
             "A session never shows when one of these words is a word of its name, or of "
-            "its registered agent's id, names or role (case-insensitive)."
+            "its registered agent's id, names or role (case-insensitive; words are runs "
+            "of letters and digits, so 'call' hides 'call-notes', not 'recall'). 'voice' "
+            "and 'call' keep voice transcripts off StandBy."
         ),
     )
     exclude_session_patterns: list[str] = Field(
@@ -1051,13 +1053,16 @@ class PushStandbyConfig(BaseModel):
     exclude_agents: list[str] = Field(
         default_factory=list, description="Registered agent ids (handles) that never show."
     )
-    agents_path: str = Field(
-        default="",
+    agent_directory: dict[str, Any] = Field(
+        default_factory=dict,
         description=(
-            "The agent registry JSON ({'agents': [{handle, displayName, session, role, "
-            "aliases}]}): a session of a registered agent is titled by the agent's name. "
-            "Empty: every slide is titled by its session name. Read again when it changes; "
-            "unreadable is fatal."
+            "The agent registry, as a dynamic adapter: 'adapter' (a fully qualified "
+            "volundr.domain.push_ports.AgentDirectory class) and its kwargs, e.g. "
+            "{adapter: volundr.adapters.outbound.json_agent_directory.JsonAgentDirectory, "
+            "path: ~/.lexi/config/agents.json}. A session of a registered agent is titled "
+            "by the agent's name. Empty: every slide is titled by its session name. A "
+            "registry that cannot be built is fatal at startup; later changes that cannot "
+            "be read keep the last good registry (logged and counted in the status)."
         ),
     )
     discreet: bool = Field(
@@ -1072,7 +1077,12 @@ class PushStandbyConfig(BaseModel):
         ),
     )
     dwell_seconds: float = Field(
-        default=30.0, gt=0, description="How long each slide stays up (one push per slide)."
+        default=30.0,
+        ge=10,
+        description=(
+            "How long each slide stays up (one push per slide). At least 10 s: each "
+            "slide is a push, and Apple throttles an activity updated more often."
+        ),
     )
     cycle_slides: int = Field(
         default=12,
@@ -1082,11 +1092,12 @@ class PushStandbyConfig(BaseModel):
             "Unshown messages beyond the newest this many are skipped (counted)."
         ),
     )
-    priority: int = Field(
+    priority: Literal[1, 5] = Field(
         default=5,
-        ge=1,
-        le=10,
-        description="apns-priority of a slide or heartbeat push (5: outside Apple's budget).",
+        description=(
+            "apns-priority of a slide or heartbeat push: 5 (or 1), outside Apple's "
+            "priority-10 budget, which a slide every dwell would exhaust."
+        ),
     )
     heartbeat_seconds: float = Field(
         default=600.0,
@@ -1114,6 +1125,18 @@ class PushStandbyConfig(BaseModel):
     def _no_empty_words(self) -> "PushStandbyConfig":
         if any(not word.strip() for word in self.exclude_words):
             raise ValueError("standby.exclude_words must not contain empty words")
+        if self.heartbeat_seconds >= self.stale_seconds:
+            raise ValueError(
+                "standby.heartbeat_seconds must be shorter than standby.stale_seconds, or "
+                "the card goes stale between heartbeats"
+            )
+        directory = self.agent_directory
+        if directory and not (
+            isinstance(directory.get("adapter"), str) and directory["adapter"].strip()
+        ):
+            raise ValueError(
+                "standby.agent_directory needs 'adapter' (a fully qualified class path)"
+            )
         return self
 
 
@@ -1591,6 +1614,34 @@ class NotificationImagesConfig(BaseModel):
             "LEX-3052: the most bytes a StandBy rendition may have; the phone's "
             "notification service stores it within its memory limit. Over it, the PNG is "
             "reduced to a 256-colour palette; still over, the request fails (422)."
+        ),
+    )
+    standby_links: bool = Field(
+        default=False,
+        description=(
+            "LEX-3052: serve a signed, expiring standby_url with every stored image in "
+            "the feed, fetchable without a credential (the phone's notification service "
+            "stores a StandBy slide's thumbnail from it). Turn it on on every node whose "
+            "images should show on StandBy; off, they show as text slides."
+        ),
+    )
+    standby_link_key_file: str = Field(
+        default="~/.niuu/forge-standby-image-link.key",
+        min_length=1,
+        description=(
+            "LEX-3052: this node's HMAC key for the signed StandBy image links its feed "
+            "serves (the phone fetches the thumbnail without a credential). Generated "
+            "once with mode 0600 and never overwritten; every replica of one node must "
+            "share it."
+        ),
+    )
+    standby_link_ttl_seconds: int = Field(
+        default=900,
+        ge=60,
+        le=900,
+        description=(
+            "LEX-3052: how long a signed StandBy image link stays valid, from the feed "
+            "read that made it; the phone fetches it when the alert arrives."
         ),
     )
     cache_max_age_seconds: int = Field(

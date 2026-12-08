@@ -99,6 +99,7 @@ from volundr.domain.services.notification_attachments import (
 )
 from volundr.domain.services.notification_images import notification_event
 from volundr.domain.session_read_state import is_final_output
+from volundr.domain.standby_links import StandbyImageLinks, StandbyLinkError
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +245,7 @@ class NotificationService(NotificationRecorder):
         image_repository: NotificationImageRepository,
         image_scheduler: NotificationImageScheduler,
         image_renderer: NotificationImageRenderer | None = None,
+        standby_links: StandbyImageLinks | None = None,
         broadcaster: EventBroadcaster | None = None,
         reply_ready_enabled: bool,
         reply_title_chars: int,
@@ -273,6 +275,11 @@ class NotificationService(NotificationRecorder):
         self._images = image_repository
         self._image_scheduler = image_scheduler
         self._image_renderer = image_renderer
+        if standby_links is not None and image_renderer is None:
+            raise ValueError(
+                "notifications.images.standby_links needs the notification image renderer"
+            )
+        self._standby_links = standby_links
         self._broadcaster = broadcaster
         self._reply_ready_enabled = reply_ready_enabled
         self._reply_title_chars = reply_title_chars
@@ -1280,6 +1287,29 @@ class NotificationService(NotificationRecorder):
         if content is None:
             raise NotificationNotFoundError(f"Notification {notification_id} has no stored image")
         return content
+
+    def standby_link(self, notification_id: UUID) -> str | None:
+        """The signed StandBy image link the feed serves with a stored image (LEX-3052
+        r1); ``None`` when this node serves none (``notifications.images.standby_links``)."""
+        if self._standby_links is None:
+            return None
+        return self._standby_links.link(notification_id)
+
+    async def standby_image_by_link(
+        self, notification_id: UUID, *, expires: int, signature: str
+    ) -> NotificationImageContent:
+        """The StandBy rendition for whoever holds a valid signed link, with no
+        principal: the link is the authority, for this one rendition only.
+
+        Raises :class:`StandbyLinkError` for a link this node did not sign, or one
+        that expired or names another notification.
+        """
+        if self._standby_links is None:
+            raise StandbyLinkError("This node serves no StandBy image links")
+        self._standby_links.verify(notification_id, expires, signature)
+        if await self._repository.get(notification_id) is None:
+            raise NotificationNotFoundError(f"Notification not found: {notification_id}")
+        return await self._standby_image(notification_id)
 
     async def _standby_image(self, notification_id: UUID) -> NotificationImageContent:
         """The StandBy rendition (LEX-3052), rendered from the stored original.

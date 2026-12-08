@@ -169,12 +169,28 @@ class PushDeliveryRepository(ABC):
 
 class AgentDirectory(ABC):
     """The registered agents (LEX-3052): a session of one is titled by the agent's name
-    on the StandBy slide, never by its session name."""
+    on the StandBy slide, never by its session name.
+
+    Only building a directory may raise (a registry that cannot be read at startup).
+    Once running, :meth:`agents` never raises: a registry that turns unreadable or
+    malformed keeps its last good entries, is logged and is counted in :meth:`health`,
+    so a bad hand edit cannot stop push delivery.
+    """
 
     @abstractmethod
-    def lookup(self, session_name: str) -> AgentIdentity | None:
-        """The agent that runs as ``session_name``, or ``None`` for a plain worker.
+    def agents(self, session_name: str) -> tuple[AgentIdentity, ...]:
+        """Every registered agent that runs as ``session_name``, on any host."""
 
-        Raises ``ValueError`` when the directory cannot be read: a configured registry
-        that cannot be read is never treated as "no agents".
-        """
+    @abstractmethod
+    def health(self) -> dict[str, object]:
+        """Reload failures since start and the last one, for the gateway's status."""
+
+    def lookup(self, session_name: str, nodes: tuple[str, ...] = ()) -> AgentIdentity | None:
+        """The agent running ``session_name`` on the node known by ``nodes`` (its Guild
+        slug and name): an entry naming a ``host`` matches only a node of that slug or
+        name (case-insensitive); an entry without one matches any node."""
+        names = {node.strip().lower() for node in nodes if node and node.strip()}
+        for agent in self.agents(session_name):
+            if agent.host is None or agent.host.lower() in names:
+                return agent
+        return None

@@ -17,9 +17,15 @@ from tests.support.standby_golden import (
     STEVE,
     TALL,
     TEXT,
+    TEXT_NOTIFICATION,
+    UPDATED_AT,
     WIDE,
 )
-from volundr.domain.push import GuildNotification, swift_reference_seconds
+from volundr.domain.push import (
+    GuildNotification,
+    live_activity_content_state,
+    swift_reference_seconds,
+)
 from volundr.domain.standby import (
     EMAIL_REDACTED,
     REDACTED,
@@ -37,6 +43,7 @@ from volundr.domain.standby import (
     redact,
     slide_message,
     standby_image_path,
+    standby_link_expires,
     thumbnail_key,
     trim_markdown,
 )
@@ -320,6 +327,12 @@ class TestMarkdown:
         assert message_markdown("Done", "## Done\n\nAll green") == "## Done\n\nAll green"
 
 
+LINK = (
+    "/api/v1/forge/notifications/n-9/standby-image?expires=1790000000&signature=s"
+    "&instance_id=inst-thor"
+)
+
+
 class TestSlides:
     def test_a_slide_carries_the_agent_name_never_the_session_name_as_title(self):
         built = build_slide(
@@ -412,14 +425,21 @@ class TestSlides:
             image_width=1600,
             image_height=900,
             image_alt="chart.png",
+            image_standby_url=LINK,
         )
         item = slide_message(notification, GRACE, now=T0)
         assert item.image is not None and item.image.shape == "wide"
-        assert (
-            item.image.path
-            == "/api/v1/forge/notifications/n-9/image?variant=standby&instance_id=inst-thor"
-        )
+        assert item.image.path == LINK
+        assert standby_link_expires(LINK) == 1_790_000_000
         assert item.agent is GRACE and item.at == notification.created_at
+
+    def test_an_image_without_a_signed_link_has_no_path(self):
+        notification = guild_notification(
+            "n-9", image_url="/x", image_width=10, image_height=10, image_standby_url=None
+        )
+        assert standby_image_path(notification) is None
+        assert slide_message(notification, None, now=T0).image.path is None
+        assert standby_link_expires("/x?signature=s") is None
 
     def test_a_pending_image_has_no_standby_rendition_yet(self):
         pending = guild_notification(image_url="/api/v1/forge/notifications/n-1/image")
@@ -456,7 +476,7 @@ class TestSizeGuard:
         fitted = fit_slide(slide, self.measure(0), size - 400)
         assert fitted.trims and fitted.trims[0].startswith("markdown")
         assert self.measure(0)(fitted.slide) <= size - 400
-        assert fitted.slide["media"]["caption"] == "fleet-week.png"
+        assert fitted.slide["media"]["caption"] == WIDE.image.caption
         kept = fitted.slide["markdown"].split("\n\n")
         assert all(block in slide["markdown"].split("\n\n") for block in kept[:-1])
 
@@ -501,8 +521,13 @@ MEDIA_KEYS = {"key", "shape", "aspect", "caption"}
 
 
 class TestContract:
-    def test_the_golden_fixture_is_what_forge_sends(self):
-        golden = json.loads(GOLDEN_PATH.read_text())
+    """S1's golden fixture, copied verbatim (LEX-3051 bc3a151be): Forge builds it."""
+
+    @staticmethod
+    def golden() -> dict:
+        return json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
+
+    def test_the_golden_slides_are_what_forge_sends(self):
         built = {
             "text": build_slide(
                 TEXT, dwell_ends=DWELL_ENDS, discreet=False, images=True, media_ready=False
@@ -517,13 +542,23 @@ class TestContract:
                 DISCREET, dwell_ends=DWELL_ENDS, discreet=True, images=True, media_ready=True
             ),
         }
-        assert set(golden) == {"text", "wide", "tall", "discreet"}
+        slides = self.golden()["slides"]
+        assert set(slides) == {"text", "wide", "tall", "discreet"}
         for name, slide in built.items():
-            assert json.loads(json.dumps(slide.slide)) == golden[name], name
+            assert json.loads(json.dumps(slide.slide, ensure_ascii=False)) == slides[name], name
+
+    def test_the_golden_content_state_is_what_forge_sends(self):
+        state = live_activity_content_state(
+            [TEXT_NOTIFICATION], unread_count=1, updated_at=UPDATED_AT, origin="Thor"
+        )
+        state["slide"] = build_slide(
+            TEXT, dwell_ends=DWELL_ENDS, discreet=False, images=True, media_ready=False
+        ).slide
+        assert json.loads(json.dumps(state, ensure_ascii=False)) == self.golden()["contentState"]
 
     def test_the_golden_keys_and_types_match_the_swift_slide(self):
-        golden = json.loads(GOLDEN_PATH.read_text())
-        for slide in golden.values():
+        slides = self.golden()["slides"]
+        for slide in slides.values():
             assert REQUIRED_SLIDE_KEYS <= set(slide) <= SLIDE_KEYS
             assert isinstance(slide["at"], float) and isinstance(slide["dwellEnds"], float)
             assert isinstance(slide["discreet"], bool)
@@ -532,13 +567,11 @@ class TestContract:
                 assert {"key", "shape", "aspect"} <= set(media) <= MEDIA_KEYS
                 assert media["shape"] in {"wide", "tall"}
                 assert isinstance(media["aspect"], float)
-        assert golden["wide"]["media"]["shape"] == "wide"
-        assert golden["tall"]["media"]["shape"] == "tall"
-        assert golden["discreet"]["markdown"] == "" and "media" not in golden["discreet"]
+        assert slides["wide"]["media"]["shape"] == "wide"
+        assert slides["tall"]["media"]["shape"] == "tall"
+        assert slides["discreet"]["markdown"] == "" and "media" not in slides["discreet"]
 
     def test_dates_are_swift_reference_seconds(self):
-        golden = json.loads(GOLDEN_PATH.read_text())
-        assert golden["text"]["at"] == swift_reference_seconds(TEXT.at)
-        assert golden["text"]["dwellEnds"] - golden["text"]["at"] == 30
-        # 2026-12-08T12:19:00Z is 818,425,140 s after 2001-01-01T00:00:00Z.
-        assert golden["text"]["at"] == 818_425_140.0
+        text = self.golden()["slides"]["text"]
+        assert text["at"] == swift_reference_seconds(TEXT.at) == 817_999_980.0
+        assert swift_reference_seconds(DWELL_ENDS) == text["dwellEnds"]
