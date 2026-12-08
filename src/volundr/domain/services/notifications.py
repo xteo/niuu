@@ -328,6 +328,7 @@ class NotificationService(NotificationRecorder):
             candidates.append(
                 self._candidate(
                     context,
+                    attachments=self._attachments_enabled,
                     dedupe_key=turn_dedupe_key(context.session_id, turn_id, draft.kind),
                     draft=draft,
                     source=NotificationSource.AGENT,
@@ -351,6 +352,7 @@ class NotificationService(NotificationRecorder):
             candidates.append(
                 self._candidate(
                     context,
+                    attachments=self._attachments_enabled,
                     dedupe_key=turn_dedupe_key(
                         context.session_id, turn["id"], NotificationKind.REPLY_READY
                     ),
@@ -392,6 +394,7 @@ class NotificationService(NotificationRecorder):
         )
         candidate = self._candidate(
             context,
+            attachments=self._attachments_enabled,
             dedupe_key=attention_dedupe_key(session.id, state_since, request_id),
             draft=draft,
             source=NotificationSource.SYSTEM,
@@ -464,6 +467,7 @@ class NotificationService(NotificationRecorder):
         )
         candidate = self._candidate(
             context,
+            attachments=self._attachments_enabled,
             dedupe_key=resident_attention_dedupe_key(resident.id, resident_session_id, request_id),
             draft=draft,
             source=NotificationSource.SYSTEM,
@@ -526,6 +530,7 @@ class NotificationService(NotificationRecorder):
         context = self._resident_context(resident, resident_session_id)
         candidate = self._candidate(
             context,
+            attachments=self._attachments_enabled,
             dedupe_key=resident_notify_dedupe_key(
                 resident.id, resident_session_id, idempotency_key
             ),
@@ -593,6 +598,7 @@ class NotificationService(NotificationRecorder):
             staged = await self.stage_attachments(session, draft.attachments)
         candidate = self._candidate(
             context,
+            attachments=self._attachments_enabled,
             dedupe_key=dedupe_key,
             draft=draft,
             source=source,
@@ -679,6 +685,7 @@ class NotificationService(NotificationRecorder):
         """
         return self._candidate(
             self._context(session),
+            attachments=self._attachments_enabled,
             dedupe_key=dedupe_key,
             draft=draft,
             source=NotificationSource.SYSTEM,
@@ -702,8 +709,8 @@ class NotificationService(NotificationRecorder):
             model=session.effective_model or None,
         )
 
+    @staticmethod
     def _candidate(
-        self,
         context: _SessionContext,
         *,
         dedupe_key: str,
@@ -711,11 +718,14 @@ class NotificationService(NotificationRecorder):
         source: NotificationSource,
         session_seq: int | None,
         metadata: dict,
+        attachments: bool = True,
     ) -> NotificationCandidate:
+        # ``attachments=False``: notifications.attachments.enabled is off, so the rich
+        # fields are accepted and ignored (LEX-3057).
         refs: list = []
-        if not self._attachments_enabled:
+        if not attachments:
             draft = draft.without_rich_fields()
-        elif self._attachments is not None:
+        else:
             refs = list(draft.attachments or []) or legacy_attachment_refs(draft)
         return NotificationCandidate(
             dedupe_key=dedupe_key,
