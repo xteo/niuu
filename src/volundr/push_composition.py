@@ -76,20 +76,23 @@ def read_reader_token(path: str) -> str:
     return token
 
 
-def create_agent_directory(standby: PushStandbyConfig) -> AgentDirectory | None:
-    """The StandBy agent registry from its dynamic adapter config (LEX-3052), or
-    ``None`` when the show is off or no registry is configured. A registry that
-    cannot be built raises here, at startup."""
-    config = standby.agent_directory
-    if not standby.enabled or not config:
+def create_agent_directory(gateway: PushGatewayConfig) -> AgentDirectory | None:
+    """The agent registry from its dynamic adapter config, or ``None`` when none is
+    configured. ``push.gateway.agent_directory`` names the senders of alerts (LEX-3059)
+    and titles StandBy slides; without it the show's own
+    ``live_activity.standby.agent_directory`` (LEX-3052) serves both while the show is
+    on. A registry that cannot be built raises here, at startup."""
+    standby = gateway.live_activity.standby
+    config, setting = gateway.agent_directory, "push.gateway.agent_directory"
+    if not config and standby.enabled:
+        config = standby.agent_directory
+        setting = "push.gateway.live_activity.standby.agent_directory"
+    if not config:
         return None
     path = str(config["adapter"]).strip()
     adapter = import_class(path)
     if not (isinstance(adapter, type) and issubclass(adapter, AgentDirectory)):
-        raise ValueError(
-            f"push.gateway.live_activity.standby.agent_directory.adapter {path} is not an "
-            "AgentDirectory"
-        )
+        raise ValueError(f"{setting}.adapter {path} is not an AgentDirectory")
     return adapter(**{key: value for key, value in config.items() if key != "adapter"})
 
 
@@ -151,6 +154,10 @@ def push_gateway_settings(push: PushNotificationConfig) -> PushGatewaySettings:
             sound=alerts.sound,
             deep_link_base=alerts.deep_link_base,
             session_subtitle=alerts.session_subtitle,
+            artifact_category=alerts.artifact_category,
+            artifact_deep_link_base=alerts.artifact_deep_link_base,
+            passive_document_kinds=frozenset(kind.value for kind in alerts.passive_document_kinds),
+            ticket_prefixes=tuple(prefix.strip() for prefix in alerts.ticket_prefixes),
             batch_size=alerts.batch_size,
             lease_seconds=alerts.lease_seconds,
             max_attempts=alerts.max_attempts,
@@ -201,8 +208,8 @@ def create_push_gateway(
             "push.device_registry: postgres, or disable push.gateway"
         )
     gateway = push.gateway
-    # LEX-3052: a registry that cannot be built raises here, at startup.
-    agents = create_agent_directory(gateway.live_activity.standby)
+    # LEX-3052/3059: a registry that cannot be built raises here, at startup.
+    agents = create_agent_directory(gateway)
     return PushGateway(
         HttpGuildFeed(
             guild_url=gateway.guild_url.strip(),

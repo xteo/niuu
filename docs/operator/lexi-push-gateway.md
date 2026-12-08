@@ -84,6 +84,30 @@ curl -s http://127.0.0.1:8080/api/v1/forge/push/status | python3 -m json.tool
 - `POST /api/v1/forge/push/test {"kind": "alert", "title": "…", "body": "…"}` pushes once
   to the caller's own tokens.
 
+## Documents, senders and delivery (LEX-3059)
+
+Alerts carry what `notify` stores (contract §14, "Push"): a notification with attachments
+is a `FORGE_ARTIFACT` alert whose tap opens the primary document
+(`lexichat://artifact/<id>/<index>`), `delivery` sets the level (`passive`: quiet, no
+sound; `silent`: no alert), a named `stream` threads the alerts as `stream:<name>`,
+`supersedes` reuses the replaced alert's collapse id, and `private` shows only
+"New document from <agent>". The subtitle names the agent: give the gateway the registry
+once, for alerts and StandBy alike:
+
+```yaml
+push:
+  gateway:
+    agent_directory:
+      adapter: volundr.adapters.outbound.json_agent_directory.JsonAgentDirectory
+      path: "~/.lexi/config/agents.json"
+```
+
+Without it (a node with no registry) an alert names the ticket in the session name
+(`alerts.ticket_prefixes`, default `[LEX]`), else the session. `live_activity.standby.
+agent_directory` still works and serves alerts too while the show is on; naming two
+different registries is refused at start. The status counts `alerts_passive`,
+`alerts_silent`, `alerts_private` and `supersedes_unmatched`.
+
 ## StandBy slide show (LEX-3052, off by default)
 
 `push.gateway.live_activity.standby` makes the full-screen Live Activity in StandBy a

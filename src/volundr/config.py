@@ -963,7 +963,39 @@ class PushAlertsConfig(BaseModel):
     )
     session_subtitle: bool = Field(
         default=True,
-        description="Show the session name as the alert's subtitle when the title lacks it.",
+        description=(
+            "Show who sent the alert as its subtitle when the title lacks it: the "
+            "registered agent's first alias (push.gateway.agent_directory), else the "
+            "ticket key in the session name (LEX-3048), else the session name."
+        ),
+    )
+    artifact_category: str = Field(
+        default="FORGE_ARTIFACT",
+        min_length=1,
+        description="The category (aps.category) of an alert that carries documents.",
+    )
+    artifact_deep_link_base: str = Field(
+        default="lexichat://artifact",
+        min_length=1,
+        description=(
+            "The app link a tap on an alert with documents opens; the notification id, "
+            "the primary attachment's index and its session are appended."
+        ),
+    )
+    passive_document_kinds: list[NotificationKind] = Field(
+        default_factory=lambda: [NotificationKind.INFO],
+        description=(
+            "Kinds alerted only when they carry documents, and then passively (no "
+            "sound) under delivery auto; without documents they stay in the feed."
+        ),
+    )
+    ticket_prefixes: list[str] = Field(
+        default_factory=lambda: ["LEX"],
+        description=(
+            "Ticket prefixes whose key in a session name (lex-3048-notify → LEX-3048) "
+            "names an alert's sender when no registered agent runs the session. Empty: "
+            "such a session is named by its session name."
+        ),
     )
     batch_size: int = Field(default=20, ge=1, description="Alerts claimed per round.")
     lease_seconds: float = Field(
@@ -1324,6 +1356,20 @@ class PushGatewayConfig(BaseModel):
         default="",
         description="This server's display name, shown on a Live Activity it pushed.",
     )
+    agent_directory: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "The agent registry, as a dynamic adapter: 'adapter' (a fully qualified "
+            "volundr.domain.push_ports.AgentDirectory class) and its kwargs, e.g. "
+            "{adapter: volundr.adapters.outbound.json_agent_directory.JsonAgentDirectory, "
+            "path: ~/.lexi/config/agents.json}. An alert from a registered agent's "
+            "session names the agent (its first alias), and so does its StandBy slide. "
+            "Empty: live_activity.standby.agent_directory is used when the show is on, "
+            "else alerts name the session's ticket or the session. Setting both to "
+            "different registries is refused. A registry that cannot be built is fatal "
+            "at startup."
+        ),
+    )
     alerts: PushAlertsConfig = Field(default_factory=PushAlertsConfig)
     live_activity: PushLiveActivityConfig = Field(default_factory=PushLiveActivityConfig)
     widgets: PushWidgetsConfig = Field(default_factory=PushWidgetsConfig)
@@ -1350,6 +1396,19 @@ class PushGatewayConfig(BaseModel):
                     "image from the message's alert); set standby.images: false to show "
                     "text only"
                 )
+        directory = self.agent_directory
+        if directory and not (
+            isinstance(directory.get("adapter"), str) and directory["adapter"].strip()
+        ):
+            raise ValueError(
+                "push.gateway.agent_directory needs 'adapter' (a fully qualified class path)"
+            )
+        if directory and standby.agent_directory and directory != standby.agent_directory:
+            raise ValueError(
+                "push.gateway.agent_directory and push.gateway.live_activity.standby."
+                "agent_directory name different registries: keep one (alerts and slides "
+                "must name the same agents)"
+            )
         return self
 
 

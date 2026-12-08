@@ -68,6 +68,17 @@ SET next_attempt_at = $4, detail = $5, updated_at = now()
 COUNT_SENT_SQL = """SELECT COUNT(*) FROM forge_push_deliveries
 WHERE owner_id = $1 AND status = 'sent' AND settled_at >= $2"""
 
+# LEX-3059: the collapse id a superseding alert reuses. Rows recorded before the
+# gateway kept one collapsed under their question ref, else their own id.
+COLLAPSE_ID_SQL = """SELECT COALESCE(
+    payload->>'apns_collapse_id', payload->>'question_ref', notification_id
+) FROM forge_push_deliveries
+WHERE owner_id = $1 AND instance_id = $2
+  AND payload->>'stream' IS NOT DISTINCT FROM $3
+  AND payload->>'correlation_id' = $4
+ORDER BY created_at DESC, (payload->>'seq')::bigint DESC
+LIMIT 1"""
+
 PRUNE_SQL = """DELETE FROM forge_push_deliveries
 WHERE status <> 'pending' AND settled_at < $1"""
 
@@ -164,6 +175,14 @@ class PostgresPushDeliveryRepository(PushDeliveryRepository):
             self._detail(detail),
         )
         return result == "UPDATE 1"
+
+    async def collapse_id_of(
+        self, owner_id: str, instance_id: str, stream: str | None, correlation_id: str
+    ) -> str | None:
+        value = await self._pool.fetchval(
+            COLLAPSE_ID_SQL, owner_id, instance_id, stream, correlation_id
+        )
+        return str(value) if value else None
 
     async def count_sent_since(self, owner_id: str, since: datetime) -> int:
         return int(await self._pool.fetchval(COUNT_SENT_SQL, owner_id, since) or 0)

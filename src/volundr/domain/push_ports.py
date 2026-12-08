@@ -161,6 +161,14 @@ class PushDeliveryRepository(ABC):
         """Keep a claimed alert pending until ``retry_at``."""
 
     @abstractmethod
+    async def collapse_id_of(
+        self, owner_id: str, instance_id: str, stream: str | None, correlation_id: str
+    ) -> str | None:
+        """The ``apns-collapse-id`` of the newest recorded notification of ``owner_id``
+        on ``instance_id`` in ``stream`` with ``correlation_id`` (LEX-3059: what a
+        superseding alert reuses); ``None`` when none is recorded."""
+
+    @abstractmethod
     async def count_sent_since(self, owner_id: str, since: datetime) -> int:
         """How many alerts were sent to ``owner_id`` since ``since`` (rate limit)."""
 

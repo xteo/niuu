@@ -1115,7 +1115,11 @@ push:
       category: FORGE_ACTIVITY
       sound: default               # empty = silent
       deep_link_base: lexichat://activity
-      session_subtitle: true
+      session_subtitle: true       # the sender: agent first alias, else ticket, else session
+      artifact_category: FORGE_ARTIFACT          # LEX-3059: alerts that carry documents
+      artifact_deep_link_base: lexichat://artifact
+      passive_document_kinds: [info]             # alerted only with documents, passively
+      ticket_prefixes: [LEX]       # lex-3048-x names its alerts "LEX-3048" without an agent
       batch_size: 20
       lease_seconds: 60
       max_attempts: 5

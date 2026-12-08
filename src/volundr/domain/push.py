@@ -149,8 +149,31 @@ class LiveActivityEvent(StrEnum):
 
 
 class InterruptionLevel(StrEnum):
+    PASSIVE = "passive"
     ACTIVE = "active"
     TIME_SENSITIVE = "time-sensitive"
+
+
+# -- Rich notifications (LEX-3059, design §5) --------------------------------------
+
+#: Feed values of a notification's ``sensitivity`` and ``delivery`` (LEX-3057); a feed
+#: without them (an older node, or the flag off) means the defaults.
+SENSITIVITY_PRIVATE = "private"
+DELIVERY_AUTO = "auto"
+DELIVERY_ALERT = "alert"
+DELIVERY_PASSIVE = "passive"
+DELIVERY_SILENT = "silent"
+KNOWN_DELIVERIES: frozenset[str] = frozenset(
+    {DELIVERY_AUTO, DELIVERY_ALERT, DELIVERY_PASSIVE, DELIVERY_SILENT}
+)
+#: An attachment's feed ``role`` when it is the tap target.
+PRIMARY_ROLE = "primary"
+#: ``thread-id`` of a notification sent with an explicit ``stream``: digests stack as one.
+STREAM_THREAD_PREFIX = "stream:"
+#: The private alert (design §5.3): the real title and summary never reach APNs.
+PRIVATE_ALERT_TITLE = "Lexi"
+PRIVATE_DOCUMENT_BODY = "New document from {agent}"
+PRIVATE_NOTIFICATION_BODY = "New notification from {agent}"
 
 
 def apns_topic(bundle_id: str, push_type: ApnsPushType) -> str:
@@ -246,6 +269,63 @@ def _positive_int(value: Any) -> int | None:
 
 
 @dataclass(frozen=True)
+class AlertAttachment:
+    """What an alert needs of one attachment (LEX-3059): never its bytes or URL."""
+
+    index: int
+    role: str
+    kind: str
+    name: str | None = None
+    size: int | None = None
+    #: A thumbnail is (or will be) served for it.
+    thumb: bool = False
+
+    def stored(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "role": self.role,
+            "kind": self.kind,
+            "name": self.name,
+            "size": self.size,
+            "thumb": self.thumb,
+        }
+
+
+def _delivery(notification_id: str, value: Any) -> str:
+    if value is None:
+        return DELIVERY_AUTO
+    if value not in KNOWN_DELIVERIES:
+        raise ValueError(f"Feed item {notification_id} has an unknown delivery {value!r}")
+    return str(value)
+
+
+def _attachments(notification_id: str, value: Any) -> tuple[AlertAttachment, ...]:
+    """The feed's ``attachments`` (``index``, ``role``, ``kind``, ``label``/``name``,
+    ``size``, ``thumb_url``); raises ``ValueError`` on a malformed one."""
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ValueError(f"Feed item {notification_id} has malformed attachments")
+    parsed: list[AlertAttachment] = []
+    for entry in value:
+        index = entry.get("index") if isinstance(entry, Mapping) else None
+        if type(index) is not int or index < 0:
+            raise ValueError(f"Feed item {notification_id} has an attachment without an index")
+        parsed.append(
+            AlertAttachment(
+                index=index,
+                role=str(entry.get("role") or ""),
+                kind=str(entry.get("kind") or "other"),
+                name=_optional_text(entry.get("label")) or _optional_text(entry.get("name")),
+                size=_positive_int(entry.get("size")),
+                # The feed's thumb_url, or the flag a stored delivery row keeps.
+                thumb=bool(_optional_text(entry.get("thumb_url"))) or entry.get("thumb") is True,
+            )
+        )
+    return tuple(parsed)
+
+
+@dataclass(frozen=True)
 class GuildNotification:
     """One notification as the Guild's merged feed serves it.
 
@@ -288,6 +368,36 @@ class GuildNotification:
     #: The recording node's Guild slug and name (the agent registry's ``host``).
     instance_slug: str | None = None
     instance_name: str | None = None
+    #: LEX-3057 rich fields as the feed serves them (LEX-3059 pushes them).
+    correlation_id: str | None = None
+    sensitivity: str = "normal"
+    delivery: str = DELIVERY_AUTO
+    #: The grouping key: the one sent, else the session id (as the feed serves it).
+    stream: str | None = None
+    supersedes: str | None = None
+    attachments: tuple[AlertAttachment, ...] = ()
+    #: The ``apns-collapse-id`` the gateway chose when it recorded the notification
+    #: (a superseding one reuses the one it replaces); ``None`` before that.
+    apns_collapse_id: str | None = None
+
+    @property
+    def private(self) -> bool:
+        return self.sensitivity == SENSITIVITY_PRIVATE
+
+    @property
+    def explicit_stream(self) -> str | None:
+        """The ``stream`` the sender named; ``None`` when it is the session default."""
+        if self.stream is None or self.stream == self.session_id:
+            return None
+        return self.stream
+
+    @property
+    def primary_attachment(self) -> AlertAttachment | None:
+        """The tap target: the attachment marked primary, else the first."""
+        for attachment in self.attachments:
+            if attachment.role == PRIMARY_ROLE:
+                return attachment
+        return self.attachments[0] if self.attachments else None
 
     @classmethod
     def from_feed_item(cls, item: Mapping[str, Any]) -> GuildNotification:
@@ -348,6 +458,13 @@ class GuildNotification:
             image_standby_url=standby_url,
             instance_slug=_optional_text(item.get("instance_slug")),
             instance_name=_optional_text(item.get("instance_name")),
+            correlation_id=_optional_text(item.get("correlation_id")),
+            sensitivity=_optional_text(item.get("sensitivity")) or "normal",
+            delivery=_delivery(notification_id, item.get("delivery")),
+            stream=_optional_text(item.get("stream")),
+            supersedes=_optional_text(item.get("supersedes")),
+            attachments=_attachments(notification_id, item.get("attachments")),
+            apns_collapse_id=_optional_text(item.get("apns_collapse_id")),
         )
 
     def stored(self) -> dict[str, Any]:
@@ -372,6 +489,13 @@ class GuildNotification:
             "project_id": self.project_id,
             "instance_slug": self.instance_slug,
             "instance_name": self.instance_name,
+            "correlation_id": self.correlation_id,
+            "sensitivity": self.sensitivity,
+            "delivery": self.delivery,
+            "stream": self.stream,
+            "supersedes": self.supersedes,
+            "attachments": [attachment.stored() for attachment in self.attachments],
+            "apns_collapse_id": self.apns_collapse_id,
         }
         if self.image_url:
             data["image"] = {
@@ -429,6 +553,62 @@ def activity_deep_link(
     return f"{link}?{urlencode(query, quote_via=quote)}"
 
 
+def artifact_deep_link(
+    base: str,
+    notification_id: str,
+    index: int,
+    *,
+    instance_id: str | None = None,
+    session_id: str | None = None,
+) -> str:
+    """``<base>/<notification id>/<index>?inst=&session=`` (LEX-3059).
+
+    ``base`` is the app's artifact link (``lexichat://artifact``); the grammar is the
+    app's ``V2DeepLink.artifact``: the id one percent-encoded segment, the attachment
+    index a decimal segment, and the same ``inst``/``session`` query keys as the
+    activity link (it has no ``turn``). Absent query items are left out.
+    """
+    if index < 0:
+        raise ValueError("An attachment index is never negative")
+    link = f"{base.rstrip('/')}/{quote(notification_id, safe='')}/{index}"
+    query = [
+        (name, value) for name, value in (("inst", instance_id), ("session", session_id)) if value
+    ]
+    if not query:
+        return link
+    return f"{link}?{urlencode(query, quote_via=quote)}"
+
+
+def alert_thread_id(notification: GuildNotification) -> str | None:
+    """``stream:<stream>`` when the sender named a stream, else the session (today)."""
+    stream = notification.explicit_stream
+    if stream is not None:
+        return STREAM_THREAD_PREFIX + stream
+    return notification.session_id
+
+
+def document_summary(notification: GuildNotification) -> dict[str, Any] | None:
+    """The ``art`` key of a document alert (design §5.1): how many, and the primary's
+    index, kind, size and whether it has a thumbnail. Its name is left out of a
+    private one. ``None`` without attachments."""
+    primary = notification.primary_attachment
+    if primary is None:
+        return None
+    entry: dict[str, Any] = {"i": primary.index, "k": primary.kind}
+    if primary.name and not notification.private:
+        entry["name"] = primary.name
+    if primary.size is not None:
+        entry["size"] = primary.size
+    entry["thumb"] = primary.thumb
+    return {"n": len(notification.attachments), "primary": entry}
+
+
+def private_alert_body(notification: GuildNotification, agent_name: str) -> str:
+    """The private alert's only line (design §5.3): who sent a document or a notice."""
+    template = PRIVATE_DOCUMENT_BODY if notification.attachments else PRIVATE_NOTIFICATION_BODY
+    return template.format(agent=agent_name)
+
+
 def absolute_url(base: str, path: str | None) -> str | None:
     """``path`` on the origin ``base``; ``None`` without both. Absolute URLs pass through."""
     if not path:
@@ -453,8 +633,12 @@ def alert_payload(
     attention: bool = False,
     image_url: str | None = None,
     image_thumbnail_url: str | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
     """The alert push: what iOS shows, plus the keys the app reads on a tap.
+
+    ``thread_id`` groups the alert (LEX-3059: ``stream:<stream>``); without it the
+    alert groups by its session, as before.
 
     An ``attention`` push (a kind that needs the user) also lets the app's notification
     service extension run (``mutable-content``) and carries what it needs to show the
@@ -476,8 +660,9 @@ def alert_payload(
     payload: dict[str, Any] = {"aps": aps, "deepLink": deep_link}
     if notification is None:
         return payload
+    if thread_id or notification.session_id:
+        aps["thread-id"] = thread_id or notification.session_id
     if notification.session_id:
-        aps["thread-id"] = notification.session_id
         payload["session_id"] = notification.session_id
     payload["notification_id"] = notification.id
     payload["instance_id"] = notification.instance_id

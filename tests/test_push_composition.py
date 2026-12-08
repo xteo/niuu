@@ -19,6 +19,7 @@ from volundr.config import (
     ApnsConfig,
     PushAlertsConfig,
     PushGatewayConfig,
+    PushLiveActivityConfig,
     PushNotificationConfig,
     PushStandbyConfig,
     Settings,
@@ -444,7 +445,7 @@ class TestStandbyReviewRound1:
                 },
             )
         )
-        agents = create_agent_directory(push.gateway.live_activity.standby)
+        agents = create_agent_directory(push.gateway)
         assert isinstance(agents, StaticAgents)
         assert agents.lookup("lc").display_name == "Steve"
 
@@ -452,8 +453,9 @@ class TestStandbyReviewRound1:
         standby = PushStandbyConfig(
             enabled=True, images=False, agent_directory={"adapter": "pathlib.Path"}
         )
-        with pytest.raises(ValueError, match="is not an AgentDirectory"):
-            create_agent_directory(standby)
+        gateway = PushGatewayConfig(live_activity=PushLiveActivityConfig(standby=standby))
+        with pytest.raises(ValueError, match="standby.agent_directory.adapter .* is not an"):
+            create_agent_directory(gateway)
 
     def test_a_registry_without_an_adapter_is_refused(self):
         with pytest.raises(ValidationError, match="needs 'adapter'"):

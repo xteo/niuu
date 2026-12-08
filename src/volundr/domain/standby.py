@@ -302,6 +302,9 @@ class StandbyPolicy:
         """Why ``notification`` may not be a slide, else ``None``."""
         if not notification.session_id or not notification.session_name:
             return "not a session message"
+        if notification.private:
+            # LEX-3059: a private notification never shows its content on a lock screen.
+            return "it is private"
         if notification.kind not in self.kinds:
             return f"kind {notification.kind!r} is not shown"
         if notification.source not in self.sources:

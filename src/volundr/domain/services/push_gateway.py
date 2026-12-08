@@ -42,9 +42,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -57,8 +58,12 @@ from volundr.domain.push import (
     APNS_MAX_COLLAPSE_ID_BYTES,
     APNS_PRIORITY_IMMEDIATE,
     APNS_PRIORITY_POWER_SAVING,
+    DELIVERY_ALERT,
+    DELIVERY_PASSIVE,
+    DELIVERY_SILENT,
     LIVE_ACTIVITY_MAX_ITEMS,
     LIVE_ACTIVITY_TITLE_CHARS,
+    PRIVATE_ALERT_TITLE,
     ApnsPush,
     ApnsPushType,
     ApnsResult,
@@ -72,11 +77,15 @@ from volundr.domain.push import (
     absolute_url,
     activity_deep_link,
     alert_payload,
+    alert_thread_id,
     apns_topic,
+    artifact_deep_link,
     background_payload,
     clip,
+    document_summary,
     live_activity_content_state,
     live_activity_payload,
+    private_alert_body,
     question_state_payload,
     shorten,
     token_fingerprint,
@@ -115,6 +124,7 @@ NO_ALERT_DEVICE = "The owner has no alert device registered"
 QUESTION_POSITION_PREFIX = "questions:"
 ALERTS_DISABLED = "Alerts are switched off (push.gateway.alerts.enabled)"
 ALREADY_READ = "Already read when the gateway picked it up"
+SILENT_DELIVERY = "Sent with delivery=silent: in the feed only, no alert"
 
 #: Tokens pushed on every new notification, whatever its kind. The alert token is
 #: among them for the silent background push.
@@ -155,8 +165,21 @@ class AlertSettings:
     max_attempts: int
     backoff_base_seconds: float
     backoff_max_seconds: float
+    #: LEX-3059: a notification with documents: its category and the app link a tap
+    #: opens (``<base>/<id>/<primary index>``).
+    artifact_category: str = "FORGE_ARTIFACT"
+    artifact_deep_link_base: str = "lexichat://artifact"
+    #: Kinds alerted only when they carry documents, passively under delivery auto.
+    passive_document_kinds: frozenset[str] = frozenset({"info"})
+    #: Ticket prefixes (``LEX``) whose key in a session name (``lex-3048-notify``)
+    #: names the sender of an alert when no registered agent runs the session.
+    ticket_prefixes: tuple[str, ...] = ("LEX",)
 
     def __post_init__(self) -> None:
+        if not self.artifact_deep_link_base:
+            raise ValueError("alerts artifact_deep_link_base must not be empty")
+        if any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", p) for p in self.ticket_prefixes):
+            raise ValueError("alerts ticket_prefixes must be letters and digits, e.g. LEX")
         if self.batch_size < 1 or self.max_attempts < 1 or self.body_chars < 1:
             raise ValueError("alerts batch_size, max_attempts and body_chars must be >= 1")
         if self.lease_seconds <= 0 or self.max_age_seconds <= 0:
@@ -335,6 +358,13 @@ class PushGatewayStats:
     #: longer show (its agent became excluded), and thumbnail links left off an alert
     #: for too little life left.
     standby_withdrawn: int = 0
+    #: LEX-3059: alerts sent passive, held back as delivery=silent, sent private, and
+    #: superseding notifications whose earlier one the gateway never recorded (pruned,
+    #: or read before it ran), which therefore keep their own collapse id.
+    alerts_passive: int = 0
+    alerts_silent: int = 0
+    alerts_private: int = 0
+    supersedes_unmatched: int = 0
     standby_links_too_old: int = 0
     last_tick_at: datetime | None = None
     last_error: str = ""
@@ -392,6 +422,18 @@ class PushGateway:
     ) -> None:
         self._feed = feed
         self._agents = agents
+        prefixes = settings.alerts.ticket_prefixes
+        #: LEX-3059: a ticket key in a session name (``lex-3048-x`` → ``LEX-3048``).
+        self._ticket_pattern = (
+            re.compile(
+                r"(?<![A-Za-z0-9])("
+                + "|".join(re.escape(prefix) for prefix in prefixes)
+                + r")-(\d+)(?![0-9])",
+                re.IGNORECASE,
+            )
+            if prefixes
+            else None
+        )
         self._local_events = local_events
         self._devices = devices
         self._deliveries = deliveries
@@ -745,11 +787,45 @@ class PushGateway:
             }
             if not items and not advanced:
                 break
+            items = await self._with_collapse_ids(items)
             fresh.extend(await self._deliveries.record(items, advanced))
             positions.update(advanced)
             # A full page may have more behind it: read those nodes again.
             nodes = [node for node, page in pages.items() if len(page.items) >= limit]
         return fresh
+
+    async def _with_collapse_ids(self, items: list[GuildNotification]) -> list[GuildNotification]:
+        """``items`` (in recorded order) with the ``apns-collapse-id`` each alert uses.
+
+        A question's alerts share its ref (LEX-1932). A notification that
+        ``supersedes`` a correlation id reuses the collapse id of the newest earlier
+        notification of the same owner, node and stream with that correlation id
+        (LEX-3059, the same scope Forge supersedes in), so on the device the newer
+        alert replaces the older one, along a whole chain. Every other alert collapses
+        under its own id, as before.
+        """
+        chosen: dict[tuple[str, str, str | None, str], str] = {}
+        out: list[GuildNotification] = []
+        for item in items:
+            collapse_id = item.question_ref or item.id
+            if item.supersedes and not item.question_ref:
+                key = (item.owner_id, item.instance_id, item.stream, item.supersedes)
+                earlier = chosen.get(key) or await self._deliveries.collapse_id_of(*key)
+                if earlier is None:
+                    self.stats.supersedes_unmatched += 1
+                    logger.info(
+                        "Notification %s supersedes %r, which the gateway never recorded in "
+                        "stream %r: its alert replaces nothing",
+                        item.id,
+                        item.supersedes,
+                        item.stream,
+                    )
+                collapse_id = earlier or collapse_id
+            if item.correlation_id:
+                key = (item.owner_id, item.instance_id, item.stream, item.correlation_id)
+                chosen[key] = collapse_id
+            out.append(replace(item, apns_collapse_id=collapse_id))
+        return out
 
     # -- Alerts ------------------------------------------------------------
 
@@ -793,7 +869,7 @@ class PushGateway:
                     f"Rate limit: at most {limit.max_count} alerts per {limit.window_seconds}s",
                 )
                 return
-        thumbnail = self._standby_thumbnail(notification)
+        thumbnail = None if notification.private else self._standby_thumbnail(notification)
         results = [
             await self._send(device, self._alert_push(notification, device, now, thumbnail))
             for device in devices
@@ -804,10 +880,16 @@ class PushGateway:
             self._media_sent.add(notification.id)
             self.stats.standby_thumbnails_attached += 1
         if accepted:
+            level = self._alert_level(notification)
+            if level is InterruptionLevel.PASSIVE:
+                self.stats.alerts_passive += 1
+            if notification.private:
+                self.stats.alerts_private += 1
+            passive = " (passive)" if level is InterruptionLevel.PASSIVE else ""
             await self._settle(
                 delivery,
                 PushDeliveryStatus.SENT,
-                f"APNs accepted {accepted} of {len(results)} devices",
+                f"APNs accepted {accepted} of {len(results)} devices{passive}",
             )
             return
         detail = "APNs: " + "; ".join(sorted({result.describe() for result in results}))
@@ -928,7 +1010,10 @@ class PushGateway:
         alerts = self._settings.alerts
         if not alerts.enabled:
             return ALERTS_DISABLED
-        if notification.kind not in alerts.kinds:
+        if self._alert_level(notification) is None:
+            self.stats.alerts_silent += 1
+            return SILENT_DELIVERY
+        if notification.kind not in alerts.kinds and not self._document_kind(notification):
             return f"Kind {notification.kind!r} is not alerted (push.gateway.alerts.kinds)"
         if severity_rank(notification.severity) < severity_rank(alerts.min_severity):
             return f"Below the alert severity {alerts.min_severity.value!r}"
@@ -947,6 +1032,49 @@ class PushGateway:
             )
         return None
 
+    def _document_kind(self, notification: GuildNotification) -> bool:
+        """A kind alerted only for documents, carrying some (design §8: ``info``)."""
+        return bool(notification.attachments) and (
+            notification.kind in self._settings.alerts.passive_document_kinds
+        )
+
+    def _alert_level(self, notification: GuildNotification) -> InterruptionLevel | None:
+        """How the alert interrupts (LEX-3059, design §8); ``None``: no alert at all.
+
+        ``passive`` lands quietly, ``silent`` stays in the feed, ``alert`` keeps the
+        kind's rule (time-sensitive for the attention kinds, else active), and ``auto``
+        does too, except a document of a passive-document kind, which is passive.
+        """
+        alerts = self._settings.alerts
+        if notification.delivery == DELIVERY_SILENT:
+            return None
+        if notification.delivery == DELIVERY_PASSIVE:
+            return InterruptionLevel.PASSIVE
+        if notification.delivery != DELIVERY_ALERT and self._document_kind(notification):
+            return InterruptionLevel.PASSIVE
+        if notification.kind in alerts.attention_kinds:
+            return InterruptionLevel.TIME_SENSITIVE
+        return InterruptionLevel.ACTIVE
+
+    def sender_name(self, notification: GuildNotification) -> str | None:
+        """Who an alert says it is from (LEX-3059): the registered agent's first alias,
+        else a ticket key in the session name (``LEX-3048``, ``alerts.ticket_prefixes``),
+        else the session name."""
+        agent = self._agent(notification)
+        if agent is not None:
+            return agent.aliases[0] if agent.aliases else agent.display_name
+        session_name = notification.session_name
+        if not session_name:
+            return None
+        ticket = self._ticket_pattern.search(session_name) if self._ticket_pattern else None
+        if ticket is not None:
+            return f"{ticket.group(1).upper()}-{ticket.group(2)}"
+        return session_name
+
+    def _private_sender(self, notification: GuildNotification) -> str:
+        """The name in a private alert's line: the sender, else this server."""
+        return self.sender_name(notification) or self._settings.origin_label or "Forge"
+
     def _alert_push(
         self,
         notification: GuildNotification,
@@ -956,45 +1084,79 @@ class PushGateway:
     ) -> ApnsPush:
         alerts = self._settings.alerts
         attention = notification.kind in alerts.attention_kinds
-        level = InterruptionLevel.TIME_SENSITIVE if attention else InterruptionLevel.ACTIVE
+        level = self._alert_level(notification)
+        if level is None:
+            raise ValueError(f"Notification {notification.id} is delivered silently: no alert")
+        passive = level is InterruptionLevel.PASSIVE
         priority = (
             APNS_PRIORITY_POWER_SAVING
-            if notification.kind in alerts.low_priority_kinds
+            if passive or notification.kind in alerts.low_priority_kinds
             else APNS_PRIORITY_IMMEDIATE
         )
-        session_name = notification.session_name
-        subtitle = (
-            session_name
-            if alerts.session_subtitle and session_name and session_name not in notification.title
-            else None
-        )
-        base = self._settings.public_api_url
-        payload = alert_payload(
-            title=notification.title,
-            body=shorten(notification.body, alerts.body_chars),
-            subtitle=subtitle,
-            deep_link=activity_deep_link(
+        private = notification.private
+        sender = self.sender_name(notification)
+        shows_sender = alerts.session_subtitle and not private
+        subtitle = sender if shows_sender and sender and sender not in notification.title else None
+        title, body = notification.title, shorten(notification.body, alerts.body_chars)
+        if private:
+            # Design §5.3: the lock screen never shows what it is; the tap still opens it.
+            title, body = (
+                PRIVATE_ALERT_TITLE,
+                private_alert_body(notification, self._private_sender(notification)),
+            )
+        primary = notification.primary_attachment
+        if primary is not None:
+            category = alerts.artifact_category
+            deep_link = artifact_deep_link(
+                alerts.artifact_deep_link_base,
+                notification.id,
+                primary.index,
+                instance_id=notification.instance_id,
+                session_id=notification.session_id,
+            )
+        else:
+            category = alerts.category
+            deep_link = activity_deep_link(
                 alerts.deep_link_base,
                 notification.id,
                 instance_id=notification.instance_id,
                 session_id=notification.session_id,
                 turn_id=notification.turn_id,
-            ),
+            )
+        base = self._settings.public_api_url
+        payload = alert_payload(
+            title=title,
+            body=body,
+            subtitle=subtitle,
+            deep_link=deep_link,
             interruption_level=level,
-            category=alerts.category,
-            sound=alerts.sound,
+            category=category,
+            sound="" if passive else alerts.sound,
             notification=notification,
             attention=attention,
-            image_url=absolute_url(base, notification.image_url),
-            image_thumbnail_url=absolute_url(base, notification.image_thumbnail_url),
+            image_url=None if private else absolute_url(base, notification.image_url),
+            image_thumbnail_url=(
+                None if private else absolute_url(base, notification.image_thumbnail_url)
+            ),
+            thread_id=alert_thread_id(notification),
         )
+        summary = document_summary(notification)
+        if summary is not None:
+            payload["art"] = summary
+            if primary is not None and primary.thumb:
+                payload["aps"]["mutable-content"] = 1
+        if private:
+            # The service extension fetches the real title once the phone is unlocked.
+            payload["aps"]["mutable-content"] = 1
+            payload["private"] = True
         if thumbnail is not None:
             # LEX-3052: the notification service stores it in the app group under key.
             payload["aps"]["mutable-content"] = 1
             payload[STANDBY_THUMBNAIL_PAYLOAD_KEY] = thumbnail
         # LEX-1932: a question's alerts (ask, remind, replace, resolve) share its ref, so
         # each replaces the last one in place and the app removes it by that identifier.
-        collapse_id = notification.question_ref or notification.id
+        # LEX-3059: a superseding notification reuses the one it replaces (set on ingest).
+        collapse_id = notification.apns_collapse_id or notification.question_ref or notification.id
         if len(collapse_id.encode("utf-8")) > APNS_MAX_COLLAPSE_ID_BYTES:
             logger.error(
                 "Alert for %s goes without apns-collapse-id: %r is over APNs' %d bytes "
@@ -1160,9 +1322,20 @@ class PushGateway:
                 retry = True
         return retry
 
-    @staticmethod
-    def _owner_items(owner_id: str, page: GuildFeedPage) -> list[GuildNotification]:
-        return [item for item in page.items if item.owner_id == owner_id][:LIVE_ACTIVITY_MAX_ITEMS]
+    def _owner_items(self, owner_id: str, page: GuildFeedPage) -> list[GuildNotification]:
+        """The owner's newest items as the Lock Screen may show them: a private one
+        (LEX-3059) says only who sent it, never its title or body."""
+        items = [item for item in page.items if item.owner_id == owner_id]
+        return [
+            replace(
+                item,
+                title=private_alert_body(item, self._private_sender(item)),
+                body="",
+            )
+            if item.private
+            else item
+            for item in items[:LIVE_ACTIVITY_MAX_ITEMS]
+        ]
 
     def _content_state(
         self,

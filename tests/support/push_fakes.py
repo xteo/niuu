@@ -12,6 +12,7 @@ from niuu.domain.notifications import NotificationSeverity
 from volundr.domain.models import DevicePlatform, DeviceToken
 from volundr.domain.ports import PushTokenRegistry
 from volundr.domain.push import (
+    AlertAttachment,
     ApnsPush,
     ApnsResult,
     GuildNotification,
@@ -83,6 +84,13 @@ def guild_notification(
     image_standby_url: str | None = None,
     instance_slug: str | None = None,
     instance_name: str | None = None,
+    question_ref: str | None = None,
+    correlation_id: str | None = None,
+    sensitivity: str = "normal",
+    delivery: str = "auto",
+    stream: str | None = None,
+    supersedes: str | None = None,
+    attachments: tuple[AlertAttachment, ...] = (),
 ) -> GuildNotification:
     return GuildNotification(
         id=notification_id,
@@ -109,6 +117,14 @@ def guild_notification(
         image_standby_url=image_standby_url,
         instance_slug=instance_slug,
         instance_name=instance_name,
+        question_ref=question_ref,
+        correlation_id=correlation_id,
+        sensitivity=sensitivity,
+        delivery=delivery,
+        # As a Forge feed serves it: the session when the sender named none.
+        stream=stream if stream is not None else session_id,
+        supersedes=supersedes,
+        attachments=attachments,
     )
 
 
@@ -397,6 +413,23 @@ class FakePushDeliveryRepository(PushDeliveryRepository):
                 )
             )
         return claimed
+
+    async def collapse_id_of(
+        self, owner_id: str, instance_id: str, stream: str | None, correlation_id: str
+    ) -> str | None:
+        matches = [
+            row
+            for row in self.rows.values()
+            if row.notification.owner_id == owner_id
+            and row.notification.instance_id == instance_id
+            and row.notification.stream == stream
+            and row.notification.correlation_id == correlation_id
+        ]
+        if not matches:
+            return None
+        newest = max(matches, key=lambda row: (row.created_at, row.notification.seq))
+        n = newest.notification
+        return n.apns_collapse_id or n.question_ref or n.id
 
     def _claimed(self, delivery: PushDelivery) -> _Row | None:
         row = self.rows.get((delivery.notification.instance_id, delivery.notification.id))
