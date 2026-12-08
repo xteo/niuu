@@ -229,6 +229,7 @@ class TestDeadlineAndLegacy:
         forge.routes[("PUT", f"{PRESENTED}/{PDF_ID}")] = lambda r: httpx.Response(
             200, json={"file_id": PDF_ID, "url": None}
         )
+        forge.routes[("POST", STAGE)] = _staged_answer  # attachments on
         result = await _call(
             flushing,
             "notify",
@@ -245,7 +246,9 @@ class TestDeadlineAndLegacy:
         log = next(i for i, p in enumerate(paths) if p[1].endswith("/log"))
         assert paths.index(("PUT", f"{PRESENTED}/{MD_ID}")) < log
         assert paths.index(("PUT", f"{PRESENTED}/{PDF_ID}")) < log
-        assert not any(r.url.path == STAGE for r in forge.requests)  # Forge maps them
+        # Only the question "are attachments on?" was staged; Forge maps the files.
+        probes = [json.loads(r.content) for r in forge.requests if r.url.path == STAGE]
+        assert probes == [{"attachments": []}]
         [entry] = _turns(forge)
         draft = draft_from_log_payload(entry["payload"])[1]
         assert draft.image.file_id == MD_ID and draft.attachments is None
@@ -255,6 +258,7 @@ class TestDeadlineAndLegacy:
     ) -> None:
         folder = _stage(flushing, MD_ID, b"\x89PNG", name="chart.png")
         (folder / "refused.json").write_text("{}")
+        forge.routes[("POST", STAGE)] = _staged_answer
         result = await _call(flushing, "notify", {**NOTIFY, "image": {"file_id": MD_ID}})
         assert result["isError"] is False, result
         warning = result["structuredContent"]["attachments_warning"]
@@ -271,11 +275,45 @@ class TestDeadlineAndLegacy:
 
         monkeypatch.setattr(host_module, "upload_presented_file", hang)
         flushing._settings.presented_durable.inline_upload_timeout_seconds = 0.05
+        forge.routes[("POST", STAGE)] = _staged_answer
         result = await _call(flushing, "notify", {**NOTIFY, "image": {"file_id": MD_ID}})
         assert result["isError"] is False
         warning = result["structuredContent"]["attachments_warning"]
         assert "presented_durable.inline_upload_timeout_seconds" in warning
         assert len(_turns(forge)) == 1
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            lambda r: httpx.Response(200, json={"enabled": False, "attachments": []}),
+            lambda r: httpx.Response(404, json={"detail": "Not Found"}),  # an older Forge
+        ],
+        ids=["flag-off", "older-forge"],
+    )
+    async def test_with_attachments_off_an_old_call_is_exactly_as_before(
+        self, flushing, forge, monkeypatch, answer
+    ) -> None:
+        """r2 item 6 (Opus L2): no durability wait and no "recorded missing" warning."""
+        folder = _stage(flushing, MD_ID, b"\x89PNG", name="chart.png")
+        (folder / "refused.json").write_text("{}")  # Forge could never keep it
+        uploads: list[str] = []
+
+        async def upload(*args, **kwargs):
+            uploads.append("upload")
+            await asyncio.sleep(5)
+
+        monkeypatch.setattr(host_module, "upload_presented_file", upload)
+        forge.routes[("POST", STAGE)] = answer
+        result = await _call(flushing, "notify", {**NOTIFY, "image": {"file_id": MD_ID}})
+        assert result["isError"] is False, result
+        assert "attachments_warning" not in result["structuredContent"]
+        assert uploads == []
+        assert len(_turns(forge)) == 1
+
+    async def test_a_notify_without_files_asks_nothing(self, flushing, forge) -> None:
+        result = await _call(flushing, "notify", NOTIFY)
+        assert result["isError"] is False
+        assert not any(r.url.path == STAGE for r in forge.requests)
 
 
 class TestTimeoutOrder:
@@ -309,3 +347,19 @@ class TestTimeoutOrder:
     def test_the_facade_must_outwait_the_node(self) -> None:
         with pytest.raises(ValueError, match="guild_notification_attachment_timeout_seconds"):
             Settings(guild_notification_attachment_timeout_seconds=60)
+
+    def test_a_forge_with_attachments_off_starts_whatever_its_timeouts(self) -> None:
+        """r2 item 10 (Opus L9): the order is checked only when attachments are on."""
+        off = {"attachments": {"enabled": False, "fetch_timeout_seconds": 300}}
+        Settings(notifications=off, guild_notification_attachment_timeout_seconds=60)
+        with pytest.raises(ValueError, match="guild_notification_attachment_timeout_seconds"):
+            Settings(notifications={"attachments": {"fetch_timeout_seconds": 300}})
+
+
+class TestGraceFloor:
+    def test_the_grace_period_is_at_least_an_hour(self) -> None:
+        """r2 item 9 (Opus L8): a copied test value cannot free staged pins at once."""
+        with pytest.raises(ValueError, match="unreferenced_grace_seconds"):
+            Settings(notifications={"attachments": {"unreferenced_grace_seconds": 60}})
+        grace = Settings(notifications={"attachments": {"unreferenced_grace_seconds": 3600}})
+        assert grace.notifications.attachments.unreferenced_grace_seconds == 3600

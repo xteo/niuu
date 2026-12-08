@@ -8,7 +8,10 @@ Pinned files (LEX-3057): a notification attachment holds its file in
 ``{root}/_pinned/{sha256}``, a hard link to the session's copy. The bytes are stored
 once, and deleting the session removes only its own name for them, so the pinned
 copy stays (D2: kept forever). Where the filesystem has no hard links, the pin is a
-copy.
+copy, made only when the caller admitted it under the quota (``allow_copy``).
+
+Pinning, unpinning and the guarded delete run under one lock, so "was this pinned
+since the cutoff?" and the removal are one step against a concurrent pin (r2).
 """
 
 from __future__ import annotations
@@ -20,11 +23,13 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
 from volundr.domain.presented_files import (
+    PinCopyRequiredError,
     PresentedFile,
     PresentedFileConflictError,
     PresentedFileStore,
@@ -43,6 +48,7 @@ class LocalPresentedFileStore(PresentedFileStore):
 
     def __init__(self, root: str = "~/.niuu/presented-files") -> None:
         self._root = Path(root).expanduser()
+        self._pin_lock = threading.Lock()
 
     def _dir(self, session_id: UUID, file_id: str) -> Path:
         if not is_presented_file_id(file_id):
@@ -61,8 +67,10 @@ class LocalPresentedFileStore(PresentedFileStore):
     ) -> PresentedFile:
         return await asyncio.to_thread(self._put, session_id, file_id, name, mime, data, origin)
 
-    async def delete(self, session_id: UUID, file_id: str) -> bool:
-        return await asyncio.to_thread(self._delete, session_id, file_id)
+    async def delete(
+        self, session_id: UUID, file_id: str, *, unused_since: datetime | None = None
+    ) -> bool:
+        return await asyncio.to_thread(self._delete, session_id, file_id, unused_since)
 
     async def get(self, session_id: UUID, file_id: str) -> tuple[PresentedFile, Path] | None:
         return await asyncio.to_thread(self._get, session_id, file_id)
@@ -73,48 +81,67 @@ class LocalPresentedFileStore(PresentedFileStore):
     async def total_bytes(self) -> int:
         return await asyncio.to_thread(self._total_bytes)
 
-    async def pin(self, session_id: UUID, file_id: str) -> PresentedFile:
-        return await asyncio.to_thread(self._pin, session_id, file_id)
+    async def pin(
+        self, session_id: UUID, file_id: str, *, allow_copy: bool = False
+    ) -> PresentedFile:
+        return await asyncio.to_thread(self._pin, session_id, file_id, allow_copy)
 
     async def get_pinned(self, sha256: str) -> Path | None:
         return await asyncio.to_thread(self._get_pinned, sha256)
 
-    async def unpin(self, sha256: str) -> bool:
-        return await asyncio.to_thread(self._unpin, sha256)
+    async def unpin(self, sha256: str, *, unused_since: datetime | None = None) -> bool:
+        return await asyncio.to_thread(self._unpin, sha256, unused_since)
 
     async def pinned_before(self, cutoff: datetime) -> list[str]:
         return await asyncio.to_thread(self._pinned_before, cutoff)
 
-    async def files_with_origin(self, origin: str, stored_before: datetime) -> list[PresentedFile]:
-        return await asyncio.to_thread(self._files_with_origin, origin, stored_before)
+    async def files_with_origin(self, origin: str, unused_since: datetime) -> list[PresentedFile]:
+        return await asyncio.to_thread(self._files_with_origin, origin, unused_since)
 
     def _pinned_path(self, sha256: str) -> Path:
         if not _SHA256.fullmatch(sha256):
             raise ValueError("invalid sha256")
         return self._root / _PINNED / sha256
 
-    def _pin(self, session_id: UUID, file_id: str) -> PresentedFile:
-        stored = self._get(session_id, file_id)
-        if stored is None:
-            raise LookupError(f"presented file {file_id} is not stored for session {session_id}")
-        record, content = stored
-        target = self._pinned_path(record.sha256)
-        if self._get_pinned(record.sha256) is not None:
-            # Renew the pin's time (its ctime), so a fresh send of bytes an old,
-            # unreferenced pin holds is not swept before its notification lands.
-            os.utime(target)
+    def _pin(self, session_id: UUID, file_id: str, allow_copy: bool) -> PresentedFile:
+        with self._pin_lock:
+            stored = self._get(session_id, file_id)
+            if stored is None:
+                raise LookupError(
+                    f"presented file {file_id} is not stored for session {session_id}"
+                )
+            record, content = stored
+            # Renew the session copy's time (its mtime): a url copy restaged by its
+            # file_id must not be swept before its notification lands (r2 item 2).
+            try:
+                os.utime(content)
+            except FileNotFoundError:
+                raise LookupError(
+                    f"presented file {file_id} of session {session_id} was deleted"
+                ) from None
+            target = self._pinned_path(record.sha256)
+            if self._get_pinned(record.sha256) is not None:
+                try:
+                    # Renew the pin's time (its ctime), so a fresh send of bytes an
+                    # old, unreferenced pin holds is not swept before it lands.
+                    os.utime(target)
+                    return record
+                except FileNotFoundError:
+                    pass  # unpinned in between: pin it again below
+            target.parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
+            try:
+                os.link(content, target)
+            except FileExistsError:
+                pass  # a concurrent pin of the same bytes won; same digest, same content
+            except OSError as exc:
+                # No hard link here (EXDEV across mounts, EPERM on exFAT/SMB/FUSE): the
+                # pin must be a copy, which takes room the caller admits first. It is
+                # written beside the pin and renamed into place, so a reader never
+                # sees a partial file.
+                if not allow_copy:
+                    raise PinCopyRequiredError(sha256=record.sha256, size=record.size) from exc
+                self._copy_atomic(content, target)
             return record
-        target.parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
-        try:
-            os.link(content, target)
-        except FileExistsError:
-            pass  # a concurrent pin of the same bytes won; same digest, same content
-        except OSError:
-            # No hard link here (EXDEV across mounts, EPERM on exFAT/SMB/FUSE): keep a
-            # copy instead. It is written beside the pin and renamed into place, so a
-            # reader never sees a partial file.
-            self._copy_atomic(content, target)
-        return record
 
     @staticmethod
     def _copy_atomic(source: Path, target: Path) -> None:
@@ -138,12 +165,19 @@ class LocalPresentedFileStore(PresentedFileStore):
             return None
         return path
 
-    def _unpin(self, sha256: str) -> bool:
-        path = self._get_pinned(sha256)
-        if path is None:
-            return False
-        path.unlink(missing_ok=True)
-        return True
+    def _unpin(self, sha256: str, unused_since: datetime | None) -> bool:
+        with self._pin_lock:
+            path = self._get_pinned(sha256)
+            if path is None:
+                return False
+            if unused_since is not None:
+                try:
+                    if path.stat().st_ctime >= unused_since.timestamp():
+                        return False  # pinned again since the caller decided
+                except FileNotFoundError:
+                    return False
+            path.unlink(missing_ok=True)
+            return True
 
     def _pinned_before(self, cutoff: datetime) -> list[str]:
         """Pins whose inode last changed (linked, copied or renewed) before ``cutoff``.
@@ -166,7 +200,7 @@ class LocalPresentedFileStore(PresentedFileStore):
                 continue  # unpinned meanwhile
         return sorted(out)
 
-    def _files_with_origin(self, origin: str, stored_before: datetime) -> list[PresentedFile]:
+    def _files_with_origin(self, origin: str, unused_since: datetime) -> list[PresentedFile]:
         if not self._root.is_dir():
             return []
         out = []
@@ -181,16 +215,23 @@ class LocalPresentedFileStore(PresentedFileStore):
             found = self._get(session_id, folder.name)
             if found is None:
                 continue
-            record = found[0]
-            if record.origin == origin and record.stored_at < stored_before:
+            record, content = found
+            if record.origin == origin and not _used_since(record, content, unused_since):
                 out.append(record)
         return sorted(out, key=lambda record: (record.stored_at, record.file_id))
 
-    def _delete(self, session_id: UUID, file_id: str) -> bool:
-        if self._get(session_id, file_id) is None:
-            return False
-        shutil.rmtree(self._dir(session_id, file_id))
-        return True
+    def _delete(self, session_id: UUID, file_id: str, unused_since: datetime | None) -> bool:
+        if unused_since is None:
+            if self._get(session_id, file_id) is None:
+                return False
+            shutil.rmtree(self._dir(session_id, file_id))
+            return True
+        with self._pin_lock:
+            found = self._get(session_id, file_id)
+            if found is None or _used_since(found[0], found[1], unused_since):
+                return False
+            shutil.rmtree(self._dir(session_id, file_id))
+            return True
 
     def _total_bytes(self) -> int:
         """Sum of stored bytes: session copies and pinned copies, each inode once."""
@@ -307,3 +348,13 @@ class LocalPresentedFileStore(PresentedFileStore):
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
+
+
+def _used_since(record: PresentedFile, content: Path, cutoff: datetime) -> bool:
+    """Stored, or pinned (which renews the copy's mtime), at or after ``cutoff``."""
+    if record.stored_at >= cutoff:
+        return True
+    try:
+        return content.stat().st_mtime >= cutoff.timestamp()
+    except FileNotFoundError:
+        return False

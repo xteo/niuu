@@ -12,12 +12,11 @@ arrives and passes the conditional and range headers both ways, so ``206``,
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 import httpx
 from fastapi import HTTPException, status
-from starlette.background import BackgroundTask
 from starlette.responses import Response, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -89,7 +88,12 @@ async def stream_remote_attachment(
     *,
     headers: Mapping[str, str],
 ) -> Response:
-    """GET ``url`` as a stream and answer with it; a node's refusal is re-raised as is."""
+    """GET ``url`` as a stream and answer with it; a node's refusal is re-raised as is.
+
+    The upstream response and ``client`` are closed by whoever ends first: a failed
+    send, a refusal, or the body generator's ``finally`` (a finished, failed or
+    abandoned stream alike).
+    """
     request = client.build_request("GET", url, headers=dict(headers))
     try:
         upstream = await client.send(request, stream=True)
@@ -98,6 +102,9 @@ async def stream_remote_attachment(
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY, f"the node did not answer ({type(exc).__name__})"
         ) from exc
+    except BaseException:
+        await client.aclose()
+        raise
     if upstream.status_code not in _STREAMED_STATUSES:
         try:
             await upstream.aread()
@@ -105,20 +112,23 @@ async def stream_remote_attachment(
             await upstream.aclose()
             await client.aclose()
         raise HTTPException(upstream.status_code, _detail(upstream))
-
-    async def close() -> None:
-        await upstream.aclose()
-        await client.aclose()
-
     passed = {
         name: value for name in PASSED_RESPONSE_HEADERS if (value := upstream.headers.get(name))
     }
     return StreamingResponse(
-        upstream.aiter_raw(),
-        status_code=upstream.status_code,
-        headers=passed,
-        background=BackgroundTask(close),
+        _body(upstream, client), status_code=upstream.status_code, headers=passed
     )
+
+
+async def _body(upstream: httpx.Response, client: httpx.AsyncClient) -> AsyncIterator[bytes]:
+    try:
+        async for chunk in upstream.aiter_raw():
+            yield chunk
+    finally:
+        try:
+            await upstream.aclose()
+        finally:
+            await client.aclose()
 
 
 def _detail(response: httpx.Response) -> Any:

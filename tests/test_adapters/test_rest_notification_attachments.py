@@ -8,8 +8,10 @@ fetcher and the session repository.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
@@ -42,6 +44,7 @@ from volundr.domain.notifications import (
     FetchedImage,
     Notification,
     NotificationAttachment,
+    NotificationAttachmentError,
     NotificationImage,
     NotificationImageError,
     NotificationImageTooLargeError,
@@ -505,28 +508,88 @@ class TestStagingBudget:
     async def test_over_the_hourly_budget_is_429_until_the_hour_passes(self, tmp_path):
         env = Env(tmp_path / "budget", budget=len(PDF) + len(MARKDOWN))
         session = await env.session()
-        md = await env.present(session, "d.md", MARKDOWN)
-        pdf = await env.present(session, "n.pdf", PDF)
-        assert (
-            env.submit(session, attachments=[{"file_id": md}], idempotency_key="a").status_code
-            == 201
-        )
-        refused = env.submit(
-            session, attachments=[{"file_id": md}, {"file_id": pdf}], idempotency_key="b"
-        )
+        env.fetcher.bodies["https://example.com/d.md"] = MARKDOWN
+        env.fetcher.bodies["https://example.com/n.pdf"] = PDF
+        md_url, pdf_url = {"url": "https://example.com/d.md"}, {"url": "https://example.com/n.pdf"}
+        assert env.submit(session, attachments=[md_url], idempotency_key="a").status_code == 201
+        refused = env.submit(session, attachments=[md_url, pdf_url], idempotency_key="b")
         assert refused.status_code == 429
+        assert len(env.fetcher.calls) == 3  # both urls were fetched, then refused
+        env.fetcher.calls.clear()
+        env.now += 1
+        assert env.submit(session, attachments=[pdf_url], idempotency_key="c").status_code == 201
+        spent = env.submit(session, attachments=[md_url], idempotency_key="d")
+        assert spent.status_code == 429
+        assert env.fetcher.calls == [("https://example.com/n.pdf", MAX_ATTACHMENT_BYTES)]
+        refused = env.submit(session, attachments=[md_url, pdf_url], idempotency_key="b")
         detail = refused.json()["detail"]
         assert detail["code"] == "attachment_rate_limited"
         assert "notifications.attachments.session_staging_bytes_per_hour" in detail["message"]
-        assert env.resolver.stats.rate_limited == 1
+        assert env.resolver.stats.rate_limited == 3
         other = await env.session()
-        other_md = await env.present(other, "d.md", MARKDOWN)
-        assert env.submit(other, attachments=[{"file_id": other_md}]).status_code == 201
+        assert env.submit(other, attachments=[md_url, pdf_url]).status_code == 201
         env.now += 3601
-        again = env.submit(
-            session, attachments=[{"file_id": md}, {"file_id": pdf}], idempotency_key="b"
-        )
+        again = env.submit(session, attachments=[md_url, pdf_url], idempotency_key="b")
         assert again.status_code == 201
+
+    async def test_resending_a_presented_file_costs_nothing(self, tmp_path):
+        """r2 item 3 (Opus L4): a hard-linked pin adds no bytes, so it is not charged."""
+        env = Env(tmp_path / "budget", budget=1)
+        session = await env.session()
+        pdf = await env.present(session, "n.pdf", PDF)
+        for key in ("a", "b", "c"):
+            response = env.submit(session, attachments=[{"file_id": pdf}], idempotency_key=key)
+            assert response.status_code == 201, response.text
+        assert env.resolver.stats.rate_limited == 0
+        assert env.resolver._spent == {}
+
+    async def test_two_concurrent_full_budget_sends_one_is_refused(self, tmp_path):
+        """r2 item 3: the budget is reserved before the next await, so two sends of one
+        session cannot both fit; the refusal is counted, the winner is charged once."""
+        env = Env(tmp_path / "budget", budget=len(PDF))
+        session = await env.session()
+        env.fetcher.bodies["https://example.com/a.pdf"] = PDF
+        env.fetcher.bodies["https://example.com/b.pdf"] = PDF
+        results = await asyncio.gather(
+            env.resolver.stage(
+                session.id, [NotificationAttachmentRef(url="https://example.com/a.pdf")]
+            ),
+            env.resolver.stage(
+                session.id, [NotificationAttachmentRef(url="https://example.com/b.pdf")]
+            ),
+            return_exceptions=True,
+        )
+        refused = [r for r in results if isinstance(r, NotificationAttachmentError)]
+        staged = [r for r in results if not isinstance(r, BaseException)]
+        assert len(refused) == 1 and len(staged) == 1
+        assert refused[0].code == "attachment_rate_limited"
+        assert env.resolver.stats.rate_limited == 1
+        assert [c.size for c in env.resolver._spent[session.id]] == [len(PDF)]
+
+    async def test_a_failed_send_gives_its_budget_back_and_empty_sessions_are_dropped(
+        self, tmp_path, monkeypatch
+    ):
+        """r2 item 3: refund on failure; no per-session entry outlives its window."""
+        env = Env(tmp_path / "budget", budget=len(PDF))
+        session = await env.session()
+        env.fetcher.bodies["https://example.com/a.pdf"] = PDF
+
+        async def down(candidates):
+            raise NotificationStoreUnavailableError("database is down")
+
+        monkeypatch.setattr(env.store.feed, "project", down)
+        client = TestClient(env.client.app, raise_server_exceptions=False)
+        body = {"kind": "milestone", "title": "t", "idempotency_key": "k"}
+        body["attachments"] = [{"url": "https://example.com/a.pdf"}]
+        url = f"{PREFIX}/sessions/{session.id}/notifications"
+        assert client.post(url, json=body, headers=headers()).status_code >= 500
+        assert env.resolver._spent == {}  # refunded, and the empty entry dropped
+        monkeypatch.undo()
+        assert env.submit(session, attachments=body["attachments"]).status_code == 201
+        assert session.id in env.resolver._spent
+        env.now += 3601
+        await env.resolver.sweep()
+        assert env.resolver._spent == {}
 
     async def test_url_bytes_count_and_a_refusal_keeps_no_copy(self, tmp_path):
         env = Env(tmp_path / "budget", budget=len(PDF) - 1)
@@ -535,6 +598,231 @@ class TestStagingBudget:
         response = env.submit(session, attachments=[{"url": "https://example.com/a.pdf"}])
         assert response.status_code == 429
         assert _copies(env, session) == set() and _pins(env) == set()
+
+
+def _backdate_copy(env: Env, session: Session, file_id: str, seconds: float) -> None:
+    """Make a stored copy look stored (and last pinned) ``seconds`` ago."""
+    folder = env.files._root / str(session.id) / file_id
+    meta = json.loads((folder / "meta.json").read_text())
+    old = datetime.now(UTC) - timedelta(seconds=seconds)
+    meta["stored_at"] = old.isoformat()
+    (folder / "meta.json").write_text(json.dumps(meta))
+    os.utime(folder / "content", (old.timestamp(), old.timestamp()))
+
+
+async def _project_turn(env: Env, session: Session, file_id: str, turn_id: str) -> str:
+    draft = NotificationDraft(kind="milestone", title=turn_id, attachments=[{"file_id": file_id}])
+    turn = build_notification_turn(
+        draft, turn_id=turn_id, session_id=session.id, created_at="2026-12-08T10:00:00Z"
+    )
+    entry = SessionLogEntry(
+        session_id=session.id,
+        seq=1,
+        kind="conversation.turn",
+        payload={"type": "conversation.turn", "turn": turn},
+        ts=datetime.now(UTC),
+    )
+    [created] = await env.service.project_log_entries(session, [entry])
+    return str(created.id)
+
+
+def _racing_referenced(env: Env, during_first_read):
+    """The references as read *before* ``during_first_read`` commits a notification."""
+    real = env.resolver._referenced
+    calls: list[list[str]] = []
+
+    async def referenced(digests: list[str]) -> set[str]:
+        snapshot = await real(digests)
+        calls.append(list(digests))
+        if len(calls) == 1:
+            await during_first_read()
+        return snapshot
+
+    env.resolver._referenced = referenced
+    return calls
+
+
+class TestFreeingRacesACommit:
+    """r2 item 1 (Codex P1, Opus M1): a projection that commits while a sweep or a
+    release is deciding never loses its pin (D2)."""
+
+    async def test_a_sweep_keeps_a_pin_a_projection_commits_meanwhile(self, env):
+        session = await env.session()
+        md = await env.present(session, "d.md", MARKDOWN)
+        staged = env.client.post(
+            f"{PREFIX}/sessions/{session.id}/notifications/attachments",
+            json={"attachments": [{"file_id": md}]},
+            headers=headers(),
+        )
+        assert staged.status_code == 200  # handed on; its turn never came: an orphan
+        projected: list[str] = []
+
+        async def commit_a_turn() -> None:
+            projected.append(await _project_turn(env, session, md, "nt_race"))
+
+        _racing_referenced(env, commit_a_turn)
+        later = datetime.now(UTC) + timedelta(seconds=GRACE + 1)
+        result = await env.resolver.sweep(now=later)
+        [nid] = projected
+        assert env.feed()[nid]["attachments"][0]["state"] == "ready"
+        assert result.unpinned == []
+        assert _pins(env) == {_sha(MARKDOWN)}
+        assert env.get(nid, 0).content == MARKDOWN
+
+    async def test_a_release_keeps_a_pin_a_projection_commits_meanwhile(self, env):
+        failed, other = await env.session(), await env.session()
+        md = await env.present(failed, "d.md", MARKDOWN)
+        same = await env.present(other, "same.md", MARKDOWN)
+        batch = await env.resolver.stage(failed.id, [NotificationAttachmentRef(file_id=md)])
+        assert batch.new_pins == [_sha(MARKDOWN)]
+        projected: list[str] = []
+
+        async def commit_a_turn() -> None:
+            projected.append(await _project_turn(env, other, same, "nt_other"))
+
+        _racing_referenced(env, commit_a_turn)
+        await env.resolver.release(batch)  # the send that staged it failed
+        [nid] = projected
+        assert env.feed()[nid]["attachments"][0]["state"] == "ready"
+        assert _pins(env) == {_sha(MARKDOWN)}
+        await env.delete_session(other)
+        assert env.get(nid, 0).content == MARKDOWN
+
+    async def test_a_projection_holds_its_digests_until_it_returns(self, env, monkeypatch):
+        session = await env.session()
+        md = await env.present(session, "d.md", MARKDOWN)
+        project = env.store.feed.project
+        seen: list[dict] = []
+
+        async def observing(candidates):
+            seen.append(dict(env.resolver._held))
+            return await project(candidates)
+
+        monkeypatch.setattr(env.store.feed, "project", observing)
+        await _project_turn(env, session, md, "nt_held")
+        assert seen == [{_sha(MARKDOWN): 1}]
+        assert env.resolver._held == {}
+
+    async def test_a_failed_record_after_commit_keeps_the_referenced_url_copy(
+        self, env, monkeypatch
+    ):
+        """r2 item 7 (Opus L6): release never deletes a copy a notification references."""
+        session = await env.session()
+        env.fetcher.bodies["https://example.com/a.pdf"] = PDF
+
+        async def broken(notification):
+            raise RuntimeError("announcing failed after the commit")
+
+        monkeypatch.setattr(env.service, "_apply_supersedes", broken)
+        client = TestClient(env.client.app, raise_server_exceptions=False)
+        body = {"kind": "milestone", "title": "t", "idempotency_key": "k"}
+        body["attachments"] = [{"url": "https://example.com/a.pdf"}]
+        url = f"{PREFIX}/sessions/{session.id}/notifications"
+        assert client.post(url, json=body, headers=headers()).status_code == 500
+        [item] = env.feed().values()
+        assert item["attachments"][0]["state"] == "ready"
+        [recorded] = (await env.store.feed.get(UUID(item["id"]))).attachments
+        assert _copies(env, session) == {recorded.file_id}  # still there for its receipt
+        assert _pins(env) == {_sha(PDF)}
+        assert env.resolver.stats.released_copies == 0
+
+
+class TestRestagedUrlCopy:
+    async def test_restaging_renews_the_copy_so_the_sweep_keeps_it(self, env):
+        """r2 item 2 (Codex P2): restaging a url copy by its file_id after the grace
+        period renews the copy too, so its turn still finds it."""
+        session = await env.session()
+        env.fetcher.bodies["https://example.com/a.pdf"] = PDF
+
+        def stage(ref: dict) -> dict:
+            response = env.client.post(
+                f"{PREFIX}/sessions/{session.id}/notifications/attachments",
+                json={"attachments": [ref]},
+                headers=headers(),
+            )
+            assert response.status_code == 200, response.text
+            return response.json()["attachments"][0]
+
+        copy_id = stage({"url": "https://example.com/a.pdf"})["file_id"]
+        _backdate_copy(env, session, copy_id, GRACE + 60)
+        assert stage({"file_id": copy_id})["file_id"] == copy_id  # restaged, settled
+        result = await env.resolver.sweep()
+        assert result.deleted_copies == []
+        nid = await _project_turn(env, session, copy_id, "nt_restaged")
+        assert env.feed()[nid]["attachments"][0]["state"] == "ready"
+
+    async def test_an_unused_copy_past_its_grace_is_still_swept(self, env):
+        session = await env.session()
+        env.fetcher.bodies["https://example.com/a.pdf"] = PDF
+        response = env.client.post(
+            f"{PREFIX}/sessions/{session.id}/notifications/attachments",
+            json={"attachments": [{"url": "https://example.com/a.pdf"}]},
+            headers=headers(),
+        )
+        copy_id = response.json()["attachments"][0]["file_id"]
+        _backdate_copy(env, session, copy_id, GRACE + 60)
+        assert (await env.resolver.sweep()).deleted_copies == [copy_id]
+
+
+def _no_hard_links(monkeypatch) -> None:
+    def no_link(src, dst):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(os, "link", no_link)
+
+
+class TestCopiedPinsAreAdmitted:
+    """r2 item 4 (Codex P2): a pin that must be a full copy is admitted under the
+    quota, and at send time charged to the session's budget."""
+
+    async def test_a_copied_pin_over_the_quota_is_refused_and_counted(self, tmp_path, monkeypatch):
+        data = b"x" * 54
+        env = Env(tmp_path / "q", quota=54)
+        session = await env.session()
+        file_id = await env.present(session, "a.txt", data)
+        _no_hard_links(monkeypatch)
+        response = env.client.post(
+            f"{PREFIX}/sessions/{session.id}/notifications/attachments",
+            json={"attachments": [{"file_id": file_id}]},
+            headers=headers(),
+        )
+        assert response.status_code == 507
+        assert response.json()["detail"]["code"] == "storage_full"
+        assert (env.resolver.stats.storage_full, env.quota.refusals) == (1, 1)
+        assert await env.files.total_bytes() == 54
+        assert _pins(env) == set()
+
+    async def test_a_copied_pin_that_fits_is_kept_and_charged(self, tmp_path, monkeypatch):
+        env = Env(tmp_path / "q", quota=200)
+        session = await env.session()
+        file_id = await env.present(session, "a.md", MARKDOWN)
+        _no_hard_links(monkeypatch)
+        assert env.submit(session, attachments=[{"file_id": file_id}]).status_code == 201
+        assert await env.files.total_bytes() == 2 * len(MARKDOWN)
+        assert [c.size for c in env.resolver._spent[session.id]] == [len(MARKDOWN)]
+
+    async def test_a_copied_pin_over_the_budget_is_429(self, tmp_path, monkeypatch):
+        env = Env(tmp_path / "q", budget=len(MARKDOWN) - 1)
+        session = await env.session()
+        file_id = await env.present(session, "a.md", MARKDOWN)
+        _no_hard_links(monkeypatch)
+        response = env.submit(session, attachments=[{"file_id": file_id}])
+        assert response.status_code == 429
+        assert _pins(env) == set() and env.resolver.stats.rate_limited == 1
+
+    async def test_a_projection_that_cannot_fit_its_copy_records_it_missing(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        env = Env(tmp_path / "q", quota=len(MARKDOWN))
+        session = await env.session()
+        file_id = await env.present(session, "a.md", MARKDOWN)
+        _no_hard_links(monkeypatch)
+        nid = await _project_turn(env, session, file_id, "nt_full")
+        assert env.feed()[nid]["attachments"][0]["state"] == "missing"
+        [recorded] = (await env.store.feed.get(UUID(nid))).attachments
+        assert "presented_files.max_total_bytes" in recorded.error
+        assert (env.resolver.stats.storage_full, env.resolver.stats.missing) == (1, 1)
+        assert await env.files.total_bytes() == len(MARKDOWN)
 
 
 class TestRefusals:
@@ -781,7 +1069,22 @@ class TestStageRoute:
         assert response.status_code == 404
         assert response.json()["detail"]["code"] == "attachment_not_found"
         assert env.client.post(url, json=missing, headers=headers("owner-b")).status_code == 403
-        assert env.client.post(url, json={"attachments": []}, headers=headers()).status_code == 422
+        assert env.client.post(url, json={}, headers=headers()).status_code == 422
+        too_many = {"attachments": [{"file_id": "pf_" + "2" * 32}] * 11}
+        assert env.client.post(url, json=too_many, headers=headers()).status_code == 422
+
+    async def test_an_empty_stage_only_asks_whether_attachments_are_kept(self, tmp_path):
+        """r2 item 6: the broker's question before an old-shape notify stages nothing."""
+        for enabled in (True, False):
+            env = Env(tmp_path / str(enabled), enabled=enabled)
+            session = await env.session()
+            response = env.client.post(
+                f"{PREFIX}/sessions/{session.id}/notifications/attachments",
+                json={"attachments": []},
+                headers=headers(),
+            )
+            assert response.json() == {"enabled": enabled, "attachments": []}
+            assert env.resolver.stats.staged == 0
 
     async def test_two_primaries_are_422_naming_the_field(self, env):
         """r1 item 6: the same rule as the notify body, never a 500."""

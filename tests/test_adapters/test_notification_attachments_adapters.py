@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -37,7 +38,7 @@ from volundr.domain.notifications import (
     NotificationAttachmentState,
     NotificationQuery,
 )
-from volundr.domain.presented_files import PresentedFileQuota
+from volundr.domain.presented_files import PinCopyRequiredError, PresentedFileQuota
 from volundr.domain.services.notification_attachments import NotificationAttachmentResolver
 from volundr.notification_composition import create_notification_attachment_resolver
 
@@ -221,7 +222,12 @@ class TestLocalStorePinning:
             raise OSError(errno_, "no hard links here")
 
         monkeypatch.setattr(os, "link", no_link)
-        assert await store.pin(session, FILE_ID) == record
+        # r2 item 4: a copy takes room, so it is made only once the caller admitted it.
+        with pytest.raises(PinCopyRequiredError) as needed:
+            await store.pin(session, FILE_ID)
+        assert (needed.value.sha256, needed.value.size) == (record.sha256, 3)
+        assert await store.get_pinned(record.sha256) is None
+        assert await store.pin(session, FILE_ID, allow_copy=True) == record
         path = await store.get_pinned(record.sha256)
         assert path.read_bytes() == b"# a"
         assert os.stat(path).st_ino != os.stat(tmp_path / str(session) / FILE_ID / "content").st_ino
@@ -239,6 +245,70 @@ class TestLocalStorePinning:
         (tmp_path / "_pinned" / first.sha256).write_bytes(b"same")  # someone else's link
         await store.pin(s2, FILE_ID)
         assert (await store.get_pinned(first.sha256)).read_bytes() == b"same"
+
+
+class TestLocalStoreGuardedFreeing:
+    """r2: the store re-checks a pin's or copy's time at the moment it removes it."""
+
+    async def test_a_pin_unpinned_between_check_and_renewal_is_linked_again(
+        self, tmp_path, monkeypatch
+    ):
+        """r2 item 8 (Opus L7): FileNotFoundError from the renewal falls through."""
+        store = LocalPresentedFileStore(str(tmp_path))
+        session = uuid4()
+        record = await store.put(session, FILE_ID, name="a.md", mime="text/plain", data=b"# a")
+        await store.pin(session, FILE_ID)
+        pinned = tmp_path / "_pinned" / record.sha256
+        utime = os.utime
+
+        def racing_utime(path, *args, **kwargs):
+            if Path(path) == pinned:
+                pinned.unlink()  # an unpin lands right here
+                raise FileNotFoundError(2, "No such file or directory", str(path))
+            return utime(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "utime", racing_utime)
+        assert await store.pin(session, FILE_ID) == record
+        assert (await store.get_pinned(record.sha256)).read_bytes() == b"# a"
+
+    async def test_unpin_keeps_a_pin_renewed_since_the_cutoff(self, tmp_path):
+        store = LocalPresentedFileStore(str(tmp_path))
+        session = uuid4()
+        record = await store.put(session, FILE_ID, name="a.md", mime="text/plain", data=b"# a")
+        await store.pin(session, FILE_ID)
+        before = datetime.now(UTC) - timedelta(seconds=60)
+        assert await store.unpin(record.sha256, unused_since=before) is False
+        assert await store.get_pinned(record.sha256) is not None
+        after = datetime.now(UTC) + timedelta(seconds=60)
+        assert await store.unpin(record.sha256, unused_since=after) is True
+        assert await store.unpin(record.sha256, unused_since=after) is False
+
+    async def test_a_pin_renews_the_session_copy_for_the_sweep(self, tmp_path):
+        """r2 item 2: the session copy's last use is its mtime, renewed by every pin."""
+        store = LocalPresentedFileStore(str(tmp_path))
+        session = uuid4()
+        record = await store.put(
+            session, FILE_ID, name="a", mime="text/plain", data=b"u", origin="notification_url"
+        )
+        content = tmp_path / str(session) / FILE_ID / "content"
+        old = (datetime.now(UTC) - timedelta(days=2)).timestamp()
+        os.utime(content, (old, old))
+        meta = tmp_path / str(session) / FILE_ID / "meta.json"
+        meta.write_text(
+            meta.read_text().replace(
+                record.stored_at.isoformat(),
+                (datetime.now(UTC) - timedelta(days=2)).isoformat(),
+            )
+        )
+        cutoff = datetime.now(UTC) - timedelta(days=1)
+        [listed] = await store.files_with_origin("notification_url", cutoff)
+        assert listed.file_id == FILE_ID
+        await store.pin(session, FILE_ID)  # restaged
+        assert await store.files_with_origin("notification_url", cutoff) == []
+        assert await store.delete(session, FILE_ID, unused_since=cutoff) is False
+        later = datetime.now(UTC) + timedelta(seconds=60)
+        assert await store.delete(session, FILE_ID, unused_since=later) is True
+        assert await store.delete(session, FILE_ID, unused_since=later) is False
 
 
 class TestRestClient:

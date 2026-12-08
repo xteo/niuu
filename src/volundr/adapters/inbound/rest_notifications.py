@@ -388,7 +388,13 @@ class NotificationAttachmentsStageRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    attachments: list[NotificationAttachmentRef] = Field(min_length=1, max_length=MAX_ATTACHMENTS)
+    attachments: list[NotificationAttachmentRef] = Field(
+        max_length=MAX_ATTACHMENTS,
+        description=(
+            "The attachments to stage. Empty asks only whether this Forge keeps "
+            "attachments (``enabled``) and stages nothing"
+        ),
+    )
 
     @field_validator("attachments")
     @classmethod
@@ -396,7 +402,7 @@ class NotificationAttachmentsStageRequest(BaseModel):
         cls, value: list[NotificationAttachmentRef]
     ) -> list[NotificationAttachmentRef]:
         # The same rule as the notify body: two primaries is a 422, not a 500.
-        return with_primary(value)
+        return with_primary(value) if value else value
 
 
 class StagedAttachmentResponse(BaseModel):
@@ -971,6 +977,12 @@ def create_notifications_router(
         session = await _session_for(session_id, principal, "emit_event")
         if not notification_service.attachments_enabled:
             return NotificationAttachmentsStageResponse(enabled=False, attachments=[])
+        if not body.attachments:
+            # The broker's question before an old-shape notify (LEX-3057 r2): does
+            # this Forge list the call's files as attachments?
+            return NotificationAttachmentsStageResponse(
+                enabled=notification_service.attachment_resolver is not None, attachments=[]
+            )
         try:
             batch = await notification_service.stage_attachments(session, body.attachments)
         except NotificationAttachmentError as exc:

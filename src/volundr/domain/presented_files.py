@@ -50,6 +50,21 @@ class PresentedFileQuotaError(Exception):
         )
 
 
+class PinCopyRequiredError(Exception):
+    """Pinning needs a full copy of the bytes (the filesystem has no hard links).
+
+    A copy takes ``size`` more bytes of the host's store, so the caller admits it under
+    :class:`PresentedFileQuota` first and pins again with ``allow_copy=True``
+    (LEX-3057 r2).
+    """
+
+    def __init__(self, *, sha256: str, size: int) -> None:
+        self.sha256, self.size = sha256, size
+        super().__init__(
+            f"pinning {sha256} needs a {size}-byte copy: this filesystem has no hard links"
+        )
+
+
 class PresentedFileQuota:
     """The host's total budget for durable copies (LEX-1514).
 
@@ -131,8 +146,15 @@ class PresentedFileStore(ABC):
         different bytes under the same id raise :class:`PresentedFileConflictError`."""
 
     @abstractmethod
-    async def delete(self, session_id: UUID, file_id: str) -> bool:
-        """Remove one stored file; ``False`` when it was not stored."""
+    async def delete(
+        self, session_id: UUID, file_id: str, *, unused_since: datetime | None = None
+    ) -> bool:
+        """Remove one stored file; ``False`` when it was not stored.
+
+        With ``unused_since``, the file is removed only when it was last stored or
+        pinned before that time, checked at the moment of removal: a file a pin just
+        renewed is kept (LEX-3057 r2).
+        """
 
     @abstractmethod
     async def get(self, session_id: UUID, file_id: str) -> tuple[PresentedFile, Path] | None:
@@ -148,13 +170,21 @@ class PresentedFileStore(ABC):
         included and identical stored bytes counted once."""
 
     @abstractmethod
-    async def pin(self, session_id: UUID, file_id: str) -> PresentedFile:
+    async def pin(
+        self, session_id: UUID, file_id: str, *, allow_copy: bool = False
+    ) -> PresentedFile:
         """Keep this file's bytes past its session (LEX-3057): a notification holds it.
 
         The bytes are kept once per ``sha256``, forever (D2) while a notification
         references them, and survive :meth:`delete_session`. Raises ``LookupError``
-        when the file is not stored. Pinning a file already pinned keeps the bytes
-        and renews the pin's time (see :meth:`pinned_before`).
+        when the file is not stored. Pinning renews the time of the pin (see
+        :meth:`pinned_before`) and of the session's copy (see
+        :meth:`files_with_origin`).
+
+        A pin is a second name for the same bytes. Where the filesystem cannot give
+        one, the pin must be a full copy, which takes room in the store: that raises
+        :class:`PinCopyRequiredError` unless ``allow_copy`` says the caller admitted
+        the copy under the quota.
         """
 
     @abstractmethod
@@ -162,11 +192,13 @@ class PresentedFileStore(ABC):
         """The path of the pinned bytes with this digest, or ``None`` when absent."""
 
     @abstractmethod
-    async def unpin(self, sha256: str) -> bool:
+    async def unpin(self, sha256: str, *, unused_since: datetime | None = None) -> bool:
         """Drop the pin with this digest (the session copies stay); ``False`` when none.
 
         Only for pins no notification references: a staged attachment whose send
-        failed or never came.
+        failed or never came. With ``unused_since``, the pin is dropped only when it
+        was last pinned before that time, checked atomically with the removal, so a
+        pin renewed meanwhile is kept (LEX-3057 r2).
         """
 
     @abstractmethod
@@ -174,8 +206,9 @@ class PresentedFileStore(ABC):
         """Digests of the pins last pinned before ``cutoff``."""
 
     @abstractmethod
-    async def files_with_origin(self, origin: str, stored_before: datetime) -> list[PresentedFile]:
-        """Every stored file with this ``origin`` stored before ``stored_before``."""
+    async def files_with_origin(self, origin: str, unused_since: datetime) -> list[PresentedFile]:
+        """Every stored file with this ``origin`` last stored or pinned before
+        ``unused_since``."""
 
 
 def is_tailnet_host(host: str) -> bool:

@@ -3239,16 +3239,30 @@ def create_volundr_router(
         instance, _ = await _find_session_owner(
             service, principal, request, session_id, embedded_app=embedded_forge_app
         )
-        remote = await _request_remote(
-            instance,
-            request,
-            method="POST",
-            path=f"/sessions/{session_id}/notifications/attachments",
-            params=_forward_params(request, drop=_FLEET_SELECTORS),
-            json_body=body,
-            embedded_app=embedded_forge_app,
-            timeout=notification_attachment_timeout_seconds,
-        )
+        try:
+            remote = await _request_remote(
+                instance,
+                request,
+                method="POST",
+                path=f"/sessions/{session_id}/notifications/attachments",
+                params=_forward_params(request, drop=_FLEET_SELECTORS),
+                json_body=body,
+                embedded_app=embedded_forge_app,
+                timeout=notification_attachment_timeout_seconds,
+            )
+        except httpx.TimeoutException as exc:
+            # The node is still copying past the facade's budget: a timeout the
+            # broker can name, not a 500 (r2 item 11).
+            raise HTTPException(
+                status.HTTP_504_GATEWAY_TIMEOUT,
+                "the node did not finish staging within "
+                f"{notification_attachment_timeout_seconds:g} s "
+                "(guild_notification_attachment_timeout_seconds)",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, f"the node did not answer ({type(exc).__name__})"
+            ) from exc
         try:
             payload = remote.json()
         except ValueError:

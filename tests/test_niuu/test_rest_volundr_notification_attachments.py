@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
+import pytest
 import respx
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -14,6 +16,7 @@ from fastapi.testclient import TestClient
 from httpx import Response as HttpxResponse
 
 from identity.adapters.identity import AllowAllIdentityAdapter
+from niuu.adapters.inbound.attachment_proxy import stream_remote_attachment
 from niuu.adapters.inbound.rest_volundr import create_volundr_router
 from tests.test_niuu.test_rest_volundr import StubInstanceService, _headers
 from tests.test_niuu.test_rest_volundr_notifications import LOCAL, REMOTE, URL, _item, _page
@@ -279,3 +282,82 @@ def test_staging_and_submit_on_a_remote_node_get_the_attachment_timeout():
         headers=_headers(),
     )
     assert submitted.calls[0].request.extensions["timeout"]["read"] == 77.0
+
+
+@respx.mock
+def test_staging_on_a_remote_node_maps_timeouts_to_504_and_errors_to_502():
+    """r2 item 11 (Opus L10): the staging route answers like the GET route."""
+    respx.get("http://remote/api/v1/forge/sessions/s9").mock(
+        return_value=httpx.Response(200, json={"id": "s9"})
+    )
+    staged = respx.post("http://remote/api/v1/forge/sessions/s9/notifications/attachments")
+    client = _client([LOCAL, REMOTE], embedded_forge_app=_embedded(), attachment_timeout=77.0)
+    url = "/api/v1/forge/sessions/s9/notifications/attachments"
+    body = {"attachments": [{"file_id": "pf_" + "2" * 32}]}
+    staged.side_effect = httpx.ReadTimeout("slow")
+    slow = client.post(url, json=body, headers=_headers())
+    assert slow.status_code == 504
+    assert "guild_notification_attachment_timeout_seconds" in slow.json()["detail"]
+    staged.side_effect = httpx.ConnectError("down")
+    down = client.post(url, json=body, headers=_headers())
+    assert down.status_code == 502 and "ConnectError" in down.json()["detail"]
+
+
+class _Body(httpx.AsyncByteStream):
+    def __init__(self, fail: bool) -> None:
+        self.fail = fail
+        self.closed = False
+
+    async def __aiter__(self):
+        yield b"%PDF-"
+        if self.fail:
+            raise httpx.ReadError("the node restarted mid-body")
+        yield b"1.7"
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def _drain(response) -> bytes:
+    out = b""
+    async for chunk in response.body_iterator:
+        out += chunk
+    return out
+
+
+async def test_a_remote_stream_closes_upstream_and_client_whatever_ends_it():
+    """r2 item 5 (Opus L1): cleanup lives in the body generator, not a background task."""
+    for fail in (False, True):
+        body = _Body(fail)
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda r, b=body: httpx.Response(200, stream=b))
+        )
+        response = await stream_remote_attachment(client, "http://remote/x", headers={})
+        assert response.background is None
+        if fail:
+            with pytest.raises(httpx.ReadError):
+                await _drain(response)
+        else:
+            assert await _drain(response) == b"%PDF-1.7"
+        assert body.closed and client.is_closed
+
+    # Abandoned part way (the client went away): closing the generator cleans up.
+    body = _Body(False)
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, stream=body))
+    )
+    response = await stream_remote_attachment(client, "http://remote/x", headers={})
+    iterator = response.body_iterator
+    assert await iterator.__anext__() == b"%PDF-"
+    await iterator.aclose()
+    assert body.closed and client.is_closed
+
+
+async def test_a_cancelled_send_closes_the_client():
+    async def cancelled(request):
+        raise asyncio.CancelledError
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(cancelled))
+    with pytest.raises(asyncio.CancelledError):
+        await stream_remote_attachment(client, "http://remote/x", headers={})
+    assert client.is_closed

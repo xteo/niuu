@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import socket
@@ -37,6 +38,8 @@ from skuld.presented_durable import (
 
 if TYPE_CHECKING:
     from skuld.broker import Broker
+
+logger = logging.getLogger(__name__)
 
 _PRESENTED_FILE_ID = re.compile(PRESENTED_FILE_ID_PATTERN)
 NOTIFICATION_TURN_PREFIX = "nt_"
@@ -261,6 +264,10 @@ class BrokerForgeMcpHost(ForgeMcpHost):
         if not file_ids:
             return None
         wait = self._broker._settings.presented_durable.inline_upload_timeout_seconds
+        if not await self._forge_keeps_attachments(wait):
+            # Forge records no attachment for an old call: it behaves exactly as
+            # before attachments, with no wait and no warning (LEX-3057 r2).
+            return None
         problems: list[str] = []
         try:
             async with asyncio.timeout(wait):
@@ -282,6 +289,23 @@ class BrokerForgeMcpHost(ForgeMcpHost):
             + ". Its attachment entry for that file is recorded missing; the image and "
             "links are shown as before"
         )
+
+    async def _forge_keeps_attachments(self, wait: float) -> bool:
+        """Whether Forge lists an old call's files as attachments (its flag is on).
+
+        Asked with an empty staging call, which stages nothing. A Forge without the
+        route (older) or with the flag off answers no; so does a Forge that does not
+        answer within ``wait``, where the old call goes on as it always did.
+        """
+        try:
+            async with asyncio.timeout(wait):
+                answer = await self._client.stage_notification_attachments(
+                    str(self._broker.session_id), [], timeout_s=wait
+                )
+        except (ForgeApiError, TimeoutError) as exc:
+            logger.info("Forge keeps no attachments for old-shape notify calls: %s", exc)
+            return False
+        return bool(answer.get("enabled"))
 
     async def _ensure_durable(self, file_id: str, *, timeout: float | None = None) -> None:
         """Make sure Forge holds its durable copy of a presented file (F2) now."""

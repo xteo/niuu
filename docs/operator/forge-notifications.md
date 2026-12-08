@@ -284,9 +284,14 @@ the session (deleting the session does not delete them), forever. The app opens 
 at `GET /api/v1/forge/notifications/{id}/attachments/{i}` (through the Guild facade
 too, streamed, with range requests). The pinned bytes are under
 `{presented_files.store.root}/_pinned/<sha256>` and count against
-`presented_files.max_total_bytes`. Files staged for a send that never got recorded are
-freed by a sweep after `unreferenced_grace_seconds`; files a notification uses never
-are. `GET /health` shows the counters under `notification_attachments` (refusals,
+`presented_files.max_total_bytes`; on a filesystem without hard links a pin is a full
+copy and is refused (`storage_full`) when it does not fit. Files staged for a send
+that never got recorded are freed by a sweep after `unreferenced_grace_seconds`
+(at least an hour); files a notification uses never are, even when that notification
+is being recorded while the sweep runs. The per-session hourly budget counts only new
+bytes (url copies and copied pins), not re-sends of presented files. The sweep reads
+every presented file's metadata once per pass; on a store with very many files, raise
+`sweep_interval_seconds`. `GET /health` shows the counters under `notification_attachments` (refusals,
 rate limits, missing files, what was released and swept, failed sweeps).
 
 `notify` also takes `details` (longer Markdown for the app), `sensitivity`, `delivery`,
@@ -302,10 +307,10 @@ notifications:
     fetch_timeout_seconds: 60     # deadline for all url copies of one send
     max_redirects: 3
     allow_private_networks: false # url attachments only from public https hosts
-    session_staging_bytes_per_hour: 524288000  # per session; over it: 429
-    unreferenced_grace_seconds: 86400          # then the sweep frees unused staging
+    session_staging_bytes_per_hour: 524288000  # new bytes per session; over it: 429
+    unreferenced_grace_seconds: 86400          # >= 3600; then the sweep frees unused staging
     sweep_interval_seconds: 3600
-guild_notification_attachment_timeout_seconds: 90  # Guild facade; > fetch_timeout_seconds
+guild_notification_attachment_timeout_seconds: 90  # Guild facade; > fetch_timeout_seconds when enabled
 presented_files:
   enabled: true                   # required for attachments
   max_total_bytes: 5368709120
@@ -316,7 +321,7 @@ presented_files:
 | `attachment_not_found` (404) | The session never presented that file, or Forge has no durable copy of it. |
 | `attachment_too_large` / `attachments_too_large` (413) | Over 50 MiB for one file / 100 MiB in all. |
 | `attachment_url_refused` (422) | The URL could not be copied (reason in the message). |
-| `attachment_rate_limited` (429) | The session staged more than `session_staging_bytes_per_hour` in the last hour. |
+| `attachment_rate_limited` (429) | The session added more than `session_staging_bytes_per_hour` of new bytes in the last hour. |
 | `attachments_unavailable` (503) | `presented_files.enabled` is false on this Forge. |
 | `storage_full` (507) | `presented_files.max_total_bytes` reached: raise it or free space. Nothing is evicted. |
 

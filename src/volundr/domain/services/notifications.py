@@ -790,17 +790,19 @@ class NotificationService(NotificationRecorder):
             attachment_refs=refs,
         )
 
-    async def _resolve_refs(self, candidate: NotificationCandidate) -> NotificationCandidate:
+    async def _resolve_refs(
+        self, candidate: NotificationCandidate, holds: list[str]
+    ) -> NotificationCandidate:
         """Resolve the references a candidate still carries (missing ones reported)."""
         if not candidate.attachment_refs or self._attachments is None:
             return candidate
         resolved = await self._attachments.resolve_recorded(
-            candidate.session_id, candidate.attachment_refs
+            candidate.session_id, candidate.attachment_refs, holds=holds
         )
         return candidate.model_copy(update={"attachments": resolved, "attachment_refs": []})
 
     async def _resolve_new_refs(
-        self, candidates: list[NotificationCandidate]
+        self, candidates: list[NotificationCandidate], holds: list[str]
     ) -> list[NotificationCandidate]:
         """Resolve the references of the candidates not recorded yet.
 
@@ -811,13 +813,20 @@ class NotificationService(NotificationRecorder):
         if not pending or self._attachments is None:
             return candidates
         known = await self._repository.existing_ids(pending)
-        return [c if c.id in known else await self._resolve_refs(c) for c in candidates]
+        return [c if c.id in known else await self._resolve_refs(c, holds) for c in candidates]
 
     async def _record(self, candidates: list[NotificationCandidate]) -> list[Notification]:
         if not candidates:
             return []
-        candidates = await self._resolve_new_refs(candidates)
-        created = await self._repository.project(candidates)
+        # The digests resolved here stay held until the projection returns, so a
+        # sweep or release cannot free a pin this transaction is committing (r2).
+        holds: list[str] = []
+        try:
+            candidates = await self._resolve_new_refs(candidates, holds)
+            created = await self._repository.project(candidates)
+        finally:
+            if holds and self._attachments is not None:
+                self._attachments.unhold(holds)
         images_pending = False
         for notification in created:
             if (

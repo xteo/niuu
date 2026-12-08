@@ -20,6 +20,12 @@ Two ways in:
   mapping). A file that is not there is recorded ``missing`` with the reason and
   logged at error level, never dropped: the log is the source of truth and one bad
   reference must not block the batch.
+
+Freeing is safe against a notification committed at the same moment (r2 item 1):
+each digest is pinned, held and freed under its own lock, a projection holds the
+digests it resolved until its transaction returns, and a release or sweep re-reads
+the references and re-checks the pin's time under that lock before it removes
+anything. This holds within the one Forge process that owns the local store.
 """
 
 from __future__ import annotations
@@ -29,7 +35,8 @@ import logging
 import secrets
 import time
 from collections import Counter, deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -57,6 +64,7 @@ from volundr.domain.notifications import (
 )
 from volundr.domain.presented_files import (
     ORIGIN_NOTIFICATION_URL,
+    PinCopyRequiredError,
     PresentedFile,
     PresentedFileQuota,
     PresentedFileQuotaError,
@@ -100,19 +108,31 @@ class AttachmentStats:
     sweep_failures: int = 0
 
 
+@dataclass(eq=False)
+class _Charge:
+    """Bytes one send took from its session's hourly staging budget."""
+
+    at: float
+    size: int
+
+
 @dataclass
 class StagedAttachments:
     """What one :meth:`NotificationAttachmentResolver.stage` call made.
 
     ``new_pins`` and ``new_copies`` are what this staging added to the store, so a
-    send that fails after staging can take them back (``release``).
+    send that fails after staging can take them back (``release``); ``charges`` are
+    what it took from the session's budget, refunded the same way.
     """
 
     session_id: UUID
     attachments: list[NotificationAttachment]
     new_pins: list[str] = field(default_factory=list)
-    new_copies: list[str] = field(default_factory=list)
+    new_copies: list[PresentedFile] = field(default_factory=list)
     digests: list[str] = field(default_factory=list)
+    charges: list[_Charge] = field(default_factory=list)
+    #: When staging ended: a pin or copy renewed after it is another send's.
+    staged_until: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -184,10 +204,13 @@ class NotificationAttachmentResolver:
         self._fetch_deadline = fetch_deadline_seconds
         self._grace = timedelta(seconds=unreferenced_grace_seconds)
         self._clock = clock
-        self._spent: dict[UUID, deque[tuple[float, int]]] = {}
-        # Digests a send in this process staged and has not recorded yet: never
-        # released or swept from under it.
+        self._spent: dict[UUID, deque[_Charge]] = {}
+        # Digests a send in this process staged and has not recorded yet, or a
+        # projection resolved and has not committed yet: never released or swept
+        # from under it.
         self._held: Counter[str] = Counter()
+        # One lock per digest in use: pin+hold and recheck+free never interleave.
+        self._locks: dict[str, tuple[asyncio.Lock, list[int]]] = {}
         self.stats = AttachmentStats()
 
     async def pinned_path(self, attachment: NotificationAttachment) -> Path | None:
@@ -211,7 +234,7 @@ class NotificationAttachmentResolver:
         except BaseException:
             await self.release(batch)
             raise
-        self._spend(session_id, sum(a.size for a in batch.attachments))
+        batch.staged_until = datetime.now(UTC)
         self.stats.staged += len(batch.attachments)
         return batch
 
@@ -237,7 +260,8 @@ class NotificationAttachmentResolver:
             total += record.size
             stored[index] = record
         self._check_total(total)
-        self._check_budget(session_id, total)
+        if any(ref.url is not None for ref in refs):
+            self._reserve(batch, 1, probe=True)  # already spent: refuse before fetching
         fetched: dict[int, _Fetched] = {}
         try:
             async with asyncio.timeout(self._fetch_deadline):
@@ -257,66 +281,166 @@ class NotificationAttachmentResolver:
                 status=422,
                 code=CODE_URL_REFUSED,
             ) from exc
-        self._check_budget(session_id, total)
+        # Only new bytes count: the url copies now, and pins that must be copies below.
+        # Reserved before the next await, so concurrent sends cannot both fit.
+        self._reserve(batch, sum(len(item.data) for item in fetched.values()))
         stored.update(await self._store_copies(batch, fetched))
         for index, ref in enumerate(refs):
             record = stored[index]
-            self._hold(batch, record.sha256)
-            if await self._store.get_pinned(record.sha256) is None:
-                batch.new_pins.append(record.sha256)
-            await self._store.pin(session_id, record.file_id)
-            batch.attachments.append(await self._attachment(index, ref, record))
+            async with self._guard(record.sha256):
+                self._hold(batch, record.sha256)
+                if await self._store.get_pinned(record.sha256) is None:
+                    batch.new_pins.append(record.sha256)
+                try:
+                    await self._pin(session_id, record.file_id, batch=batch)
+                except PresentedFileQuotaError as exc:
+                    raise self._storage_full(session_id, exc) from exc
+                batch.attachments.append(await self._attachment(index, ref, record))
+
+    async def _pin(
+        self, session_id: UUID, file_id: str, *, batch: StagedAttachments | None
+    ) -> PresentedFile:
+        """Pin, admitting a pin that must be a full copy under the quota (r2 item 4).
+
+        A copy at send time is new bytes, so it is charged to the session's budget
+        too. Raises :class:`PresentedFileQuotaError` (counted) when it does not fit.
+        """
+        try:
+            return await self._store.pin(session_id, file_id)
+        except PinCopyRequiredError as needed:
+            if batch is not None:
+                self._reserve(batch, needed.size)
+            async with self._quota.lock:
+                used = await self._store.total_bytes()
+                if used + needed.size > self._quota.max_total_bytes:
+                    self._quota.refusals += 1
+                    raise PresentedFileQuotaError(
+                        size=needed.size, used=used, limit=self._quota.max_total_bytes
+                    ) from needed
+                return await self._store.pin(session_id, file_id, allow_copy=True)
 
     # -- holds, release, budget, sweep -----------------------------------------
+
+    @asynccontextmanager
+    async def _guard(self, digest: str) -> AsyncIterator[None]:
+        """Serialise pinning and freeing of one digest in this process."""
+        entry = self._locks.get(digest)
+        if entry is None:
+            entry = self._locks[digest] = (asyncio.Lock(), [0])
+        entry[1][0] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1][0] -= 1
+            if entry[1][0] == 0:
+                del self._locks[digest]
 
     def _hold(self, batch: StagedAttachments, digest: str) -> None:
         self._held[digest] += 1
         batch.digests.append(digest)
 
-    def settle(self, batch: StagedAttachments) -> None:
-        """The send that staged ``batch`` is recorded (or handed on): drop its holds."""
-        for digest in batch.digests:
+    def unhold(self, digests: list[str]) -> None:
+        """Drop holds taken by :meth:`resolve_recorded` (its projection returned)."""
+        for digest in digests:
             self._held[digest] -= 1
             if self._held[digest] <= 0:
                 del self._held[digest]
-        batch.digests.clear()
+        digests.clear()
+
+    def settle(self, batch: StagedAttachments) -> None:
+        """The send that staged ``batch`` is recorded (or handed on): drop its holds."""
+        self.unhold(batch.digests)
 
     async def release(self, batch: StagedAttachments) -> None:
         """Take back what a send that failed after staging added (nothing
-        half-written): its url copies, and its new pins that no notification
-        references and no other send in flight holds. When the references cannot be
-        read (the database is down), the pins are left for :meth:`sweep`."""
+        half-written): its budget, and its url copies and new pins that no
+        notification references and no send or projection in flight holds. When the
+        references cannot be read (the database is down), they are left for
+        :meth:`sweep`."""
         self.settle(batch)
-        for file_id in batch.new_copies:
-            if await self._store.delete(batch.session_id, file_id):
-                self.stats.released_copies += 1
-        candidates = [d for d in dict.fromkeys(batch.new_pins) if d not in self._held]
-        if not candidates:
-            return
+        self._refund(batch)
+        since = batch.staged_until or datetime.now(UTC)
+        pins = list(dict.fromkeys(batch.new_pins))
         try:
-            kept = await self._referenced(candidates)
+            unpinned, deleted = await self._free(pins, batch.new_copies, unused_since=since)
         except Exception:
             logger.error(
-                "could not check the pins of a failed send; the sweep frees them after "
-                "notifications.attachments.unreferenced_grace_seconds: %s",
-                candidates,
+                "could not check what a failed send staged; the sweep frees it after "
+                "notifications.attachments.unreferenced_grace_seconds: pins=%s copies=%s",
+                pins,
+                [copy.file_id for copy in batch.new_copies],
                 exc_info=True,
             )
             return
-        for digest in candidates:
-            if digest in kept or digest in self._held:
-                continue
-            if await self._store.unpin(digest):
-                self.stats.released_pins += 1
+        self.stats.released_pins += len(unpinned)
+        self.stats.released_copies += len(deleted)
 
-    def _check_budget(self, session_id: UUID, size: int) -> None:
+    async def _free(
+        self, pins: list[str], copies: list[PresentedFile], *, unused_since: datetime
+    ) -> tuple[list[str], list[str]]:
+        """Unpin and delete what no notification references, safe against a commit.
+
+        A first read of the references skips what is plainly kept. Each remaining
+        digest is then decided under its lock: held by a send or projection in flight,
+        referenced by now (a fresh read, after any projection that pinned it has
+        committed), or pinned or stored again since ``unused_since`` means it stays.
+        """
+        digests = sorted({*pins, *(copy.sha256 for copy in copies)})
+        if not digests:
+            return [], []
+        kept = await self._referenced(digests)
+        unpinned: list[str] = []
+        for digest in pins:
+            if digest in kept:
+                continue
+            async with self._guard(digest):
+                if await self._still_needed(digest):
+                    continue
+                if await self._store.unpin(digest, unused_since=unused_since):
+                    unpinned.append(digest)
+        deleted: list[str] = []
+        for copy in copies:
+            if copy.sha256 in kept:
+                continue
+            async with self._guard(copy.sha256):
+                if await self._still_needed(copy.sha256):
+                    continue
+                if await self._store.delete(
+                    copy.session_id, copy.file_id, unused_since=unused_since
+                ):
+                    deleted.append(copy.file_id)
+        return unpinned, deleted
+
+    async def _still_needed(self, digest: str) -> bool:
+        return digest in self._held or bool(await self._referenced([digest]))
+
+    def _reserve(self, batch: StagedAttachments, size: int, *, probe: bool = False) -> None:
+        """Take ``size`` bytes from the session's hourly budget, or raise the counted 429.
+
+        Checked and taken with no await in between, so two sends of one session
+        cannot both fit into the same room (r2 item 3). ``probe`` only checks that
+        ``size`` would fit and takes nothing.
+        """
+        if size <= 0:
+            return
+        session_id = batch.session_id
         now = self._clock()
         spent = self._spent.setdefault(session_id, deque())
-        while spent and spent[0][0] <= now - _BUDGET_WINDOW_SECONDS:
+        while spent and spent[0].at <= now - _BUDGET_WINDOW_SECONDS:
             spent.popleft()
-        used = sum(amount for _, amount in spent)
+        used = sum(charge.size for charge in spent)
         if used + size <= self._budget:
+            if probe:
+                if not spent:
+                    del self._spent[session_id]
+                return
+            charge = _Charge(at=now, size=size)
+            spent.append(charge)
+            batch.charges.append(charge)
             return
+        if not spent:
+            del self._spent[session_id]
         self._refuse()
         self.stats.rate_limited += 1
         logger.error(
@@ -336,8 +460,23 @@ class NotificationAttachmentResolver:
             code=CODE_RATE_LIMITED,
         )
 
-    def _spend(self, session_id: UUID, size: int) -> None:
-        self._spent.setdefault(session_id, deque()).append((self._clock(), size))
+    def _refund(self, batch: StagedAttachments) -> None:
+        spent = self._spent.get(batch.session_id)
+        for charge in batch.charges:
+            if spent is not None and charge in spent:
+                spent.remove(charge)
+        batch.charges.clear()
+        if spent is not None and not spent:
+            del self._spent[batch.session_id]
+
+    def prune_budgets(self) -> None:
+        """Forget the sessions whose budget window holds nothing any more."""
+        horizon = self._clock() - _BUDGET_WINDOW_SECONDS
+        for session_id, spent in list(self._spent.items()):
+            while spent and spent[0].at <= horizon:
+                spent.popleft()
+            if not spent:
+                del self._spent[session_id]
 
     async def sweep(self, *, now: datetime | None = None) -> SweepResult:
         """Free staged pins and url copies no notification references.
@@ -346,23 +485,11 @@ class NotificationAttachmentResolver:
         and held by no send in flight: the send that staged it failed or never came.
         Referenced bytes are never freed (D2).
         """
+        self.prune_budgets()
         cutoff = (now or datetime.now(UTC)) - self._grace
         pins = await self._store.pinned_before(cutoff)
         copies = await self._store.files_with_origin(ORIGIN_NOTIFICATION_URL, cutoff)
-        digests = sorted({*pins, *(copy.sha256 for copy in copies)})
-        kept = await self._referenced(digests) if digests else set()
-        unpinned: list[str] = []
-        for digest in pins:
-            if digest in kept or digest in self._held:
-                continue
-            if await self._store.unpin(digest):
-                unpinned.append(digest)
-        deleted: list[str] = []
-        for copy in copies:
-            if copy.sha256 in kept or copy.sha256 in self._held:
-                continue
-            if await self._store.delete(copy.session_id, copy.file_id):
-                deleted.append(copy.file_id)
+        unpinned, deleted = await self._free(pins, copies, unused_since=cutoff)
         self.stats.swept_pins += len(unpinned)
         self.stats.swept_copies += len(deleted)
         if unpinned or deleted:
@@ -450,24 +577,28 @@ class NotificationAttachmentResolver:
                         data=item.data,
                         origin=ORIGIN_NOTIFICATION_URL,
                     )
-                    batch.new_copies.append(stored[index].file_id)
+                    batch.new_copies.append(stored[index])
         except PresentedFileQuotaError as exc:
-            self._refuse()
-            self.stats.storage_full += 1
-            logger.error(
-                "notification attachments refused, storage full: session=%s size=%d "
-                "used=%d limit=%d",
-                session_id,
-                exc.size,
-                exc.used,
-                exc.limit,
-            )
-            raise NotificationAttachmentError(
-                f"storage_full: the attachments were not stored. {exc}",
-                status=STORAGE_FULL_STATUS,
-                code=CODE_STORAGE_FULL,
-            ) from exc
+            raise self._storage_full(session_id, exc) from exc
         return stored
+
+    def _storage_full(
+        self, session_id: UUID, exc: PresentedFileQuotaError
+    ) -> NotificationAttachmentError:
+        self._refuse()
+        self.stats.storage_full += 1
+        logger.error(
+            "notification attachments refused, storage full: session=%s size=%d used=%d limit=%d",
+            session_id,
+            exc.size,
+            exc.used,
+            exc.limit,
+        )
+        return NotificationAttachmentError(
+            f"storage_full: the attachments were not stored. {exc}",
+            status=STORAGE_FULL_STATUS,
+            code=CODE_STORAGE_FULL,
+        )
 
     def _refuse(self) -> None:
         self.stats.refused += 1
@@ -475,16 +606,29 @@ class NotificationAttachmentResolver:
     # -- record time (lenient, reported) ----------------------------------------
 
     async def resolve_recorded(
-        self, session_id: UUID | None, refs: list[NotificationAttachmentRef]
+        self,
+        session_id: UUID | None,
+        refs: list[NotificationAttachmentRef],
+        *,
+        holds: list[str],
     ) -> list[NotificationAttachment]:
-        """Resolve and pin what a recorded notification names; missing files stay listed."""
+        """Resolve and pin what a recorded notification names; missing files stay listed.
+
+        Every digest pinned is held (appended to ``holds``) until the caller's
+        projection returns and it calls :meth:`unhold`: a sweep or release that read
+        the references before the commit cannot free it meanwhile (r2 item 1).
+        """
         attachments: list[NotificationAttachment] = []
         for index, ref in enumerate(with_primary(refs)):
-            attachments.append(await self._resolve_one(session_id, index, ref))
+            attachments.append(await self._resolve_one(session_id, index, ref, holds))
         return attachments
 
     async def _resolve_one(
-        self, session_id: UUID | None, index: int, ref: NotificationAttachmentRef
+        self,
+        session_id: UUID | None,
+        index: int,
+        ref: NotificationAttachmentRef,
+        holds: list[str],
     ) -> NotificationAttachment:
         if ref.file_id is None:
             return self._missing(
@@ -495,21 +639,33 @@ class NotificationAttachmentResolver:
             )
         if session_id is None:
             return self._missing(index, ref, "the notification has no session to read it from")
+        not_kept = (
+            f"Forge holds no durable copy of {ref.file_id} for this session (it was "
+            "never stored, or the session was deleted first)"
+        )
         try:
-            record = await self._store.pin(session_id, ref.file_id)
-        except LookupError:
-            return self._missing(
-                index,
-                ref,
-                f"Forge holds no durable copy of {ref.file_id} for this session (it was "
-                "never stored, or the session was deleted first)",
-            )
+            found = await self._store.get(session_id, ref.file_id)
         except OSError as exc:
-            return self._missing(index, ref, f"Forge could not pin {ref.file_id}: {exc}")
-        try:
-            return await self._attachment(index, ref, record)
-        except (OSError, RuntimeError) as exc:
             return self._missing(index, ref, f"Forge could not read {ref.file_id}: {exc}")
+        if found is None:
+            return self._missing(index, ref, not_kept)
+        digest = found[0].sha256
+        async with self._guard(digest):
+            self._held[digest] += 1
+            holds.append(digest)
+            try:
+                record = await self._pin(session_id, ref.file_id, batch=None)
+            except LookupError:
+                return self._missing(index, ref, not_kept)
+            except PresentedFileQuotaError as exc:
+                self.stats.storage_full += 1
+                return self._missing(index, ref, f"Forge could not pin {ref.file_id}: {exc}")
+            except OSError as exc:
+                return self._missing(index, ref, f"Forge could not pin {ref.file_id}: {exc}")
+            try:
+                return await self._attachment(index, ref, record)
+            except (OSError, RuntimeError) as exc:
+                return self._missing(index, ref, f"Forge could not read {ref.file_id}: {exc}")
 
     def _missing(
         self, index: int, ref: NotificationAttachmentRef, reason: str

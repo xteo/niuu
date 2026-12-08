@@ -511,10 +511,14 @@ MiB. A refusal fails the whole send and nothing is kept: `404 attachment_not_fou
 `413 attachment_too_large` / `attachments_too_large`, `422 attachment_url_refused`
 (the URL could not be copied; the reason is in the message), `503
 attachments_unavailable` (this Forge has no presented-file store), `429
-attachment_rate_limited` (the session staged more than
-`notifications.attachments.session_staging_bytes_per_hour` in the last hour, 500 MiB by
-default), `507 storage_full` (the presented-file store's
-`presented_files.max_total_bytes` is reached). All url copies of one send share one
+attachment_rate_limited` (the session added more than
+`notifications.attachments.session_staging_bytes_per_hour` of new bytes in the last
+hour, 500 MiB by default), `507 storage_full` (the presented-file store's
+`presented_files.max_total_bytes` is reached). The hourly budget counts only bytes a
+send adds to the store: url copies, and pins that must be full copies (no hard
+links). Re-sending a file the session presented adds nothing and costs nothing. The
+bytes are reserved before the send goes on, so two concurrent sends of one session
+cannot both fit, and a send that fails gives them back. All url copies of one send share one
 deadline, `notifications.attachments.fetch_timeout_seconds` (every hop and byte; no
 proxy from the environment; https and no credentials on every redirect). HTTP answers
 carry `detail: {code, message}`; the MCP tool returns the message as its error. A
@@ -530,13 +534,22 @@ HTML is `html` and is served as `text/html` under `Content-Security-Policy: sand
 store `present-file` writes. A `url` is fetched once at send time (https on every hop;
 public hosts unless `notifications.attachments.allow_private_networks`) and stored as a
 new presented file of the session. Each attached file is **pinned**: a hard link at
-`{store}/_pinned/{sha256}` (a copy where the filesystem has no hard links), so
-deleting the session removes only its own copy and the attachment stays. Attachments a
-notification references are kept forever (D2); identical bytes are kept once; the
-quota counts pinned bytes too. A pin or url copy that **no** notification references
-(its send failed, or a broker staged and never wrote the turn) is freed by a sweep
-once it is older than `notifications.attachments.unreferenced_grace_seconds` (24 h;
-every `sweep_interval_seconds`, 1 h). The counters are on `GET /health` under
+`{store}/_pinned/{sha256}`, so deleting the session removes only its own copy and the
+attachment stays. Where the filesystem has no hard links the pin is a full copy,
+admitted under `presented_files.max_total_bytes` like any other copy (`507
+storage_full` at send time; `state: missing`, counted, when a turn is recorded).
+Attachments a notification references are kept forever (D2); identical bytes are kept
+once; the quota counts pinned bytes too. A pin or url copy that **no** notification
+references (its send failed, or a broker staged and never wrote the turn) is freed by
+a sweep once it was last staged more than
+`notifications.attachments.unreferenced_grace_seconds` ago (24 h, at least 1 h;
+every `sweep_interval_seconds`, 1 h). Staging a file again, including a url copy by
+its returned `file_id`, renews it. Freeing never races a notification being recorded:
+the projection holds each digest it resolves until its transaction returns, and the
+sweep or a failed send's release decides each digest under its lock, reading the
+references again and re-checking that nothing renewed it since. A url copy a
+recorded notification references is never released, even when a later step of that
+send fails. The counters are on `GET /health` under
 `notification_attachments`. Rows live in
 `forge_notification_attachments` (migration `000099`, which also adds
 `forge_notifications.superseded_by_notification_id`).
@@ -554,7 +567,11 @@ facade (`guild_notification_attachment_timeout_seconds`, 90 s) < broker
 but legal send is never reported as a timeout while it still commits. An old-shape
 `notify` with `image.file_id` or file links gets the same durable upload first (within
 `presented_durable.inline_upload_timeout_seconds`); if that fails the send still goes,
-with `attachments_warning` naming the file.
+with `attachments_warning` naming the file. The broker first asks whether Forge lists
+those files as attachments, with an empty staging call (`{"attachments": []}` answers
+`{enabled, attachments: []}` and stages nothing); when it does not (the flag is off,
+or an older Forge has no such route), the old call behaves exactly as before: no wait
+and no warning.
 Forge checks, copies and pins, and answers `{enabled, attachments: [{index, file_id,
 role, kind, name, mime, size, sha256, label, alt, state}]}`. The turn then names only
 `file_id`s. With `enabled: false` the broker sends without them and says so in

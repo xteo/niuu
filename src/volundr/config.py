@@ -1506,12 +1506,14 @@ class NotificationAttachmentsConfig(BaseModel):
     )
     unreferenced_grace_seconds: float = Field(
         default=86400.0,
-        gt=0,
+        ge=3600.0,
         description=(
             "How long a staged attachment may wait for its notification. A pin or url "
             "copy no notification references after this long is freed by the sweep "
             "(the send failed or never came); referenced files are never freed. Bounded "
-            "below by the longest a session's log may wait to be projected."
+            "below by the longest a session's log may wait to be projected, so it may "
+            "not be under an hour (a broker's turn can wait that long behind a Forge "
+            "restart)."
         ),
     )
     sweep_interval_seconds: float = Field(
@@ -3870,7 +3872,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _attachment_timeouts_line_up(self) -> "Settings":
-        """The facade must outwait the node's url-copy deadline (LEX-3057 r1)."""
+        """The facade must outwait the node's url-copy deadline (LEX-3057 r1).
+
+        Checked only when attachments are on: a Forge with the feature off copies no
+        url, so its timeouts must not stop it starting (LEX-3057 r2).
+        """
+        if not self.notifications.attachments.enabled:
+            return self
         fetch = self.notifications.attachments.fetch_timeout_seconds
         if self.guild_notification_attachment_timeout_seconds > fetch:
             return self
