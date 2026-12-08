@@ -501,7 +501,7 @@ The fixture shared with the app is `tests/fixtures/notify-attachments-golden.jso
 | `attachments` | 1-6 items, each `{"file_id": "pf_…"}` (a file **this session** presented) **or** `{"url": "https://…"}` (no credentials), plus optional `role` (`primary`/`supporting`), `label` (≤200) and `alt` (≤300). Exactly one is primary: the one marked, else the first; two marked is an error. Extra keys (a host `path`) are refused. |
 | `details` | Markdown, ≤32 KiB UTF-8. Shown in the app and the expanded notification; never sent to APNs. |
 | `sensitivity` | `normal` (default) or `private`: the agent marks content sensitive. The push alert (S3, LEX-3059) then reads "Lexi" / "New document from <agent>" (or "New notification from <agent>" without attachments), with no title, summary, file name or image URL in the payload; the ids and the deep link stay, so the tap still opens it. The Live Activity shows the same line and the StandBy show leaves it out. |
-| `delivery` | `auto` (default), `alert`, `passive` or `silent`. The push gateway (LEX-3059): `passive` sends `interruption-level: passive`, no sound, `apns-priority` 5; `silent` sends no alert (the feed, Live Activity, widget and background refresh still happen); `alert` and `auto` keep the kind rule (time-sensitive for attention, decision and error), except that `auto` makes an `info` notice with attachments passive (`push.gateway.alerts.passive_document_kinds`). |
+| `delivery` | `auto` (default), `alert`, `passive` or `silent`. The push gateway (LEX-3059): `passive` sends `interruption-level: passive`, no sound, `apns-priority` 5; `silent` sends no alert (the feed, a running Live Activity, widget and background refresh still happen; it never push-starts an activity); `alert` and `auto` keep the kind rule (time-sensitive for attention, decision and error), except that `auto` makes an `info` notice with a ready attachment passive (`push.gateway.alerts.passive_document_kinds`). An explicit `passive`/`alert` passes `alerts.kinds`; quiet hours make a new-shape alert passive. |
 | `stream` | `[a-z0-9-]{1,40}`, a grouping key. Served as the session id when omitted. |
 | `supersedes` | A `correlation_id`. Every earlier notification of the same owner **in the same stream** with that correlation id gets `superseded_by` = this one, in the new notification's own transaction (and is re-sent on the live stream). Without an explicit `stream`, that is the sending session's earlier notifications only. |
 
@@ -624,15 +624,20 @@ live event) carries any of the keys this section added: the old shape exactly. O
 
 | Field | Alert |
 |---|---|
-| attachments | `aps.category` `FORGE_ARTIFACT` (`alerts.artifact_category`); `deepLink` `lexichat://artifact/<notification id>/<primary index>?inst=<instance>&session=<session>` (the app's `V2DeepLink.artifact`; no `turn`); `art: {n, primary: {i, k, name?, size?, thumb}}`; `mutable-content: 1` when the primary has a thumbnail. Text notices keep `FORGE_ACTIVITY` and the activity link. |
+| attachments | Only **ready** attachments count (a `missing` one opens to nothing): the primary is the ready one marked primary, else the first ready one; none ready → a text alert as before. `aps.category` `FORGE_ARTIFACT` (`alerts.artifact_category`), except a question or an attention kind (decision, attention, error), which keeps `alerts.category` and so its actions; `deepLink` `lexichat://artifact/<notification id>/<primary index>?inst=<instance>&session=<session>` (the app's `V2DeepLink.artifact`; no `turn`); `art: {n, primary: {i, k, name?, size?, thumb}}`; `mutable-content: 1` when the primary has a thumbnail. Text notices keep `FORGE_ACTIVITY` and the activity link. |
 | every alert | `aps.alert.subtitle` names the sender: the registered agent's first alias (`push.gateway.agent_directory`, else the StandBy registry), else a ticket key in the session name (`alerts.ticket_prefixes`, `lex-3048-x` → `LEX-3048`), else the session name. Left out when the title already names it. |
 | `stream` | `aps.thread-id` `stream:<stream>` when one was sent; else the session id, as before. |
-| `delivery` | see the table above. |
-| `supersedes` | `apns-collapse-id` is the one the superseded notification's alert used (the newest earlier one of the same owner, node and stream with that `correlation_id`), so a whole chain shares one id and the newer alert replaces the older one. No earlier one recorded: its own id (counted in `supersedes_unmatched`). Questions keep their ref. |
+| `delivery` | see the table above and the rules below. |
+| `supersedes` | `apns-collapse-id` is the one the superseded notification's alert used (the newest earlier one of the same owner, node and stream with that `correlation_id`), so a whole chain shares one id and the newer alert replaces the older one. No earlier one recorded: its own id (counted in `supersedes_unmatched`). Questions keep their ref. An older alert of the chain not yet sent (pending, or waiting to retry) is settled `suppressed` once a newer one is recorded, so a retry never re-sends stale content over it (`alerts_superseded`). |
 | `sensitivity: private` | title `Lexi`, body `New document from <sender>` / `New notification from <sender>`, no subtitle, no `image_url`, no StandBy thumbnail, `art` without `name`, `private: true`, `mutable-content: 1`. |
 
 An old-shape notification (none of these fields set) gets the payload the gateway built
 before, byte for byte, apart from the subtitle naming the agent or ticket
 (`tests/fixtures/push-alert-old-shape-base-8050c5aa5.json`). The 4 KB cap, the 900 s
-age limit, quiet hours and the rate limit are unchanged: quiet hours still hold an alert
-back (they do not make it passive), and a passive alert counts as one.
+age limit and the rate limit are unchanged (a passive alert counts as one). Quiet hours
+hold an old-shape alert back as before; a **new-shape** one (an explicit `delivery`, or
+attachments) that they would hold back is sent `passive` instead (`alerts_quiet_passive`).
+An explicit `delivery: passive` or `alert` passes `alerts.kinds` (severity, sources, age,
+rate limit and quiet hours still apply); `auto` keeps the kind filter. `silent` never
+push-starts a Live Activity and never becomes a StandBy slide; a running activity is
+still updated.

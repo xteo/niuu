@@ -59,6 +59,7 @@ from volundr.domain.push import (
     APNS_PRIORITY_IMMEDIATE,
     APNS_PRIORITY_POWER_SAVING,
     DELIVERY_ALERT,
+    DELIVERY_AUTO,
     DELIVERY_PASSIVE,
     DELIVERY_SILENT,
     LIVE_ACTIVITY_MAX_ITEMS,
@@ -365,6 +366,10 @@ class PushGatewayStats:
     alerts_silent: int = 0
     alerts_private: int = 0
     supersedes_unmatched: int = 0
+    #: LEX-3059 r2: alerts left unsent because a newer one of their chain was recorded,
+    #: and new-shape alerts sent passive inside quiet hours instead of held back.
+    alerts_superseded: int = 0
+    alerts_quiet_passive: int = 0
     standby_links_too_old: int = 0
     last_tick_at: datetime | None = None
     last_error: str = ""
@@ -469,6 +474,9 @@ class PushGateway:
         self._shows: dict[str, SlideShow] = {}
         self._media_sent: set[str] = set()
         self._live_owed: set[str] = set()
+        #: LEX-3059 r2: owners whose pending surface refresh comes only from
+        #: delivery=silent items: it may update a running Live Activity, never start one.
+        self._silent_only: set[str] = set()
         self._last_live_push: dict[str, datetime] = {}
         #: LEX-3052 r1: a show that could not push (no device, no node answering, or
         #: APNs asked for a retry) waits until this time instead of spinning the loop;
@@ -604,6 +612,7 @@ class PushGateway:
         await self._deliver_alerts()
         await self._push_question_changes(now)
         tick = _Tick(load=self._newest_page)
+        self._note_silent_owners(fresh)
         # An owner leaves the set only once refreshed: if this tick fails part-way
         # (the feed, the database), the next one still owes them their surfaces.
         self._retry_owners |= {notification.owner_id for notification in fresh}
@@ -850,6 +859,17 @@ class PushGateway:
                 f"Gave up after {delivery.attempts - 1} attempts",
             )
             return
+        newer = await self._newer_in_chain(delivery)
+        if newer is not None:
+            # LEX-3059 r2: a retry must not re-send stale content over the alert that
+            # replaced it (they share the collapse id).
+            self.stats.alerts_superseded += 1
+            await self._settle(
+                delivery,
+                PushDeliveryStatus.SUPPRESSED,
+                f"Superseded by notification {newer} before its alert went out",
+            )
+            return
         reason = self._hold_back_reason(notification, now)
         if reason:
             await self._settle(delivery, PushDeliveryStatus.SUPPRESSED, reason)
@@ -880,9 +900,11 @@ class PushGateway:
             self._media_sent.add(notification.id)
             self.stats.standby_thumbnails_attached += 1
         if accepted:
-            level = self._alert_level(notification)
+            level = self._alert_level(notification, now)
             if level is InterruptionLevel.PASSIVE:
                 self.stats.alerts_passive += 1
+            if self._quiet_passive(notification, now):
+                self.stats.alerts_quiet_passive += 1
             if notification.private:
                 self.stats.alerts_private += 1
             passive = " (passive)" if level is InterruptionLevel.PASSIVE else ""
@@ -1010,10 +1032,13 @@ class PushGateway:
         alerts = self._settings.alerts
         if not alerts.enabled:
             return ALERTS_DISABLED
-        if self._alert_level(notification) is None:
+        if notification.delivery == DELIVERY_SILENT:
             self.stats.alerts_silent += 1
             return SILENT_DELIVERY
-        if notification.kind not in alerts.kinds and not self._document_kind(notification):
+        # An explicit passive or alert from the sender passes the kind filter (r2);
+        # auto keeps it, except a document of a passive-document kind.
+        explicit = notification.delivery in (DELIVERY_ALERT, DELIVERY_PASSIVE)
+        if not (notification.kind in alerts.kinds or explicit or self._document_kind(notification)):
             return f"Kind {notification.kind!r} is not alerted (push.gateway.alerts.kinds)"
         if severity_rank(notification.severity) < severity_rank(alerts.min_severity):
             return f"Below the alert severity {alerts.min_severity.value!r}"
@@ -1025,7 +1050,11 @@ class PushGateway:
         if created_at is not None and (now - created_at).total_seconds() > alerts.max_age_seconds:
             return f"Older than {alerts.max_age_seconds:g}s when the gateway picked it up"
         quiet = alerts.quiet_hours
-        if quiet is not None and quiet.holds_back(_severity(notification), now):
+        if (
+            quiet is not None
+            and not self._new_shape(notification)
+            and quiet.holds_back(_severity(notification), now)
+        ):
             return (
                 f"Quiet hours {quiet.start}-{quiet.end} {quiet.timezone} "
                 f"(only {quiet.allow_min_severity.value} and above are alerted)"
@@ -1033,22 +1062,47 @@ class PushGateway:
         return None
 
     def _document_kind(self, notification: GuildNotification) -> bool:
-        """A kind alerted only for documents, carrying some (design §8: ``info``)."""
-        return bool(notification.attachments) and (
+        """A kind alerted only for documents, carrying a ready one (design §8: ``info``)."""
+        return notification.primary_attachment is not None and (
             notification.kind in self._settings.alerts.passive_document_kinds
         )
 
-    def _alert_level(self, notification: GuildNotification) -> InterruptionLevel | None:
+    @staticmethod
+    def _new_shape(notification: GuildNotification) -> bool:
+        """Sent with an explicit ``delivery`` or with attachments (LEX-3059 r2): quiet
+        hours make it passive instead of holding it back."""
+        return notification.delivery != DELIVERY_AUTO or bool(notification.attachments)
+
+    def _quiet_passive(self, notification: GuildNotification, now: datetime) -> bool:
+        """A new-shape alert that quiet hours would hold back: it goes passive."""
+        quiet = self._settings.alerts.quiet_hours
+        return (
+            quiet is not None
+            and self._new_shape(notification)
+            and quiet.holds_back(_severity(notification), now)
+        )
+
+    async def _newer_in_chain(self, delivery: PushDelivery) -> str | None:
+        """A later recorded notification that superseded into this one's collapse id."""
+        notification = delivery.notification
+        if not notification.correlation_id or not notification.apns_collapse_id:
+            return None  # Only a notification with a correlation id can be superseded.
+        return await self._deliveries.newer_in_chain(delivery)
+
+    def _alert_level(
+        self, notification: GuildNotification, now: datetime
+    ) -> InterruptionLevel | None:
         """How the alert interrupts (LEX-3059, design §8); ``None``: no alert at all.
 
         ``passive`` lands quietly, ``silent`` stays in the feed, ``alert`` keeps the
         kind's rule (time-sensitive for the attention kinds, else active), and ``auto``
         does too, except a document of a passive-document kind, which is passive.
+        Inside quiet hours a new-shape alert they would hold back is passive (r2).
         """
         alerts = self._settings.alerts
         if notification.delivery == DELIVERY_SILENT:
             return None
-        if notification.delivery == DELIVERY_PASSIVE:
+        if notification.delivery == DELIVERY_PASSIVE or self._quiet_passive(notification, now):
             return InterruptionLevel.PASSIVE
         if notification.delivery != DELIVERY_ALERT and self._document_kind(notification):
             return InterruptionLevel.PASSIVE
@@ -1084,7 +1138,7 @@ class PushGateway:
     ) -> ApnsPush:
         alerts = self._settings.alerts
         attention = notification.kind in alerts.attention_kinds
-        level = self._alert_level(notification)
+        level = self._alert_level(notification, now)
         if level is None:
             raise ValueError(f"Notification {notification.id} is delivered silently: no alert")
         passive = level is InterruptionLevel.PASSIVE
@@ -1106,7 +1160,11 @@ class PushGateway:
             )
         primary = notification.primary_attachment
         if primary is not None:
-            category = alerts.artifact_category
+            # A question or an attention kind keeps today's category, so the phone
+            # keeps its actions (Answer by voice, Open session); the link still opens
+            # the document, and the app reads its notification from it (r2).
+            needs_actions = bool(notification.question_ref) or attention
+            category = alerts.category if needs_actions else alerts.artifact_category
             deep_link = artifact_deep_link(
                 alerts.artifact_deep_link_base,
                 notification.id,
@@ -1202,6 +1260,19 @@ class PushGateway:
 
     # -- Live Activity and widgets -------------------------------------------
 
+    def _note_silent_owners(self, fresh: list[GuildNotification]) -> None:
+        """Mark the owners whose new items this tick are all ``delivery=silent`` (and
+        who owed no refresh already): their Live Activity is never push-started."""
+        owners: dict[str, bool] = {}
+        for notification in fresh:
+            silent = notification.delivery == DELIVERY_SILENT
+            owners[notification.owner_id] = owners.get(notification.owner_id, True) and silent
+        for owner_id, only_silent in owners.items():
+            if only_silent and owner_id not in self._retry_owners:
+                self._silent_only.add(owner_id)
+            elif not only_silent:
+                self._silent_only.discard(owner_id)
+
     async def _refresh_surfaces(self, owner_id: str, tick: _Tick) -> None:
         devices = await self._ios_devices(owner_id, _SURFACE_KINDS)
         if not devices:
@@ -1221,10 +1292,12 @@ class PushGateway:
         if not (live or starts):
             self._live_owed.discard(owner_id)  # No activity to update: nothing is owed.
         if self._settings.live_activity.enabled and (live or starts) and wanted:
-            if await self._refresh_live_activity(owner_id, live, starts, tick):
+            may_start = owner_id not in self._silent_only
+            if await self._refresh_live_activity(owner_id, live, starts, tick, may_start=may_start):
                 tick.retry_owners.add(owner_id)
             else:
                 self._live_owed.discard(owner_id)
+                self._silent_only.discard(owner_id)
         for kind in (PushTokenKind.WIDGET, PushTokenKind.ALERT):
             enabled, interval = self._throttle(kind)
             if not enabled:
@@ -1552,6 +1625,9 @@ class PushGateway:
         """
         standby = self._standby
         for notification in fresh:
+            if notification.delivery == DELIVERY_SILENT:
+                # LEX-3059 r2: in the feed only; it never puts up (or starts) a slide.
+                continue
             owner_id = notification.owner_id
             show = self._new_show(owner_id)
             agent = self._agent(notification)

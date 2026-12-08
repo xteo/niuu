@@ -106,7 +106,11 @@ Without it (a node with no registry) an alert names the ticket in the session na
 (`alerts.ticket_prefixes`, default `[LEX]`), else the session. `live_activity.standby.
 agent_directory` still works and serves alerts too while the show is on; naming two
 different registries is refused at start. The status counts `alerts_passive`,
-`alerts_silent`, `alerts_private` and `supersedes_unmatched`.
+`alerts_silent`, `alerts_private`, `supersedes_unmatched`, `alerts_superseded` (an older
+alert of a chain left unsent because a newer one arrived) and `alerts_quiet_passive`
+(new-shape alerts sent quietly inside `alerts.quiet_hours`; old-shape ones are still held
+back there). Questions and the attention kinds keep `FORGE_ACTIVITY` (their actions) even
+with a document, and only attachments Forge holds (`ready`) make a document alert.
 
 ## StandBy slide show (LEX-3052, off by default)
 

@@ -36,16 +36,23 @@ from volundr.adapters.outbound.postgres_push_gateway import (
     PostgresPushDeliveryRepository,
 )
 from volundr.config import PushGatewayConfig
+from volundr.domain.notifications import NotificationQuietHours
 from volundr.domain.push import (
     APNS_MAX_COLLAPSE_ID_BYTES,
     APNS_MAX_PAYLOAD_BYTES,
     AlertAttachment,
+    ApnsResult,
     GuildNotification,
     PushTokenKind,
     artifact_deep_link,
 )
 from volundr.domain.push_ports import AgentDirectory
-from volundr.domain.services.push_gateway import SILENT_DELIVERY, PushGateway
+from volundr.domain.services.push_gateway import (
+    SILENT_DELIVERY,
+    LiveActivitySettings,
+    PushGateway,
+    PushGatewaySettings,
+)
 from volundr.domain.standby import AgentIdentity, StandbyPolicy
 from volundr.push_composition import create_agent_directory, push_gateway_settings
 
@@ -81,7 +88,13 @@ class Agents(AgentDirectory):
 
 
 class Harness:
-    def __init__(self, *, agents: AgentDirectory | None = None, **alert_overrides) -> None:
+    def __init__(
+        self,
+        *,
+        agents: AgentDirectory | None = None,
+        settings: PushGatewaySettings | None = None,
+        **alert_overrides,
+    ) -> None:
         self.clock = Clock()
         self.feed = FakeGuildFeed()
         self.devices = FakeDeviceRepository(self.clock)
@@ -92,7 +105,7 @@ class Harness:
             self.devices,
             self.deliveries,
             self.apns,
-            gateway_settings(alerts=alert_settings(**alert_overrides)),
+            settings or gateway_settings(alerts=alert_settings(**alert_overrides)),
             agents=agents,
             clock=self.clock,
         )
@@ -245,6 +258,9 @@ class TestDocuments:
         assert payload["attention"] is True
         assert payload["aps"]["interruption-level"] == "time-sensitive"
         assert h.alerts()[0].collapse_id == f"thor:{NID}"
+        # r2 (H1): the phone keeps its actions; the link still opens the document.
+        assert payload["aps"]["category"] == "FORGE_ACTIVITY"
+        assert payload["deepLink"].startswith(f"lexichat://artifact/{NID}/0?")
 
     @pytest.mark.parametrize(
         ("kwargs", "expected"),
@@ -529,10 +545,13 @@ class TestSupersedes:
         await h.push(first, second)  # One batch: the earlier one is not stored yet.
         again = await h.gateway._with_collapse_ids([second])
 
-        collapse_ids = [push.collapse_id for push in h.alerts()]
-        assert collapse_ids == ["d-1", "d-1"]
+        # Both rows carry the chain's id; the older one is fenced (r2), the newer sent.
+        rows = [h.deliveries.row(n).notification.apns_collapse_id for n in ("d-1", "d-2")]
+        assert rows == ["d-1", "d-1"]
+        assert [push.collapse_id for push in h.alerts()] == ["d-1"]
+        assert h.alerts()[0].payload["notification_id"] == "d-2"
         assert again[0].apns_collapse_id == "d-1"
-        assert all(len(c.encode()) <= APNS_MAX_COLLAPSE_ID_BYTES for c in collapse_ids)
+        assert all(len(c.encode()) <= APNS_MAX_COLLAPSE_ID_BYTES for c in rows)
 
     async def test_an_old_shape_notification_is_replaced_by_its_own_id(self, h):
         # The first of a chain sent before streams existed: it collapsed under its id.
@@ -717,3 +736,173 @@ class TestWiring:
 
         pool.fetchval = AsyncMock(return_value=None)
         assert await repository.collapse_id_of("dev-user", THOR, None, "x") is None
+
+
+# -- r2 review fixes ------------------------------------------------------------------
+
+
+QUIET = NotificationQuietHours(start="06:00", end="07:00", timezone="UTC")  # START is 06:40.
+
+
+class TestReviewRound2:
+    # (1) H1
+    @pytest.mark.parametrize("kind", ["decision", "attention", "error"])
+    async def test_an_attention_kind_with_a_document_keeps_its_actions(self, h, kind):
+        (payload,) = await h.push(note(kind=kind, attachments=(doc(),)))
+        assert payload["aps"]["category"] == "FORGE_ACTIVITY"
+        assert payload["deepLink"] == (
+            f"lexichat://artifact/{NID}/0?inst=inst-thor&session={SESSION}"
+        )
+        assert payload["art"]["primary"]["k"] == "pdf"
+
+    # (2) P2-1
+    async def test_a_superseded_retry_never_overwrites_the_newer_alert(self, h):
+        h.apns.answer("alert-1", ApnsResult(status_code=503, reason="ServiceUnavailable"))
+        await h.push(note("d-1", seq=1, stream="digest", correlation_id="digest-am"))
+        assert h.deliveries.statuses() == {"d-1": "pending"}
+
+        await h.push(note("d-2", seq=2, stream="digest", supersedes="digest-am"))
+        h.clock.advance(60)  # Past the 15 s backoff, inside the 900 s age limit.
+        await h.gateway.run_once()
+
+        sent = [push.payload["notification_id"] for push in h.alerts()]
+        assert sent == ["d-1", "d-2"]  # The 503 attempt, then the newer one: no stale resend.
+        assert h.deliveries.statuses() == {"d-1": "suppressed", "d-2": "sent"}
+        assert h.deliveries.row("d-1").detail == (
+            "Superseded by notification d-2 before its alert went out"
+        )
+        assert h.gateway.stats.alerts_superseded == 1
+
+    async def test_a_retry_outside_any_chain_is_still_sent(self, h):
+        h.apns.answer("alert-1", ApnsResult(status_code=503, reason="ServiceUnavailable"))
+        await h.push(note("r-1", seq=1, correlation_id="c"))
+        await h.push(note("r-2", seq=2, correlation_id="c"))  # Same id, no supersedes.
+        h.clock.advance(60)  # Past the 15 s backoff, inside the 900 s age limit.
+        await h.gateway.run_once()
+        assert h.deliveries.statuses() == {"r-1": "sent", "r-2": "sent"}
+
+    # (3) P2-2
+    @staticmethod
+    async def _start_harness() -> Harness:
+        settings = gateway_settings(
+            live_activity=LiveActivitySettings(
+                enabled=True,
+                priority=10,
+                stale_seconds=28800,
+                start_enabled=True,
+                start_min_interval_seconds=3600.0,
+                relevance_score=10,
+            )
+        )
+        h = await Harness(agents=Agents(GRACE), settings=settings).started()
+        h.devices.add(device("start-1", PushTokenKind.LIVE_ACTIVITY_START))
+        return h
+
+    async def test_silent_never_push_starts_a_live_activity(self):
+        h = await self._start_harness()
+        await h.push(note("s-1", seq=1, delivery="silent"))
+        assert h.apns.of_type("liveactivity") == []
+        h.clock.advance(60)
+        await h.gateway.run_once()
+        assert h.apns.of_type("liveactivity") == []
+
+        # A non-silent one still starts it (the same tokens and settings).
+        await h.push(note("n-2", seq=2))
+        (start,) = h.apns.of_type("liveactivity")
+        assert start.payload["aps"]["event"] == "start"
+
+    async def test_silent_still_updates_a_running_activity(self):
+        h = await self._start_harness()
+        h.devices.add(device("la-1", PushTokenKind.LIVE_ACTIVITY, activity_id="act-1"))
+        await h.push(note("s-1", seq=1, delivery="silent"))
+        events = [push.payload["aps"]["event"] for push in h.apns.of_type("liveactivity")]
+        assert events == ["update"]
+
+    def test_silent_is_never_offered_to_the_standby_show(self, h):
+        h.gateway._new_show = MagicMock()
+        h.gateway._offer_slides([note(delivery="silent")], START)
+        h.gateway._new_show.assert_not_called()
+
+    # (4) M1
+    async def test_a_missing_primary_degrades_to_a_text_alert(self, h):
+        (payload,) = await h.push(note(kind="milestone", attachments=(doc(state="missing"),)))
+        assert payload["aps"]["category"] == "FORGE_ACTIVITY"
+        assert payload["deepLink"].startswith(f"lexichat://activity/{NID}?")
+        assert "art" not in payload
+
+    async def test_the_primary_is_the_first_ready_one_when_the_marked_one_is_missing(self, h):
+        attachments = (doc(0, state="missing"), doc(1, role="supporting", kind="markdown"))
+        (payload,) = await h.push(note(kind="milestone", attachments=attachments))
+        assert payload["deepLink"].startswith(f"lexichat://artifact/{NID}/1?")
+        assert payload["art"]["n"] == 1
+
+    async def test_info_with_only_a_missing_document_stays_in_the_feed(self, h):
+        assert await h.push(note(kind="info", attachments=(doc(state="missing"),))) == []
+        assert "is not alerted" in h.deliveries.row(NID).detail
+
+    async def test_a_private_missing_document_is_a_notification(self, h):
+        (payload,) = await h.push(note(sensitivity="private", attachments=(doc(state="missing"),)))
+        assert payload["aps"]["alert"]["body"] == "New notification from Grace"
+
+    def test_the_feed_state_is_parsed_and_stored(self):
+        item = note(attachments=(doc(state="missing"),))
+        assert GuildNotification.from_feed_item(item.stored()) == item
+        raw = item.stored()
+        raw["attachments"][0].pop("state")  # A row stored before r2: it was pushed.
+        assert GuildNotification.from_feed_item(raw).attachments[0].state == "ready"
+
+    # (5) quiet hours
+    @pytest.mark.parametrize(
+        "over", [{"attachments": (doc(),)}, {"delivery": "alert"}, {"delivery": "passive"}]
+    )
+    async def test_quiet_hours_make_a_new_shape_alert_passive(self, over):
+        h = await Harness(agents=Agents(GRACE), quiet_hours=QUIET).started()
+        (payload,) = await h.push(note(kind="milestone", **over))
+        assert payload["aps"]["interruption-level"] == "passive"
+        assert "sound" not in payload["aps"]
+        assert h.gateway.stats.alerts_quiet_passive == 1
+
+    async def test_quiet_hours_still_hold_back_the_old_shape(self):
+        h = await Harness(agents=Agents(GRACE), quiet_hours=QUIET).started()
+        assert await h.push(note(kind="milestone")) == []
+        assert h.deliveries.row(NID).detail.startswith("Quiet hours 06:00-07:00 UTC")
+
+    async def test_a_critical_new_shape_alert_breaks_through_quiet_hours(self):
+        h = await Harness(agents=Agents(GRACE), quiet_hours=QUIET).started()
+        (payload,) = await h.push(note(kind="error", severity="critical", attachments=(doc(),)))
+        assert payload["aps"]["interruption-level"] == "time-sensitive"
+        assert h.gateway.stats.alerts_quiet_passive == 0
+
+    # (6) explicit delivery vs the kind filter
+    @pytest.mark.parametrize(("delivery", "level"), [("passive", "passive"), ("alert", "active")])
+    async def test_an_explicit_delivery_passes_the_kind_filter(self, h, delivery, level):
+        (payload,) = await h.push(note(kind="info", delivery=delivery))
+        assert payload["aps"]["interruption-level"] == level
+
+    async def test_auto_keeps_the_kind_filter(self, h):
+        assert await h.push(note(kind="info", delivery="auto")) == []
+
+    async def test_an_explicit_delivery_still_meets_the_age_limit(self, h):
+        from datetime import timedelta
+
+        old = note(kind="info", delivery="alert", created_at=START - timedelta(seconds=901))
+        assert await h.push(old) == []
+        assert "Older than 900s" in h.deliveries.row(NID).detail
+
+    async def test_postgres_finds_a_newer_link_of_the_chain(self):
+        from volundr.adapters.outbound.postgres_push_gateway import NEWER_IN_CHAIN_SQL
+        from volundr.domain.push_ports import PushDelivery
+
+        pool = MagicMock()
+        pool.fetchval = AsyncMock(return_value="d-2")
+        repository = PostgresPushDeliveryRepository(pool, max_detail_chars=40)
+        older = replace(note("d-1", seq=4, correlation_id="c"), apns_collapse_id="d-1")
+        delivery = PushDelivery(notification=older, attempts=2, created_at=START)
+
+        assert await repository.newer_in_chain(delivery) == "d-2"
+        pool.fetchval.assert_awaited_once_with(
+            NEWER_IN_CHAIN_SQL, "dev-user", THOR, "d-1", "d-1", START, 4
+        )
+        assert "supersedes' IS NOT NULL" in NEWER_IN_CHAIN_SQL
+        bare = PushDelivery(notification=note("x"), attempts=1, created_at=START)
+        assert await repository.newer_in_chain(bare) is None

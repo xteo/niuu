@@ -169,6 +169,12 @@ class PushDeliveryRepository(ABC):
         superseding alert reuses); ``None`` when none is recorded."""
 
     @abstractmethod
+    async def newer_in_chain(self, delivery: PushDelivery) -> str | None:
+        """The id of a notification recorded after ``delivery``'s on the same owner and
+        node that superseded into its ``apns-collapse-id`` (LEX-3059 r2: its alert must
+        not be re-sent over the newer one); ``None`` when there is none."""
+
+    @abstractmethod
     async def count_sent_since(self, owner_id: str, since: datetime) -> int:
         """How many alerts were sent to ``owner_id`` since ``since`` (rate limit)."""
 

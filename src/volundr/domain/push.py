@@ -168,6 +168,8 @@ KNOWN_DELIVERIES: frozenset[str] = frozenset(
 )
 #: An attachment's feed ``role`` when it is the tap target.
 PRIMARY_ROLE = "primary"
+#: An attachment's feed ``state`` when Forge holds its bytes (else ``missing``).
+READY_STATE = "ready"
 #: ``thread-id`` of a notification sent with an explicit ``stream``: digests stack as one.
 STREAM_THREAD_PREFIX = "stream:"
 #: The private alert (design §5.3): the real title and summary never reach APNs.
@@ -279,6 +281,12 @@ class AlertAttachment:
     size: int | None = None
     #: A thumbnail is (or will be) served for it.
     thumb: bool = False
+    #: ``ready`` when Forge holds the bytes; ``missing`` when pinning or the copy failed.
+    state: str = READY_STATE
+
+    @property
+    def ready(self) -> bool:
+        return self.state == READY_STATE
 
     def stored(self) -> dict[str, Any]:
         return {
@@ -288,6 +296,7 @@ class AlertAttachment:
             "name": self.name,
             "size": self.size,
             "thumb": self.thumb,
+            "state": self.state,
         }
 
 
@@ -320,6 +329,8 @@ def _attachments(notification_id: str, value: Any) -> tuple[AlertAttachment, ...
                 size=_positive_int(entry.get("size")),
                 # The feed's thumb_url, or the flag a stored delivery row keeps.
                 thumb=bool(_optional_text(entry.get("thumb_url"))) or entry.get("thumb") is True,
+                # A row stored before r2 kept no state: it was pushed as ready.
+                state=_optional_text(entry.get("state")) or READY_STATE,
             )
         )
     return tuple(parsed)
@@ -392,12 +403,19 @@ class GuildNotification:
         return self.stream
 
     @property
+    def ready_attachments(self) -> tuple[AlertAttachment, ...]:
+        """The attachments whose bytes Forge holds (a missing one opens to nothing)."""
+        return tuple(attachment for attachment in self.attachments if attachment.ready)
+
+    @property
     def primary_attachment(self) -> AlertAttachment | None:
-        """The tap target: the attachment marked primary, else the first."""
-        for attachment in self.attachments:
+        """The tap target among the ready attachments: the one marked primary, else
+        the first ready one; ``None`` when none is ready (the alert stays text)."""
+        ready = self.ready_attachments
+        for attachment in ready:
             if attachment.role == PRIMARY_ROLE:
                 return attachment
-        return self.attachments[0] if self.attachments else None
+        return ready[0] if ready else None
 
     @classmethod
     def from_feed_item(cls, item: Mapping[str, Any]) -> GuildNotification:
@@ -589,8 +607,8 @@ def alert_thread_id(notification: GuildNotification) -> str | None:
 
 def document_summary(notification: GuildNotification) -> dict[str, Any] | None:
     """The ``art`` key of a document alert (design §5.1): how many, and the primary's
-    index, kind, size and whether it has a thumbnail. Its name is left out of a
-    private one. ``None`` without attachments."""
+    index, kind, size and whether it has a thumbnail (ready attachments only). Its name
+    is left out of a private one. ``None`` without a ready attachment."""
     primary = notification.primary_attachment
     if primary is None:
         return None
@@ -600,12 +618,13 @@ def document_summary(notification: GuildNotification) -> dict[str, Any] | None:
     if primary.size is not None:
         entry["size"] = primary.size
     entry["thumb"] = primary.thumb
-    return {"n": len(notification.attachments), "primary": entry}
+    return {"n": len(notification.ready_attachments), "primary": entry}
 
 
 def private_alert_body(notification: GuildNotification, agent_name: str) -> str:
     """The private alert's only line (design §5.3): who sent a document or a notice."""
-    template = PRIVATE_DOCUMENT_BODY if notification.attachments else PRIVATE_NOTIFICATION_BODY
+    has_document = notification.primary_attachment is not None
+    template = PRIVATE_DOCUMENT_BODY if has_document else PRIVATE_NOTIFICATION_BODY
     return template.format(agent=agent_name)
 
 

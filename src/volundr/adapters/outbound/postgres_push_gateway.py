@@ -79,6 +79,16 @@ WHERE owner_id = $1 AND instance_id = $2
 ORDER BY created_at DESC, (payload->>'seq')::bigint DESC
 LIMIT 1"""
 
+# LEX-3059 r2: a later row of the same chain (it superseded into this collapse id).
+NEWER_IN_CHAIN_SQL = """SELECT notification_id FROM forge_push_deliveries
+WHERE owner_id = $1 AND instance_id = $2
+  AND payload->>'apns_collapse_id' = $3
+  AND payload->>'supersedes' IS NOT NULL
+  AND notification_id <> $4
+  AND (created_at > $5 OR (created_at = $5 AND (payload->>'seq')::bigint > $6))
+ORDER BY created_at DESC, (payload->>'seq')::bigint DESC
+LIMIT 1"""
+
 PRUNE_SQL = """DELETE FROM forge_push_deliveries
 WHERE status <> 'pending' AND settled_at < $1"""
 
@@ -181,6 +191,21 @@ class PostgresPushDeliveryRepository(PushDeliveryRepository):
     ) -> str | None:
         value = await self._pool.fetchval(
             COLLAPSE_ID_SQL, owner_id, instance_id, stream, correlation_id
+        )
+        return str(value) if value else None
+
+    async def newer_in_chain(self, delivery: PushDelivery) -> str | None:
+        notification = delivery.notification
+        if not notification.apns_collapse_id:
+            return None
+        value = await self._pool.fetchval(
+            NEWER_IN_CHAIN_SQL,
+            notification.owner_id,
+            notification.instance_id,
+            notification.apns_collapse_id,
+            notification.id,
+            delivery.created_at,
+            notification.seq,
         )
         return str(value) if value else None
 

@@ -431,6 +431,24 @@ class FakePushDeliveryRepository(PushDeliveryRepository):
         n = newest.notification
         return n.apns_collapse_id or n.question_ref or n.id
 
+    async def newer_in_chain(self, delivery: PushDelivery) -> str | None:
+        mine = delivery.notification
+        if not mine.apns_collapse_id:
+            return None
+        newer = [
+            row
+            for row in self.rows.values()
+            if row.notification.owner_id == mine.owner_id
+            and row.notification.instance_id == mine.instance_id
+            and row.notification.apns_collapse_id == mine.apns_collapse_id
+            and row.notification.supersedes is not None
+            and row.notification.id != mine.id
+            and (row.created_at, row.notification.seq) > (delivery.created_at, mine.seq)
+        ]
+        if not newer:
+            return None
+        return max(newer, key=lambda row: (row.created_at, row.notification.seq)).notification.id
+
     def _claimed(self, delivery: PushDelivery) -> _Row | None:
         row = self.rows.get((delivery.notification.instance_id, delivery.notification.id))
         if row is None or row.status is not PushDeliveryStatus.PENDING:
