@@ -89,6 +89,9 @@ NOTIFICATION_IMAGE_MIME_TYPES: frozenset[str] = frozenset(
 #: Where Forge serves a notification's stored image; ``?variant=thumb`` is the thumbnail.
 NOTIFICATION_IMAGE_PATH = "/api/v1/forge/notifications/{notification_id}/image"
 NOTIFICATION_IMAGE_THUMB_VARIANT = "thumb"
+#: ``?variant=standby``: the StandBy slide's rendition (LEX-3052), rendered on request
+#: from the stored original (PNG, long side bounded by ``notifications.images``).
+NOTIFICATION_IMAGE_STANDBY_VARIANT = "standby"
 
 #: The longest speak text, counted after trimming: what a voice client says aloud for
 #: one notification. Wire contract like the limits above, not a tunable.
@@ -630,16 +633,22 @@ def notification_image_url(
     *,
     thumbnail: bool = False,
     instance_id: str | None = None,
+    variant: str | None = None,
 ) -> str:
     """The Forge-relative URL of a notification's stored image (or its thumbnail).
 
     ``instance_id`` is added only by a Guild facade, so a fleet-wide client reaches
-    the node that holds the image; a single Forge returns the plain URL.
+    the node that holds the image; a single Forge returns the plain URL. ``variant``
+    names another rendition (``standby``); ``thumbnail`` is ``variant="thumb"``.
     """
+    if thumbnail and variant is not None:
+        raise ValueError("Give thumbnail or variant, not both")
     path = NOTIFICATION_IMAGE_PATH.format(notification_id=notification_id)
     params: list[tuple[str, str]] = []
     if thumbnail:
-        params.append(("variant", NOTIFICATION_IMAGE_THUMB_VARIANT))
+        variant = NOTIFICATION_IMAGE_THUMB_VARIANT
+    if variant:
+        params.append(("variant", variant))
     if instance_id:
         params.append(("instance_id", instance_id))
     if not params:

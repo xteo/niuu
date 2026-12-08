@@ -18,8 +18,14 @@ from volundr.adapters.outbound.apns_client import (
     load_signing_key,
 )
 from volundr.adapters.outbound.http_guild_feed import HttpGuildFeed
+from volundr.adapters.outbound.json_agent_directory import JsonAgentDirectory
 from volundr.adapters.outbound.postgres_push_gateway import PostgresPushDeliveryRepository
-from volundr.config import ApnsConfig, PushGatewayConfig, PushNotificationConfig
+from volundr.config import (
+    ApnsConfig,
+    PushGatewayConfig,
+    PushNotificationConfig,
+    PushStandbyConfig,
+)
 from volundr.domain.ports import DeviceTokenRepository, EventBroadcaster, PushTokenRegistry
 from volundr.domain.services.push_gateway import (
     AlertSettings,
@@ -27,8 +33,10 @@ from volundr.domain.services.push_gateway import (
     LiveActivitySettings,
     PushGateway,
     PushGatewaySettings,
+    StandbySettings,
     WidgetSettings,
 )
+from volundr.domain.standby import StandbyPolicy
 
 
 def create_apns_client(config: ApnsConfig) -> ApnsClient:
@@ -65,6 +73,29 @@ def read_reader_token(path: str) -> str:
     if not token:
         raise ValueError(f"push.gateway.reader_token_path {path} is empty")
     return token
+
+
+def standby_settings(standby: PushStandbyConfig) -> StandbySettings:
+    """``push.gateway.live_activity.standby`` as the gateway's settings (LEX-3052)."""
+    return StandbySettings(
+        enabled=standby.enabled,
+        policy=StandbyPolicy(
+            projects=frozenset(project.strip() for project in standby.projects if project.strip()),
+            kinds=frozenset(kind.value for kind in standby.kinds),
+            sources=frozenset(source.value for source in standby.sources),
+            exclude_words=frozenset(word.strip().lower() for word in standby.exclude_words),
+            exclude_session_patterns=tuple(standby.exclude_session_patterns),
+            exclude_agents=frozenset(agent.strip().lower() for agent in standby.exclude_agents),
+        ),
+        discreet=standby.discreet,
+        images=standby.images,
+        dwell_seconds=standby.dwell_seconds,
+        cycle_slides=standby.cycle_slides,
+        priority=standby.priority,
+        heartbeat_seconds=standby.heartbeat_seconds,
+        stale_seconds=standby.stale_seconds,
+        resume_title=standby.resume_title,
+    )
 
 
 def push_gateway_settings(push: PushNotificationConfig) -> PushGatewaySettings:
@@ -114,6 +145,7 @@ def push_gateway_settings(push: PushNotificationConfig) -> PushGatewaySettings:
             start_enabled=live.start.enabled,
             start_min_interval_seconds=live.start.min_interval_seconds,
             relevance_score=live.relevance_score,
+            standby=standby_settings(live.standby),
         ),
         widgets=WidgetSettings(
             enabled=widgets.enabled,
@@ -150,6 +182,10 @@ def create_push_gateway(
             "push.device_registry: postgres, or disable push.gateway"
         )
     gateway = push.gateway
+    standby = gateway.live_activity.standby
+    agents_path = standby.agents_path.strip()
+    # LEX-3052: an unreadable registry raises here, at startup.
+    agents = JsonAgentDirectory(agents_path) if standby.enabled and agents_path else None
     return PushGateway(
         HttpGuildFeed(
             guild_url=gateway.guild_url.strip(),
@@ -161,4 +197,5 @@ def create_push_gateway(
         create_apns_client(push.apns),
         push_gateway_settings(push),
         local_events=local_events,
+        agents=agents,
     )

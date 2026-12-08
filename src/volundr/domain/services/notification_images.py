@@ -33,12 +33,14 @@ from volundr.domain.models import EventType, RealtimeEvent
 from volundr.domain.notification_ports import (
     NotificationImageFetcher,
     NotificationImageProcessor,
+    NotificationImageRenderer,
     NotificationImageRepository,
     NotificationImageScheduler,
     NotificationRepository,
 )
 from volundr.domain.notifications import (
     Notification,
+    NotificationImageContent,
     NotificationImageError,
     PendingNotificationImage,
 )
@@ -83,8 +85,12 @@ class ImageWorkerStats:
     loop_errors: int = 0
 
 
-class NotificationImageWorker(NotificationImageScheduler):
-    """Makes the pending image copies and announces each notification once it settles."""
+class NotificationImageWorker(NotificationImageScheduler, NotificationImageRenderer):
+    """Makes the pending image copies and announces each notification once it settles.
+
+    It also renders a stored image's on-request variants (the StandBy rendition) with
+    the same processor, off the event loop.
+    """
 
     def __init__(
         self,
@@ -182,6 +188,9 @@ class NotificationImageWorker(NotificationImageScheduler):
         slots = asyncio.Semaphore(self._settings.max_concurrent_fetches)
         await asyncio.gather(*(self._process(pending, slots) for pending in batch))
         return len(batch)
+
+    async def standby(self, original: bytes) -> NotificationImageContent:
+        return await asyncio.to_thread(self._processor.standby, original)
 
     async def _process(self, pending: PendingNotificationImage, slots: asyncio.Semaphore) -> None:
         try:

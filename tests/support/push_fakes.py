@@ -75,6 +75,11 @@ def guild_notification(
     read: bool = False,
     image_url: str | None = None,
     image_thumbnail_url: str | None = None,
+    project_id: str | None = None,
+    image_width: int | None = None,
+    image_height: int | None = None,
+    image_alt: str | None = None,
+    engine: str | None = None,
 ) -> GuildNotification:
     return GuildNotification(
         id=notification_id,
@@ -93,6 +98,11 @@ def guild_notification(
         read=read,
         image_url=image_url,
         image_thumbnail_url=image_thumbnail_url,
+        project_id=project_id,
+        image_width=image_width,
+        image_height=image_height,
+        image_alt=image_alt,
+        engine=engine,
     )
 
 

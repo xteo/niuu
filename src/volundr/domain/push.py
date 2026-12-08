@@ -241,6 +241,10 @@ def _optional_text(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _positive_int(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
 @dataclass(frozen=True)
 class GuildNotification:
     """One notification as the Guild's merged feed serves it.
@@ -272,6 +276,12 @@ class GuildNotification:
     image_thumbnail_url: str | None = None
     #: The question this item is or is about (LEX-1932): its alert collapses under it.
     question_ref: str | None = None
+    #: The Forge project of its session (LEX-3052: the StandBy allowlist).
+    project_id: str | None = None
+    #: The stored image's upright size and alt text; ``None`` while it is being copied.
+    image_width: int | None = None
+    image_height: int | None = None
+    image_alt: str | None = None
 
     @classmethod
     def from_feed_item(cls, item: Mapping[str, Any]) -> GuildNotification:
@@ -290,9 +300,13 @@ class GuildNotification:
         if not isinstance(kind, str) or not kind or not isinstance(title, str) or not title:
             raise ValueError(f"Feed item {notification_id} has no kind or title")
         image = item.get("image")
+        width = height = None
+        alt = None
         if isinstance(image, Mapping):
             image_url = _optional_text(image.get("url"))
             thumbnail_url = _optional_text(image.get("thumbnail_url"))
+            width, height = _positive_int(image.get("width")), _positive_int(image.get("height"))
+            alt = _optional_text(image.get("alt"))
         elif item.get("image_state") == IMAGE_PENDING_STATE:
             # A push must not wait for the copy; the paths are the same once stored.
             image_url = notification_image_url(notification_id, instance_id=instance_id)
@@ -320,6 +334,10 @@ class GuildNotification:
             image_url=image_url,
             image_thumbnail_url=thumbnail_url,
             question_ref=_optional_text(item.get("question_ref")),
+            project_id=_optional_text(item.get("project_id")),
+            image_width=width,
+            image_height=height,
+            image_alt=alt,
         )
 
     def stored(self) -> dict[str, Any]:
@@ -341,9 +359,16 @@ class GuildNotification:
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "read": self.read,
             "question_ref": self.question_ref,
+            "project_id": self.project_id,
         }
         if self.image_url:
-            data["image"] = {"url": self.image_url, "thumbnail_url": self.image_thumbnail_url}
+            data["image"] = {
+                "url": self.image_url,
+                "thumbnail_url": self.image_thumbnail_url,
+                "width": self.image_width,
+                "height": self.image_height,
+                "alt": self.image_alt,
+            }
         return data
 
 

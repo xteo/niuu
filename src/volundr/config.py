@@ -999,6 +999,124 @@ class PushLiveActivityStartConfig(BaseModel):
     )
 
 
+class PushStandbyConfig(BaseModel):
+    """LEX-3052: the StandBy slide show on the full-screen Live Activity.
+
+    One slide = one session message (a notification of an allowed session, its own
+    Markdown), under the session's agent name. The newest new message goes first;
+    with nothing new the show cycles the last ``cycle_slides``, then holds the last
+    slide (no pushes but the heartbeat). Each slide is one priority-5 Live Activity
+    update and dwells ``dwell_seconds``. Attention, decision and error items still go
+    out at once (``live_activity.priority``) and become the next slide.
+
+    Privacy is decided here, before anything leaves the server: nothing shows unless
+    its session's Forge project is in ``projects`` (empty by default); every string
+    is redacted (secrets, e-mail addresses, URL paths, long hex/base64 runs, home
+    directories).
+    """
+
+    enabled: bool = Field(
+        default=False,
+        description="Run the StandBy slide show (adds 'slide' to every Live Activity update).",
+    )
+    projects: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Forge project ids whose sessions may show. Empty: no session shows (the "
+            "slide show only sends heartbeats)."
+        ),
+    )
+    kinds: list[NotificationKind] = Field(
+        default_factory=lambda: list(NotificationKind),
+        description="Notification kinds that become slides.",
+    )
+    sources: list[NotificationSource] = Field(
+        default_factory=lambda: [NotificationSource.AGENT],
+        description=(
+            "Notification sources that become slides. 'agent' = the session's own "
+            "messages; 'system' adds Forge's items (reply_ready replies, input requests)."
+        ),
+    )
+    exclude_words: list[str] = Field(
+        default_factory=lambda: ["private", "personal", "health", "family"],
+        description=(
+            "A session never shows when one of these words is a word of its name, or of "
+            "its registered agent's id, names or role (case-insensitive)."
+        ),
+    )
+    exclude_session_patterns: list[str] = Field(
+        default_factory=lambda: ["*voice-runner*", "*voice-call*"],
+        description="Session-name glob patterns (case-insensitive) that never show.",
+    )
+    exclude_agents: list[str] = Field(
+        default_factory=list, description="Registered agent ids (handles) that never show."
+    )
+    agents_path: str = Field(
+        default="",
+        description=(
+            "The agent registry JSON ({'agents': [{handle, displayName, session, role, "
+            "aliases}]}): a session of a registered agent is titled by the agent's name. "
+            "Empty: every slide is titled by its session name. Read again when it changes; "
+            "unreadable is fatal."
+        ),
+    )
+    discreet: bool = Field(
+        default=False,
+        description="Slides say who and when, not what: no Markdown, no images.",
+    )
+    images: bool = Field(
+        default=True,
+        description=(
+            "Show a message's image (its StandBy rendition, attached to the message's "
+            "alert so the phone stores it). Needs alerts.enabled and public_api_url."
+        ),
+    )
+    dwell_seconds: float = Field(
+        default=30.0, gt=0, description="How long each slide stays up (one push per slide)."
+    )
+    cycle_slides: int = Field(
+        default=12,
+        ge=1,
+        description=(
+            "With nothing new, the show cycles this many latest slides once, then holds. "
+            "Unshown messages beyond the newest this many are skipped (counted)."
+        ),
+    )
+    priority: int = Field(
+        default=5,
+        ge=1,
+        le=10,
+        description="apns-priority of a slide or heartbeat push (5: outside Apple's budget).",
+    )
+    heartbeat_seconds: float = Field(
+        default=600.0,
+        gt=0,
+        description=(
+            "With no Live Activity push for this long, a heartbeat update (same content) "
+            "advances the stale date, so an outage shows as 'not updated' on the phone."
+        ),
+    )
+    stale_seconds: int = Field(
+        default=1200,
+        ge=1,
+        description="stale-date of a push while the show runs: now plus this many seconds.",
+    )
+    resume_title: str = Field(
+        default="StandBy slideshow resumed",
+        min_length=1,
+        description=(
+            "Title of the quiet alert a push-to-start carries when the show restarts the "
+            "activity iOS ended (live_activity.start must be enabled)."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _no_empty_words(self) -> "PushStandbyConfig":
+        if any(not word.strip() for word in self.exclude_words):
+            raise ValueError("standby.exclude_words must not contain empty words")
+        return self
+
+
 class PushLiveActivityConfig(BaseModel):
     """Live Activity pushes: the newest Guild notifications on the Lock Screen."""
 
@@ -1019,6 +1137,7 @@ class PushLiveActivityConfig(BaseModel):
         ),
     )
     start: PushLiveActivityStartConfig = Field(default_factory=PushLiveActivityStartConfig)
+    standby: PushStandbyConfig = Field(default_factory=PushStandbyConfig)
 
 
 class PushWidgetsConfig(BaseModel):
@@ -1181,6 +1300,21 @@ class PushGatewayConfig(BaseModel):
             raise ValueError(
                 "push.gateway.enabled needs push.gateway.guild_url (the Guild API origin)"
             )
+        standby = self.live_activity.standby
+        if self.enabled and standby.enabled and not self.live_activity.enabled:
+            raise ValueError(
+                "push.gateway.live_activity.standby.enabled needs "
+                "push.gateway.live_activity.enabled (each slide is a Live Activity update)"
+            )
+        if self.enabled and standby.enabled and standby.images and not standby.discreet:
+            # LEX-3052: the thumbnail rides the message's alert, fetched from this origin.
+            if not self.alerts.enabled or not self.public_api_url.strip():
+                raise ValueError(
+                    "push.gateway.live_activity.standby.images needs push.gateway.alerts."
+                    "enabled and push.gateway.public_api_url (the phone stores a slide's "
+                    "image from the message's alert); set standby.images: false to show "
+                    "text only"
+                )
         return self
 
 
@@ -1440,6 +1574,24 @@ class NotificationImagesConfig(BaseModel):
     )
     thumbnail_jpeg_quality: int = Field(
         default=85, ge=1, le=95, description="JPEG quality for opaque thumbnails."
+    )
+    standby_max_side: int = Field(
+        default=600,
+        ge=1,
+        description=(
+            "LEX-3052: longest side, in pixels, of the StandBy slide's PNG rendition "
+            "(?variant=standby), rendered on request from the stored original. The phone "
+            "keeps it in its app group and draws it on a ~678x466 pt StandBy canvas."
+        ),
+    )
+    standby_max_bytes: int = Field(
+        default=100_000,
+        ge=1,
+        description=(
+            "LEX-3052: the most bytes a StandBy rendition may have; the phone's "
+            "notification service stores it within its memory limit. Over it, the PNG is "
+            "reduced to a 256-colour palette; still over, the request fails (422)."
+        ),
     )
     cache_max_age_seconds: int = Field(
         default=31_536_000,

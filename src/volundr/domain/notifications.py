@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from niuu.domain.models import Principal
 from niuu.domain.notifications import (
     NOTIFICATION_ADMIN_ROLE,
+    NOTIFICATION_IMAGE_STANDBY_VARIANT,
     NOTIFICATION_IMAGE_THUMB_VARIANT,
     AttachmentKind,
     AttachmentRole,
@@ -86,6 +87,8 @@ class NotificationImageVariant(StrEnum):
 
     ORIGINAL = "original"
     THUMB = NOTIFICATION_IMAGE_THUMB_VARIANT
+    #: LEX-3052: rendered on request from the original, never stored.
+    STANDBY = NOTIFICATION_IMAGE_STANDBY_VARIANT
 
 
 class NotificationImage(BaseModel):

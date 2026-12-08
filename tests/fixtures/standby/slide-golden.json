@@ -1,0 +1,64 @@
+{
+  "text": {
+    "sessionID": "7d2c4c1e-3b8a-4d4f-9a51-6e0c2a7b0001",
+    "instanceID": "56499f00-02b3-4d80-8137-09d6d3238056",
+    "sessionName": "lexi-coordinator",
+    "kind": "milestone",
+    "at": 818425140.0,
+    "dwellEnds": 818425170.0,
+    "discreet": false,
+    "agentID": "steve",
+    "agentName": "Steve",
+    "provider": "claude",
+    "markdown": "## Build 2634 is on TestFlight\n\n- **What's in it:** the Mac sidebar search, `LexiChat/Sidebar.swift`\n- **Waiting on you:** nothing\n\nMerged as `4f5d903` on integration."
+  },
+  "wide": {
+    "sessionID": "7d2c4c1e-3b8a-4d4f-9a51-6e0c2a7b0002",
+    "instanceID": "56499f00-02b3-4d80-8137-09d6d3238056",
+    "sessionName": "horde-coordinator",
+    "kind": "reply_ready",
+    "at": 818425140.0,
+    "dwellEnds": 818425170.0,
+    "discreet": false,
+    "agentID": "grace",
+    "agentName": "Grace",
+    "provider": "claude",
+    "markdown": "## Fleet utilisation this week\n\nGPU hours by node, Monday to Sunday.",
+    "media": {
+      "key": "0b7f6f0e-8f0c-4a52-9d6c-2f3a1b1e0002.png",
+      "shape": "wide",
+      "aspect": 1.7778,
+      "caption": "fleet-week.png"
+    }
+  },
+  "tall": {
+    "sessionID": "7d2c4c1e-3b8a-4d4f-9a51-6e0c2a7b0003",
+    "instanceID": "56499f00-02b3-4d80-8137-09d6d3238056",
+    "sessionName": "lex-3051-iphone-standby",
+    "kind": "attention",
+    "at": 818425140.0,
+    "dwellEnds": 818425170.0,
+    "discreet": false,
+    "provider": "codex",
+    "markdown": "## StandBy face on the simulator\n\nFolded display, text slide. Compare with the spec's PNG.",
+    "media": {
+      "key": "0b7f6f0e-8f0c-4a52-9d6c-2f3a1b1e0003.png",
+      "shape": "tall",
+      "aspect": 0.4615,
+      "caption": "folded-text.png"
+    }
+  },
+  "discreet": {
+    "sessionID": "7d2c4c1e-3b8a-4d4f-9a51-6e0c2a7b0004",
+    "instanceID": "56499f00-02b3-4d80-8137-09d6d3238056",
+    "sessionName": "lexi-coordinator",
+    "kind": "decision",
+    "at": 818425140.0,
+    "dwellEnds": 818425170.0,
+    "discreet": true,
+    "agentID": "steve",
+    "agentName": "Steve",
+    "provider": "claude",
+    "markdown": ""
+  }
+}

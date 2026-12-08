@@ -9,6 +9,7 @@ from datetime import datetime
 from enum import StrEnum
 
 from volundr.domain.push import ApnsPush, ApnsResult, GuildNotification, GuildQuestionEvent
+from volundr.domain.standby import AgentIdentity
 
 
 class ApplePushClient(ABC):
@@ -164,3 +165,16 @@ class PushDeliveryRepository(ABC):
     @abstractmethod
     async def prune_settled(self, before: datetime) -> int:
         """Delete alerts settled before ``before``; returns how many."""
+
+
+class AgentDirectory(ABC):
+    """The registered agents (LEX-3052): a session of one is titled by the agent's name
+    on the StandBy slide, never by its session name."""
+
+    @abstractmethod
+    def lookup(self, session_name: str) -> AgentIdentity | None:
+        """The agent that runs as ``session_name``, or ``None`` for a plain worker.
+
+        Raises ``ValueError`` when the directory cannot be read: a configured registry
+        that cannot be read is never treated as "no agents".
+        """

@@ -84,6 +84,61 @@ curl -s http://127.0.0.1:8080/api/v1/forge/push/status | python3 -m json.tool
 - `POST /api/v1/forge/push/test {"kind": "alert", "title": "…", "body": "…"}` pushes once
   to the caller's own tokens.
 
+## StandBy slide show (LEX-3052, off by default)
+
+`push.gateway.live_activity.standby` makes the full-screen Live Activity in StandBy a
+slide show of session messages (the app side is LEX-3051). Each slide is one
+notification of an allowed session, shown as the session wrote it (its own Markdown,
+never transcript or tool output), under the agent's name for registered agents.
+
+```yaml
+push:
+  gateway:
+    public_api_url: "http://thor.tail737f2a.ts.net:8080"   # the phone fetches thumbnails here
+    live_activity:
+      standby:
+        enabled: true
+        projects: ["ec956870-f116-4730-85be-ae5c97c0e89c"]  # empty (default): nothing shows
+        agents_path: "~/.lexi/config/agents.json"         # empty: titles are session names
+        # exclude_agents: ["mail"]  discreet: false  images: true  (see config.py for all keys)
+```
+
+- **Order and timing.** The newest message not yet shown goes first; with nothing new
+  the show cycles the last `cycle_slides` (12) once, starting after the newest and ending
+  on it, then holds (no pushes). Each slide is one `apns-priority: 5` update and dwells
+  `dwell_seconds` (30); a message arriving mid-dwell waits. About 120 pushes an hour while
+  there is something to show, none while holding. Attention, decision and error items
+  still go out at once at `live_activity.priority` (10) and become the next slide; a
+  notification that is not a slide (filtered) still updates the Lock Screen card at once.
+- **Heartbeat.** With no Live Activity push for `heartbeat_seconds` (600) the gateway sends
+  the same content again; every push's `stale-date` is now + `stale_seconds` (1200), so an
+  outage shows as "not updated" on the phone. When iOS ends the activity (8 hours), a
+  `live_activity_start` token gets a quiet push-to-start titled `resume_title`, at most once
+  per `live_activity.start.min_interval_seconds` (needs `live_activity.start.enabled`).
+- **Privacy, before anything leaves the server.** Only sessions of projects in
+  `projects`; never sessions whose name matches `exclude_session_patterns`
+  (`*voice-runner*`, `*voice-call*`) or carries an `exclude_words` word (`private`,
+  `personal`, `health`, `family`), nor agents in `exclude_agents` or whose registry
+  id, names or role carry one of those words (Lexi, Health and Travel today). Only `agent`
+  sources by default (`sources`; add `system` for reply_ready replies). Every string is
+  redacted: secrets, e-mail addresses, URLs (host kept), long hex/base64 runs, home
+  directories. Then the Markdown is cut at a block boundary to 1500 bytes and the whole
+  `aps` payload is kept within 3800 bytes (further blocks, then the caption); every trim is
+  logged and counted. `discreet: true` sends who and when only; `images: false` sends text
+  only.
+- **Images.** A message with a stored image carries `standby_thumbnail: {key, url}` on its
+  alert (`key` = `<notification id>.png`, `url` = the node's
+  `/notifications/{id}/image?variant=standby`, a PNG of at most
+  `notifications.images.standby_max_side` 600 px and `standby_max_bytes` 100 KB rendered
+  from the stored original). The phone's notification service stores it in the app group;
+  the slide names `media.key` only after that alert was accepted. An alert the policy holds
+  back means a text slide. PDFs and decks are not rendered: a notification can only carry a
+  raster image.
+- **Checking it.** `GET /push/status` has `standby` (enabled, shows, holding, pending) and
+  the counters `standby_slides`, `standby_heartbeats`, `standby_cycles`, `standby_holds`,
+  `standby_media_slides`, `standby_text_fallbacks`, `standby_trims`, `standby_hidden`,
+  `standby_superseded` and `standby_thumbnails_attached`.
+
 ## Rotating the key
 
 1. In the Apple Developer portal (team 828357L924), create a new APNs auth key and

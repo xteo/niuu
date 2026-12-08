@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import builtins
+import json
 
 import pytest
 from pydantic import ValidationError
 
-from niuu.domain.notifications import NotificationKind, NotificationSeverity
+from niuu.domain.notifications import NotificationKind, NotificationSeverity, NotificationSource
 from tests.helpers.apns_keys import generate_rsa_pem, write_p8
 from tests.support.push_fakes import Clock, FakeDeviceRepository
 from volundr.adapters.outbound.apns_client import ApnsClient, ApnsConfigurationError
 from volundr.adapters.outbound.http_guild_feed import HttpGuildFeed
+from volundr.adapters.outbound.json_agent_directory import JsonAgentDirectory
 from volundr.adapters.outbound.postgres_push_gateway import PostgresPushDeliveryRepository
 from volundr.config import (
     ApnsConfig,
     PushAlertsConfig,
     PushGatewayConfig,
     PushNotificationConfig,
+    PushStandbyConfig,
     Settings,
 )
 from volundr.domain.services.push_gateway import PushGateway
@@ -279,3 +282,118 @@ class TestReaderToken:
         gateway = create_push_gateway(push, object(), FakeDeviceRepository(Clock()))
         assert gateway._feed._headers == {"authorization": "Bearer pat-abc123"}
         await gateway.stop()
+
+
+class TestStandby:
+    """LEX-3052: ``push.gateway.live_activity.standby``."""
+
+    def test_off_by_default_with_an_empty_allowlist(self):
+        standby = PushGatewayConfig().live_activity.standby
+        assert standby.enabled is False and standby.projects == []
+        assert standby.discreet is False and standby.images is True
+        assert standby.dwell_seconds == 30.0 and standby.cycle_slides == 12
+        assert standby.priority == 5 and standby.heartbeat_seconds == 600.0
+        assert standby.stale_seconds == 1200
+        assert standby.sources == [NotificationSource.AGENT]
+        assert set(standby.kinds) == set(NotificationKind)
+        assert standby.exclude_words == ["private", "personal", "health", "family"]
+        assert standby.exclude_session_patterns == ["*voice-runner*", "*voice-call*"]
+        assert standby.agents_path == ""
+
+    def test_settings_mapping(self, tmp_path):
+        push = PushNotificationConfig(
+            **push_config(
+                write_p8(tmp_path),
+                public_api_url="http://thor:8080",
+                live_activity={
+                    "standby": {
+                        "enabled": True,
+                        "projects": [" p-1 ", ""],
+                        "exclude_words": ["Private"],
+                        "exclude_agents": [" Mail "],
+                        "discreet": True,
+                        "dwell_seconds": 20,
+                    }
+                },
+            )
+        )
+        standby = push_gateway_settings(push).live_activity.standby
+        assert standby.enabled and standby.discreet and standby.dwell_seconds == 20
+        assert standby.policy.projects == frozenset({"p-1"})
+        assert standby.policy.exclude_words == frozenset({"private"})
+        assert standby.policy.exclude_agents == frozenset({"mail"})
+        assert standby.policy.sources == frozenset({"agent"})
+
+    def test_images_need_alerts_and_the_public_origin(self, tmp_path):
+        for gateway in (
+            {"live_activity": {"standby": {"enabled": True}}},
+            {
+                "public_api_url": "http://thor:8080",
+                "alerts": {"enabled": False},
+                "live_activity": {"standby": {"enabled": True}},
+            },
+        ):
+            with pytest.raises(ValidationError, match="standby.images needs"):
+                PushNotificationConfig(**push_config(write_p8(tmp_path), **gateway))
+        for standby in ({"enabled": True, "images": False}, {"enabled": True, "discreet": True}):
+            PushNotificationConfig(
+                **push_config(write_p8(tmp_path), live_activity={"standby": standby})
+            )
+
+    def test_the_show_needs_the_live_activity(self, tmp_path):
+        with pytest.raises(ValidationError, match="needs push.gateway.live_activity.enabled"):
+            PushNotificationConfig(
+                **push_config(
+                    write_p8(tmp_path),
+                    live_activity={"enabled": False, "standby": {"enabled": True, "images": False}},
+                )
+            )
+
+    def test_empty_exclude_words_are_refused(self):
+        with pytest.raises(ValidationError, match="empty words"):
+            PushStandbyConfig(exclude_words=["private", " "])
+
+    async def test_the_agent_registry_is_read_at_startup(self, tmp_path):
+        registry = tmp_path / "agents.json"
+        registry.write_text(
+            json.dumps({"agents": [{"handle": "steve", "displayName": "Steve", "session": "lc"}]})
+        )
+        push = PushNotificationConfig(
+            **push_config(
+                write_p8(tmp_path),
+                live_activity={
+                    "standby": {"enabled": True, "images": False, "agents_path": str(registry)}
+                },
+            )
+        )
+        gateway = create_push_gateway(push, object(), FakeDeviceRepository(Clock()))
+        assert isinstance(gateway._agents, JsonAgentDirectory)
+        assert gateway._agents.lookup("lc").display_name == "Steve"
+        await gateway.stop()
+
+    async def test_no_registry_without_a_path_or_with_the_show_off(self, tmp_path):
+        push = PushNotificationConfig(
+            **push_config(
+                write_p8(tmp_path),
+                live_activity={"standby": {"enabled": False, "agents_path": "/nope.json"}},
+            )
+        )
+        gateway = create_push_gateway(push, object(), FakeDeviceRepository(Clock()))
+        assert gateway._agents is None
+        await gateway.stop()
+
+    def test_an_unreadable_registry_is_fatal(self, tmp_path):
+        push = PushNotificationConfig(
+            **push_config(
+                write_p8(tmp_path),
+                live_activity={
+                    "standby": {
+                        "enabled": True,
+                        "images": False,
+                        "agents_path": str(tmp_path / "missing.json"),
+                    }
+                },
+            )
+        )
+        with pytest.raises(ValueError, match="agent registry .* cannot be read"):
+            create_push_gateway(push, object(), FakeDeviceRepository(Clock()))

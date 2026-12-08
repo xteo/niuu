@@ -200,6 +200,8 @@ def create_notification_image_worker(
         PillowNotificationImageProcessor(
             thumbnail_max_side=config.thumbnail_max_side,
             thumbnail_jpeg_quality=config.thumbnail_jpeg_quality,
+            standby_max_side=config.standby_max_side,
+            standby_max_bytes=config.standby_max_bytes,
         ),
         image_worker_settings(config),
         broadcaster=broadcaster,

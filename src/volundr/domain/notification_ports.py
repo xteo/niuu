@@ -338,6 +338,21 @@ class NotificationImageProcessor(ABC):
     def process(self, fetched: FetchedImage) -> ProcessedNotificationImage:
         """Return the image to store."""
 
+    @abstractmethod
+    def standby(self, original: bytes) -> NotificationImageContent:
+        """The StandBy slide's rendition of a stored original (LEX-3052): PNG, upright,
+        first frame, long side and size bounded by configuration. Raises
+        :class:`volundr.domain.notifications.NotificationImageError` when it cannot be
+        made within those bounds."""
+
+
+class NotificationImageRenderer(ABC):
+    """Renders a stored image's on-request variants (the StandBy rendition, LEX-3052)."""
+
+    @abstractmethod
+    async def standby(self, original: bytes) -> NotificationImageContent:
+        """The StandBy rendition, made off the event loop."""
+
 
 class NotificationAttachmentUrlFetcher(ABC):
     """Copies an https attachment once, at send time (LEX-3057).

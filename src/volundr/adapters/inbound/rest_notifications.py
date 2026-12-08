@@ -68,6 +68,7 @@ from volundr.domain.notifications import (
     Notification,
     NotificationAttachmentError,
     NotificationDelivery,
+    NotificationImageError,
     NotificationImageState,
     NotificationImageVariant,
     NotificationNotFoundError,
@@ -826,13 +827,17 @@ def create_notifications_router(
                 "content": {mime: {} for mime in sorted(NOTIFICATION_IMAGE_MIME_TYPES)},
             },
             404: {"description": "No such notification for this reader, or no stored image"},
+            422: {"description": "The requested rendition cannot be made"},
         },
     )
     async def get_notification_image(
         notification_id: UUID = Path(description="Notification id"),
         variant: NotificationImageVariant = Query(
             default=NotificationImageVariant.ORIGINAL,
-            description="``thumb`` for the thumbnail (long side bounded), else the image",
+            description=(
+                "``thumb`` for the thumbnail (long side bounded), ``standby`` for the "
+                "StandBy slide's PNG rendition, else the image"
+            ),
         ),
         principal: Principal = Depends(extract_principal),
     ) -> Response:
@@ -845,6 +850,9 @@ def create_notifications_router(
             image = await notification_service.image_content(principal, notification_id, variant)
         except NotificationNotFoundError as exc:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        except NotificationImageError as exc:
+            # LEX-3052: a rendition that cannot be made is said, never served empty.
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
         return Response(
             content=image.content,
             media_type=image.mime,

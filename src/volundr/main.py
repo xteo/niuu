@@ -327,6 +327,7 @@ def _create_notification_service(
         ),
         image_repository=images,
         image_scheduler=image_worker,
+        image_renderer=image_worker,
         broadcaster=broadcaster,
         reply_ready_enabled=config.reply_ready.enabled,
         reply_title_chars=config.reply_ready.title_chars,

@@ -46,6 +46,7 @@ from volundr.domain.models import (
 )
 from volundr.domain.notification_ports import (
     NotificationDeliveryRepository,
+    NotificationImageRenderer,
     NotificationImageRepository,
     NotificationImageScheduler,
     NotificationRecorder,
@@ -63,6 +64,7 @@ from volundr.domain.notifications import (
     NotificationDelivery,
     NotificationFeed,
     NotificationImageContent,
+    NotificationImageError,
     NotificationImageState,
     NotificationImageVariant,
     NotificationNotFoundError,
@@ -241,6 +243,7 @@ class NotificationService(NotificationRecorder):
         *,
         image_repository: NotificationImageRepository,
         image_scheduler: NotificationImageScheduler,
+        image_renderer: NotificationImageRenderer | None = None,
         broadcaster: EventBroadcaster | None = None,
         reply_ready_enabled: bool,
         reply_title_chars: int,
@@ -269,6 +272,7 @@ class NotificationService(NotificationRecorder):
         self._deliveries = delivery_repository
         self._images = image_repository
         self._image_scheduler = image_scheduler
+        self._image_renderer = image_renderer
         self._broadcaster = broadcaster
         self._reply_ready_enabled = reply_ready_enabled
         self._reply_title_chars = reply_title_chars
@@ -1270,10 +1274,29 @@ class NotificationService(NotificationRecorder):
         scope = NotificationScope.for_principal(principal)
         if notification is None or not scope.allows(notification.owner_id, notification.tenant_id):
             raise NotificationNotFoundError(f"Notification not found: {notification_id}")
+        if variant is NotificationImageVariant.STANDBY:
+            return await self._standby_image(notification_id)
         content = await self._images.get_content(notification_id, variant)
         if content is None:
             raise NotificationNotFoundError(f"Notification {notification_id} has no stored image")
         return content
+
+    async def _standby_image(self, notification_id: UUID) -> NotificationImageContent:
+        """The StandBy rendition (LEX-3052), rendered from the stored original.
+
+        Raises :class:`NotificationImageError` when this Forge has no renderer or the
+        rendition cannot be made within its bounds.
+        """
+        if self._image_renderer is None:
+            raise NotificationImageError(
+                "This Forge renders no StandBy images (no notification image renderer)"
+            )
+        original = await self._images.get_content(
+            notification_id, NotificationImageVariant.ORIGINAL
+        )
+        if original is None:
+            raise NotificationNotFoundError(f"Notification {notification_id} has no stored image")
+        return await self._image_renderer.standby(original.content)
 
     async def list_deliveries(
         self, principal: Principal, notification_id: UUID

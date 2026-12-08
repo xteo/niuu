@@ -77,7 +77,12 @@ async def test_present_file_image_reaches_readers_through_every_layer():
             allow_private_networks=False,
             transport=httpx.MockTransport(broker),
         ),
-        PillowNotificationImageProcessor(thumbnail_max_side=320, thumbnail_jpeg_quality=85),
+        PillowNotificationImageProcessor(
+            thumbnail_max_side=320,
+            thumbnail_jpeg_quality=85,
+            standby_max_side=600,
+            standby_max_bytes=100_000,
+        ),
         ImageWorkerSettings(
             poll_interval_seconds=1,
             batch_size=5,

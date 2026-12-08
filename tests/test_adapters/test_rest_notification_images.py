@@ -45,7 +45,7 @@ WORKER_SETTINGS = ImageWorkerSettings(
 
 
 class Env:
-    def __init__(self, identity: object) -> None:
+    def __init__(self, identity: object, *, renderer: object | None = None) -> None:
         self.store = InMemoryNotificationStore()
         self.sessions = InMemorySessionRepository()
         session_service = SessionService(self.sessions, MockPodManager(), authorization=OwnerOnly())
@@ -55,6 +55,7 @@ class Env:
             self.store.outbox,
             image_repository=self.store.images,
             image_scheduler=self.store.image_scheduler,
+            image_renderer=renderer,
             reply_ready_enabled=False,
             reply_title_chars=80,
             reply_body_chars=100,
