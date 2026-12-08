@@ -111,6 +111,9 @@ MAX_ATTACHMENT_ALT_CHARS = MAX_IMAGE_ALT_CHARS
 MAX_DETAILS_BYTES = 32 * 1024
 #: A grouping key: lowercase letters, digits and dashes (a session id fits too).
 STREAM_PATTERN = r"^[a-z0-9-]{1,40}$"
+#: A sender's own id for one notification: a retry with it returns the one already
+#: recorded (LEX-3058). The same form as a message request_id.
+IDEMPOTENCY_KEY_PATTERN = r"^[A-Za-z0-9._:-]{1,200}$"
 #: Where Forge serves one attachment of a notification; ``/thumb`` is its thumbnail.
 NOTIFICATION_ATTACHMENT_PATH = "/api/v1/forge/notifications/{notification_id}/attachments/{index}"
 

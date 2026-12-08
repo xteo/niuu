@@ -34,6 +34,7 @@ from niuu.domain.broker_contract import BROKER_CONTRACT
 from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.history_paging import InvalidHistoryCursorError
 from niuu.domain.json_text import json_text_safe
+from niuu.domain.notifications import IDEMPOTENCY_KEY_PATTERN, MAX_ATTACHMENTS
 from niuu.domain.presented_files import (
     PRESENTED_FILE_LIVE_CACHE,
     PRESENTED_FILES_QUOTA_STATUS,
@@ -49,6 +50,7 @@ from skuld.conversation_shallow import SHALLOW_DETAIL, elide_turn, is_elided_inp
 from skuld.conversation_snapshot import ConversationSnapshotTooLargeError, prepare_history_page
 from skuld.event_log import FORGE_SESSIONS_PATH
 from skuld.file_routes import register_file_routes
+from skuld.forge_mcp.host import keyed_attachment_file_id
 from skuld.forge_mcp.routes import register_forge_mcp_routes
 from skuld.host_path_links import (
     LINK_CAPABILITIES,
@@ -70,6 +72,7 @@ from skuld.path_security import (
 from skuld.presented_durable import (
     SIDECARS,
     PresentedFileQuotaRefusedError,
+    durable_record,
     pending_record,
     pending_uploads,
     retry_presented_upload,
@@ -1175,6 +1178,78 @@ def _staging_refusal(card: bool, status: int, code: str, message: str) -> HTTPEx
     return HTTPException(status, {"code": code, "message": message})
 
 
+def _keyed_stage_request(body: dict, card: bool) -> tuple[str, int] | None:
+    """``(idempotency_key, index)`` when a ``card: false`` stage names them, else ``None``."""
+    key = body.get("idempotency_key")
+    if key is None:
+        return None
+    if card:
+        raise HTTPException(400, "idempotency_key goes with card: false only")
+    if not isinstance(key, str) or not re.fullmatch(IDEMPOTENCY_KEY_PATTERN, key):
+        raise _staging_refusal(
+            card,
+            400,
+            "invalid_idempotency_key",
+            f"idempotency_key must match {IDEMPOTENCY_KEY_PATTERN}",
+        )
+    index = body.get("index")
+    if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < MAX_ATTACHMENTS:
+        raise _staging_refusal(
+            card,
+            400,
+            "invalid_index",
+            f"index (the attachment's position) must be 0-{MAX_ATTACHMENTS - 1} "
+            "with an idempotency_key",
+        )
+    return key, index
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+async def _reuse_keyed_stage(
+    file_id: str, source: Path, index: int, *, name: str, mime: str
+) -> dict | None:
+    """The copy an earlier stage of this key and index left, when it holds these bytes.
+
+    ``None`` when nothing was staged under ``file_id`` yet (or a quota refusal removed
+    it), so the caller stages it. A copy is reused as it stands, durable or not (its
+    upload keeps retrying, and notify waits for it). Different bytes are refused: one key
+    is one notification, and its attachment ``index`` is already that copy.
+    """
+    dest_dir = _presented_staging_dir() / file_id
+    staged = dest_dir / "content"
+    if staged.is_symlink() or not staged.is_file():
+        return None
+    same = await anyio.to_thread.run_sync(lambda: _file_sha256(staged) == _file_sha256(source))
+    if not same:
+        raise _staging_refusal(
+            False,
+            409,
+            "idempotency_key_conflict",
+            f"attachment {index} of this idempotency_key was already staged with other "
+            "content (as " + file_id + "); one key is one notification, so send a "
+            "different one with a new key",
+        )
+    _presented_registry[file_id] = str(staged)
+    recorded = pending_record(staged) or {"name": name, "mime": mime}
+    receipt = durable_record(staged)
+    result: dict = {
+        "file_id": file_id,
+        "name": recorded["name"],
+        "size": staged.stat().st_size,
+        "mime": recorded["mime"],
+    }
+    if receipt and receipt.get("url"):
+        result["url"] = receipt["url"]
+    result["durable"] = receipt is not None
+    result["reused"] = True
+    logger.info("present-file: reused %s for a keyed retry, no card", file_id)
+    return result
+
+
 @app.post("/api/present-file", dependencies=_LOOPBACK_GUARD)
 async def present_file(body: dict) -> dict:
     """Stage a host file, emit a durable present_file turn, and return its id/metadata.
@@ -1185,10 +1260,17 @@ async def present_file(body: dict) -> dict:
     ``card: false`` (the ``forge-notify --attach`` shim, LEX-3058) stages the file and
     hands Forge its durable copy exactly the same way, but emits no transcript card:
     the notification that attaches the ``file_id`` is what the user sees.
+
+    ``card: false`` may name the notification's ``idempotency_key`` and the attachment's
+    ``index``: the file then gets the id that key and index always get, and a retry
+    that stages the same bytes again reuses the copy already staged (``reused: true``)
+    instead of making another one. Other bytes under the same key and index are refused
+    (409 ``idempotency_key_conflict``).
     """
     card = (body or {}).get("card", True)
     if not isinstance(card, bool):
         raise HTTPException(400, "card must be true or false")
+    keyed = _keyed_stage_request(body or {}, card)
     raw_path = str((body or {}).get("path") or "").strip()
     if not raw_path:
         raise _staging_refusal(card, 400, "path_required", "path is required")
@@ -1227,9 +1309,15 @@ async def present_file(body: dict) -> dict:
     if size > broker._settings.max_presented_file_bytes:
         raise _staging_refusal(card, 413, "file_too_large", "file exceeds max_presented_file_bytes")
 
-    file_id = "pf_" + uuid.uuid4().hex
     name = title or safe_source.name
     mime = mimetypes.guess_type(safe_source.name)[0] or "application/octet-stream"
+    if keyed is None:
+        file_id = "pf_" + uuid.uuid4().hex
+    else:
+        file_id = keyed_attachment_file_id(str(broker.session_id), *keyed)
+        reused = await _reuse_keyed_stage(file_id, safe_source, keyed[1], name=name, mime=mime)
+        if reused is not None:
+            return reused
 
     # Stage a COPY so a later /tmp GC or edit cannot change/lose what the user tapped.
     try:

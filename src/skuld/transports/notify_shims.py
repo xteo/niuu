@@ -11,10 +11,16 @@ are those it always had. With ``--notify "title"`` (LEX-3058) it then sends one
 ``milestone`` notification with that file as the primary attachment, through the same
 ``notify`` tool route the Forge MCP uses (``FORGE_NOTIFY_URL``).
 
-``forge-notify`` sends a notification from a script, a cron job or an engine without
-the MCP. Each ``--attach`` file is staged exactly as present-file stages it (same roots,
-same refusals, same durable copy) but without a conversation card (``card: false``);
-the notification that carries them is what the user sees.
+``forge-notify`` sends a notification from the session's shell (any engine, and the
+scripts the session runs). Each ``--attach`` file is staged exactly as present-file
+stages it (same roots, same refusals, same durable copy) but without a conversation card
+(``card: false``); the notification that carries them is what the user sees. With
+``--idempotency-key`` each file is staged under the id that key and position always
+get, so a retry reuses the copy instead of leaving another one behind.
+
+Both check everything they can before anything is staged or presented (the limits
+below come from :mod:`niuu.domain.notifications`, so they cannot drift), and a refusal
+after staging lists the ``file_id``s already staged so they can be reused.
 
 Exit codes of both: 0 done, 1 refused or failed (the error is printed), 2 usage,
 3 not available in this session. A refusal prints one JSON line on standard output,
@@ -22,11 +28,50 @@ Exit codes of both: 0 done, 1 refused or failed (the error is printed), 2 usage,
 and a human line on standard error.
 """
 
-from niuu.domain.notifications import MAX_DETAILS_BYTES
+import json
 
-# Shared by both scripts: the loopback secret and one JSON call.
-_COMMON = r'''
-import json, os, sys, urllib.error, urllib.request
+from niuu.domain.notifications import (
+    AGENT_KINDS,
+    IDEMPOTENCY_KEY_PATTERN,
+    MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS,
+    MAX_BODY_CHARS,
+    MAX_CORRELATION_ID_CHARS,
+    MAX_DETAILS_BYTES,
+    MAX_NOTIFICATION_ATTACHMENT_BYTES,
+    MAX_TITLE_CHARS,
+    PRESENTED_FILE_ID_PATTERN,
+    STREAM_PATTERN,
+    NotificationDeliveryLevel,
+    NotificationSeverity,
+)
+
+#: What the notify tool accepts, baked into the scripts so they refuse a bad call
+#: before staging anything (LEX-3058 r1).
+NOTIFY_LIMITS = {
+    "kinds": sorted(kind.value for kind in AGENT_KINDS),
+    "severities": [level.value for level in NotificationSeverity],
+    "deliveries": [level.value for level in NotificationDeliveryLevel],
+    "title_chars": MAX_TITLE_CHARS,
+    "body_chars": MAX_BODY_CHARS,
+    "correlation_chars": MAX_CORRELATION_ID_CHARS,
+    "stream_pattern": STREAM_PATTERN,
+    "key_pattern": IDEMPOTENCY_KEY_PATTERN,
+    "file_id_pattern": PRESENTED_FILE_ID_PATTERN,
+    "attachments": MAX_ATTACHMENTS,
+    "attachment_bytes": MAX_ATTACHMENT_BYTES,
+    "notification_attachment_bytes": MAX_NOTIFICATION_ATTACHMENT_BYTES,
+    "details_bytes": MAX_DETAILS_BYTES,
+}
+
+# Shared by both scripts: the loopback secret, one JSON call and the local checks.
+_COMMON = (
+    r"""
+import json, os, re, shlex, sys, urllib.error, urllib.request
+
+LIMITS = json.loads("""
+    + repr(json.dumps(NOTIFY_LIMITS))
+    + r''')
 
 
 def broker_headers(prog):
@@ -121,7 +166,61 @@ def print_warnings(prog, result):
         print(prog + ": warning: " + str(warning), file=sys.stderr)
     if result.get("attachments_warning"):
         print(prog + ": warning: " + str(result["attachments_warning"]), file=sys.stderr)
+
+
+def check_note(note, flags, files=(), file_ids=()):
+    """Why the notify tool would refuse this, or None: checked before anything is staged.
+
+    ``flags`` names the option that sets each field (for the message); ``files`` are the
+    local paths to attach, ``file_ids`` the already staged ids.
+    """
+    def named(field):
+        return flags.get(field, field)
+    for field, allowed in (("kind", "kinds"), ("severity", "severities"),
+                           ("delivery", "deliveries")):
+        if field in note and note[field] not in LIMITS[allowed]:
+            return named(field) + " must be one of " + ", ".join(LIMITS[allowed])
+    for field, limit in (("title", "title_chars"), ("body", "body_chars"),
+                         ("correlation_id", "correlation_chars"),
+                         ("supersedes", "correlation_chars")):
+        if len(note.get(field) or "") > LIMITS[limit]:
+            return (named(field) + " is " + str(len(note[field])) + " characters; at most "
+                    + str(LIMITS[limit]) + " are allowed")
+    if "supersedes" in note and not note["supersedes"]:
+        return named("supersedes") + " needs a correlation id"
+    if "stream" in note and not re.fullmatch(LIMITS["stream_pattern"], note["stream"]):
+        return named("stream") + " must be [a-z0-9-], 1 to 40 characters (e.g. digest)"
+    key = note.get("idempotency_key")
+    if key is not None and not re.fullmatch(LIMITS["key_pattern"], key):
+        return named("idempotency_key") + " must be [A-Za-z0-9._:-], 1 to 200 characters"
+    if "\x00" in (note.get("details") or ""):
+        return "the details must not contain NUL"
+    details = note.get("details")
+    if details is not None and len(details.strip().encode("utf-8")) > LIMITS["details_bytes"]:
+        return ("the details are more than " + str(LIMITS["details_bytes"]) + " UTF-8 bytes; "
+                "shorten them, or attach the full document")
+    for file_id in file_ids:
+        if not re.fullmatch(LIMITS["file_id_pattern"], file_id):
+            return "not a presented file id: " + repr(file_id) + " (pf_ and 32 hex digits)"
+    if len(files) + len(file_ids) > LIMITS["attachments"]:
+        return ("a notification carries at most " + str(LIMITS["attachments"])
+                + " attachments; " + str(len(files) + len(file_ids)) + " were given")
+    total = 0
+    for path in files:
+        if not os.path.isfile(path):
+            return "no such file: " + path
+        size = os.path.getsize(path)
+        if size > LIMITS["attachment_bytes"]:
+            return (path + " is " + str(size) + " bytes; one attachment may be at most "
+                    + str(LIMITS["attachment_bytes"]) + " bytes. Shrink or split it")
+        total += size
+    if total > LIMITS["notification_attachment_bytes"]:
+        return ("the attachments add up to " + str(total) + " bytes; a notification may carry "
+                "at most " + str(LIMITS["notification_attachment_bytes"]) + ". Send fewer or "
+                "smaller files, or split them over several notifications")
+    return None
 '''
+)
 
 
 PRESENT_FILE_SHIM = (
@@ -156,6 +255,7 @@ NOTIFY_VALUES = {
     "--correlation-id": "correlation_id",
 }
 NOTIFY_SWITCHES = {"--private": ("sensitivity", "private"), "--passive": ("delivery", "passive")}
+FLAGS = {field: flag for flag, field in NOTIFY_VALUES.items()}
 
 
 def usage_error(message):
@@ -163,11 +263,8 @@ def usage_error(message):
     sys.exit(2)
 
 
-def main() -> None:
-    args = sys.argv[1:]
-    if args in (["-h"], ["--help"]):
-        print(HELP)
-        return
+def parse_plain(args):
+    """Without --notify: exactly as present-file always parsed (the last word is the path)."""
     path = caption = title = None
     note = {}
     i = 0
@@ -193,6 +290,51 @@ def main() -> None:
             note[field] = value; i += 1
         else:
             path = a; i += 1
+    return path, caption, title, note
+
+
+def parse_strict(args):
+    """With --notify: a flag never takes another flag as its value, and one path only."""
+    path = caption = title = None
+    note = {}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        flag, has_value, inline = a.partition("=")
+        if a in NOTIFY_SWITCHES:
+            field, value = NOTIFY_SWITCHES[a]
+            note[field] = value; i += 1
+            continue
+        if flag in ("--caption", "--title") or flag in NOTIFY_VALUES:
+            if has_value:
+                value = inline; i += 1
+            elif i + 1 < len(args) and not args[i + 1].startswith("--"):
+                value = args[i + 1]; i += 2
+            else:
+                usage_error(flag + " needs a value (write " + flag + "=... for one that "
+                            "starts with --)")
+            if flag == "--caption":
+                caption = value
+            elif flag == "--title":
+                title = value
+            else:
+                note[NOTIFY_VALUES[flag]] = value
+            continue
+        if a.startswith("-") and a != "-":
+            usage_error("unexpected option " + repr(a))
+        if path is not None:
+            usage_error("one file at a time: " + repr(path) + " and " + repr(a) + " were given")
+        path = a; i += 1
+    return path, caption, title, note
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if args in (["-h"], ["--help"]):
+        print(HELP)
+        return
+    notifying = any(a.partition("=")[0] == "--notify" for a in args)
+    path, caption, title, note = (parse_strict if notifying else parse_plain)(args)
     if not path:
         print('usage: present-file <path> [--caption "..."] [--title "..."]', file=sys.stderr)
         sys.exit(2)
@@ -201,6 +343,12 @@ def main() -> None:
                     '--correlation-id go with --notify "title"')
     if note and not note["title"].strip():
         usage_error("--notify needs a title")
+    if note:
+        source = os.path.abspath(os.path.expanduser(path))
+        # Everything the notification could be refused for, before the file is presented.
+        problem = check_note(note, FLAGS, [source] if os.path.isfile(source) else [])
+        if problem is not None:
+            usage_error(problem + "; nothing was presented")
     url = os.environ.get("FORGE_PRESENT_FILE_URL")
     if not url:
         print("present-file: not available in this session", file=sys.stderr)
@@ -240,8 +388,9 @@ def main() -> None:
         print(json.dumps({**shown, "notification": {"status": "error", "error": error}}))
         print("present-file: the file was presented (" + shown["file_id"] + "; its card stays "
               "in the conversation), but the notification was NOT sent: " + describe(error)
-              + ". To send only the notification, run forge-notify --kind milestone --title "
-              "\"...\" --attach " + payload["path"] + " (do not present the file again).",
+              + ". To send only the notification, with the copy already presented, run: "
+              "forge-notify --kind milestone --title " + shlex.quote(note["title"])
+              + " --attach-file-id " + shown["file_id"] + " (do not present the file again).",
               file=sys.stderr)
         sys.exit(1)
     print_warnings("present-file", result)
@@ -266,8 +415,9 @@ MAX_DETAILS_BYTES = """
 USAGE = (
     'usage: forge-notify --kind milestone|decision|attention|error|info --title "..."\n'
     '                    [--body "..."] [--details-file x.md|-] [--severity s]\n'
-    '                    [--attach a.pdf --attach b.png ...] [--primary b.png]\n'
-    '                    [--private] [--passive | --delivery auto|alert|passive|silent]\n'
+    '                    [--attach a.pdf --attach b.png ...] [--attach-file-id pf_...]\n'
+    '                    [--primary b.png|pf_...] [--private]\n'
+    '                    [--passive | --delivery auto|alert|passive|silent]\n'
     '                    [--stream s] [--correlation-id id] [--supersedes id]\n'
     '                    [--idempotency-key k]'
 )
@@ -280,16 +430,21 @@ blockers and failures; never for progress.
   --details-file     longer Markdown shown when the notification is opened (at most
                      """ + str(MAX_DETAILS_BYTES) + """ UTF-8 bytes; - reads standard input)
   --attach           a file to carry, repeatable, in order; the first is the primary (the
-                     tap target) unless --primary names another --attach path. Paths must
-                     be under the session workspace or your home (not /tmp).
+                     tap target) unless --primary names another. Paths must be under the
+                     session workspace or your home (not /tmp).
+  --attach-file-id   a file already presented or staged (pf_...), carried without a new
+                     copy; counts in the same order as --attach
   --private          sensitivity=private (only when the content itself is sensitive)
   --passive          delivery=passive; --delivery sets any level
   --stream           grouping key, [a-z0-9-] up to 40 (e.g. digest)
   --correlation-id   one incident = one id; a later notification can --supersedes it
-  --idempotency-key  your own id: sending again with it returns the notification already
-                     recorded instead of a second one
+  --idempotency-key  your own id for this notification: sending again with it stages no
+                     new copies and returns the notification Forge already has
+                     (state duplicate) instead of a second one
 Questions (question=true with an ask) need the Forge MCP notify tool.
-Prints the result as JSON: {notification_id, state, attachments: [...]}.
+Everything is checked before anything is staged. Prints the result as JSON:
+{notification_id, state, attachments: [...]}. A refusal after staging lists the
+staged file ids ("staged"), to reuse with --attach-file-id.
 Exit: 0 sent, 1 refused or failed, 2 usage, 3 not available in this session."""
 VALUES = {
     "--kind": "kind",
@@ -302,6 +457,7 @@ VALUES = {
     "--supersedes": "supersedes",
     "--idempotency-key": "idempotency_key",
 }
+FLAGS = {field: flag for flag, field in VALUES.items()}
 
 
 def usage_error(message):
@@ -311,7 +467,9 @@ def usage_error(message):
 
 
 def parse(args):
-    note, attach = {}, []
+    """(note, attachments, details_file, primary_index); attachments in order, each
+    ("path", absolute path, as given) or ("file_id", id, as given)."""
+    note, attachments = {}, []
     details_file = primary = None
     i = 0
     while i < len(args):
@@ -328,16 +486,20 @@ def parse(args):
                 usage_error("--passive and --delivery " + note["delivery"] + " disagree")
             note["delivery"] = "passive"; i += 1
             continue
-        if flag not in VALUES and flag not in ("--attach", "--primary", "--details-file"):
+        if flag not in VALUES and flag not in ("--attach", "--attach-file-id", "--primary",
+                                               "--details-file"):
             usage_error("unexpected argument " + repr(a))
         if has_value:
             value = inline; i += 1
-        elif i + 1 < len(args):
+        elif i + 1 < len(args) and not args[i + 1].startswith("--"):
             value = args[i + 1]; i += 2
         else:
-            usage_error(flag + " needs a value")
+            usage_error(flag + " needs a value (write " + flag + "=... for one that starts "
+                        "with --)")
         if flag == "--attach":
-            attach.append(value)
+            attachments.append(("path", os.path.abspath(os.path.expanduser(value)), value))
+        elif flag == "--attach-file-id":
+            attachments.append(("file_id", value, value))
         elif flag == "--primary":
             primary = value
         elif flag == "--details-file":
@@ -351,13 +513,13 @@ def parse(args):
             usage_error("--" + required + " is required")
     primary_index = 0
     if primary is not None:
-        wanted = os.path.abspath(os.path.expanduser(primary))
-        matches = [n for n, item in enumerate(attach)
-                   if os.path.abspath(os.path.expanduser(item)) == wanted]
+        wanted = {primary, os.path.abspath(os.path.expanduser(primary))}
+        matches = [n for n, (_, ref, _) in enumerate(attachments) if ref in wanted]
         if not matches:
-            usage_error("--primary " + repr(primary) + " must be one of the --attach paths")
+            usage_error("--primary " + repr(primary) + " must be one of the --attach paths "
+                        "or --attach-file-id ids")
         primary_index = matches[0]
-    return note, attach, details_file, primary_index
+    return note, attachments, details_file, primary_index
 
 
 def read_details(path):
@@ -379,45 +541,64 @@ def read_details(path):
         usage_error("--details-file " + path + " is not UTF-8 text")
 
 
-def refuse(stage, error, extra=None):
+def refuse(stage, error, staged, extra=None):
     out = {"status": "error", "stage": stage, "error": error, **(extra or {})}
+    if staged:
+        out["staged"] = staged
     print(json.dumps(out))
     print("forge-notify: " + stage + " refused: " + describe(error), file=sys.stderr)
+    if staged:
+        print("forge-notify: already staged, reusable with --attach-file-id (or sent again "
+              "with the same --idempotency-key): "
+              + ", ".join(item["file_id"] + " (" + item["attach"] + ")" for item in staged),
+              file=sys.stderr)
     sys.exit(1)
 
 
 def main():
-    note, attach, details_file, primary_index = parse(sys.argv[1:])
+    note, attachments, details_file, primary_index = parse(sys.argv[1:])
     if details_file is not None:
         note["details"] = read_details(details_file)
+    files = [ref for how, ref, _ in attachments if how == "path"]
+    file_ids = [ref for how, ref, _ in attachments if how == "file_id"]
+    for how, ref, given in attachments:
+        if how == "path" and not os.path.isfile(ref):
+            refuse("attach", {"status": None, "code": "file_not_found",
+                              "detail": "no such file: " + given}, [], {"attach": given})
+    problem = check_note(note, FLAGS, files, file_ids)
+    if problem is not None:
+        usage_error(problem + "; nothing was staged or sent")
     notify_url = os.environ.get("FORGE_NOTIFY_URL")
     stage_url = os.environ.get("FORGE_PRESENT_FILE_URL")
-    if not notify_url or (attach and not stage_url):
+    if not notify_url or (files and not stage_url):
         print("forge-notify: not available in this session (it needs the Forge MCP)",
               file=sys.stderr)
         sys.exit(3)
     timeout = call_timeout("forge-notify")
-    paths = [os.path.abspath(os.path.expanduser(item)) for item in attach]
-    for given, path in zip(attach, paths):
-        # Fail before staging anything, so a typo in the second path stages nothing.
-        if not os.path.isfile(path):
-            refuse("attach", {"status": None, "code": "file_not_found",
-                              "detail": "no such file: " + given}, {"attach": given})
     headers = broker_headers("forge-notify")
-    refs = []
-    for index, (given, path) in enumerate(zip(attach, paths)):
-        status, body = post_json(stage_url, {"path": path, "card": False}, headers, timeout)
+    key = note.get("idempotency_key")
+    refs, staged = [], []
+    for index, (how, ref, given) in enumerate(attachments):
+        role = "primary" if index == primary_index else "supporting"
+        if how == "file_id":
+            refs.append({"file_id": ref, "role": role})
+            continue
+        payload = {"path": ref, "card": False}
+        if key is not None:
+            # The id this key and position always get: a retry reuses the first copy.
+            payload.update({"idempotency_key": key, "index": index})
+        status, body = post_json(stage_url, payload, headers, timeout)
         if status != 200:
             error = (http_error(status, body) if status is not None
                      else {"status": None, "code": "unreachable", "detail": body.get("detail")})
-            refuse("attach", error, {"attach": given, "index": index})
-        role = "primary" if index == primary_index else "supporting"
+            refuse("attach", error, staged, {"attach": given, "index": index})
+        staged.append({"attach": given, "file_id": body["file_id"]})
         refs.append({"file_id": body["file_id"], "role": role})
     if refs:
         note["attachments"] = refs
     result, error = send_notify(notify_url, note, headers, timeout)
     if error is not None:
-        refuse("notify", error)
+        refuse("notify", error, staged)
     print_warnings("forge-notify", result)
     print(json.dumps(result))
 

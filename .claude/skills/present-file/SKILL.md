@@ -56,8 +56,10 @@ present-file out/digest-1400.md --notify "Afternoon digest: 3 things need you" \
 
 It prints the present-file result with a `notification` key (`{notification_id, state,
 attachments}`). If the notification is refused, the card stays in the conversation, the
-command exits 1 and says so: send only the notification with `forge-notify` (below), do not
-present the file again.
+command exits 1 and says so, with the command that sends only the notification with the
+copy already presented (`forge-notify … --attach-file-id pf_…`); do not present the file
+again. A bad `--stream`, a title that is too long or a file over the attachment limit is
+refused before anything is presented (exit 2).
 
 Same etiquette as the notify tool: notify for milestones, decisions, blockers and failures,
 never for progress. For several files, or a notification without a card, use

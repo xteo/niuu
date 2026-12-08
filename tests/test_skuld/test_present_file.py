@@ -308,6 +308,86 @@ def test_card_false_refusals_are_coded_and_card_true_ones_unchanged(
     )
 
 
+# --- keyed stages: a forge-notify retry reuses its copy (LEX-3058 r1) ---------------
+
+
+def _keyed(client, src, key="digest-1400", index=0):
+    return client.post(
+        "/api/present-file",
+        json={"path": str(src), "card": False, "idempotency_key": key, "index": index},
+    )
+
+
+def test_a_keyed_stage_gets_the_keys_id_and_a_retry_reuses_the_copy(client, tmp_path):
+    from skuld import broker as bmod
+    from skuld import broker_api as api_mod
+    from skuld.forge_mcp.host import keyed_attachment_file_id
+
+    src = tmp_path / "q3.pdf"
+    src.write_bytes(b"%PDF-1.4 q3")
+    first = _keyed(client, src)
+    assert first.status_code == 200, first.text
+    expected = keyed_attachment_file_id(str(bmod.broker.session_id), "digest-1400", 0)
+    assert first.json()["file_id"] == expected
+    assert "reused" not in first.json()
+
+    again = [_keyed(client, src) for _ in range(2)]
+    for response in again:
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["file_id"] == expected and body["reused"] is True
+        assert body["name"] == "q3.pdf" and body["size"] == len(b"%PDF-1.4 q3")
+    # One staged copy, whatever the number of tries.
+    assert sorted(p.name for p in (tmp_path / "staging").iterdir()) == [expected]
+    assert api_mod._presented_registry[expected].endswith("content")
+    # Another position or key is another file.
+    assert _keyed(client, src, index=1).json()["file_id"] != expected
+    assert _keyed(client, src, key="other").json()["file_id"] != expected
+    assert client.logged == [] and client.broadcast == []
+
+
+def test_a_keyed_restage_with_other_bytes_is_refused(client, tmp_path):
+    src = tmp_path / "q3.pdf"
+    src.write_bytes(b"%PDF one")
+    file_id = _keyed(client, src).json()["file_id"]
+    src.write_bytes(b"%PDF two")
+    refused = _keyed(client, src)
+    assert refused.status_code == 409
+    detail = refused.json()["detail"]
+    assert detail["code"] == "idempotency_key_conflict"
+    assert file_id in detail["message"] and "new key" in detail["message"]
+    served = client.get(f"/api/files/presented/{file_id}")
+    assert served.content == b"%PDF one"
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        ({"idempotency_key": "has space", "index": 0}, "invalid_idempotency_key"),
+        ({"idempotency_key": "k"}, "invalid_index"),
+        ({"idempotency_key": "k", "index": 6}, "invalid_index"),
+        ({"idempotency_key": "k", "index": True}, "invalid_index"),
+    ],
+)
+def test_a_keyed_stage_checks_its_key_and_index(client, tmp_path, body, code):
+    src = tmp_path / "a.md"
+    src.write_text("# a")
+    response = client.post("/api/present-file", json={"path": str(src), "card": False, **body})
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == code
+    assert not (tmp_path / "staging").exists() or not any((tmp_path / "staging").iterdir())
+
+
+def test_a_key_needs_card_false(client, tmp_path):
+    src = tmp_path / "a.md"
+    src.write_text("# a")
+    response = client.post(
+        "/api/present-file", json={"path": str(src), "idempotency_key": "k", "index": 0}
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"] == "idempotency_key goes with card: false only"
+
+
 def test_card_false_reports_a_full_store_as_storage_full(client, tmp_path, monkeypatch):
     from skuld import broker_api as api_mod
     from skuld.presented_durable import PresentedFileQuotaRefusedError

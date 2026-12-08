@@ -28,6 +28,7 @@ from niuu.domain.notifications import (
     AGENT_KINDS,
     ASK_DEFAULT_NONE,
     ASK_ITEM_ID_PATTERN,
+    IDEMPOTENCY_KEY_PATTERN,
     MAX_ASK_BYTES,
     MAX_ASK_HEADER_CHARS,
     MAX_ASK_ITEM_ID_CHARS,
@@ -77,7 +78,6 @@ from niuu.domain.session_icon import (
 from niuu.forge_mcp.guidance import (
     COMPACT_NOTIFICATION_GUIDANCE,
     NOTIFICATION_ATTACHMENT_GUIDANCE,
-    NOTIFICATION_CLI_GUIDANCE,
     NOTIFICATION_IMAGE_GUIDANCE,
     NOTIFICATION_TRIGGER_GUIDANCE,
     QUESTION_GUIDANCE,
@@ -95,7 +95,7 @@ from niuu.forge_mcp.question_lint import LintedNotification, lint_question
 
 # Wire-format patterns Forge itself enforces (request ids) or that keep ids from
 # being spliced into a REST path; they are protocol shape, not tunables.
-_REQUEST_ID_PATTERN = r"^[A-Za-z0-9._:-]{1,200}$"
+_REQUEST_ID_PATTERN = IDEMPOTENCY_KEY_PATTERN
 #: How a refused tool call's arguments are reported as data (the REST equivalent).
 VALIDATION_ERROR_STATUS = 422
 VALIDATION_ERROR_CODE = "validation"
@@ -662,8 +662,6 @@ _NOTIFY_DESCRIPTION += (
     + COMPACT_NOTIFICATION_GUIDANCE
     + "\n\n"
     + NOTIFICATION_ATTACHMENT_GUIDANCE
-    + "\n\n"
-    + NOTIFICATION_CLI_GUIDANCE
     + "\n\n"
     + NOTIFICATION_IMAGE_GUIDANCE
 )
@@ -1241,6 +1239,19 @@ def _validation_error(exc: ValidationError) -> dict[str, Any]:
     }
 
 
+#: Tools whose refusals also come as data (``structuredContent.error``), for the
+#: forge-notify and present-file --notify commands. Only these: a client that reads
+#: ``structuredContent`` before the text keeps every other tool's guidance text.
+STRUCTURED_ERROR_TOOLS = frozenset({"notify"})
+
+
+def _refusal(tool: str, text: str, error: dict[str, Any]) -> ToolResult:
+    if tool not in STRUCTURED_ERROR_TOOLS:
+        return ToolResult.error(text)
+    # The text rides along, so a client that shows only the structure still shows it.
+    return ToolResult.error(text, structured={"error": {**error["error"], "message": text}})
+
+
 def _validation_text(tool: str, exc: ValidationError) -> str:
     problems = "; ".join(
         f"{'.'.join(str(loc) for loc in error['loc']) or 'arguments'}: {error['msg']}"
@@ -1310,11 +1321,11 @@ class ForgeMcpToolbox:
         try:
             args = spec.args_model.model_validate(arguments or {})
         except ValidationError as exc:
-            return ToolResult.error(_validation_text(name, exc), structured=_validation_error(exc))
+            return _refusal(name, _validation_text(name, exc), _validation_error(exc))
         try:
             return await self._handlers[name](args)
         except ForgeApiError as exc:
-            return ToolResult.error(_forge_error_text(name, exc), structured=_forge_error(exc))
+            return _refusal(name, _forge_error_text(name, exc), _forge_error(exc))
 
     def _ok(self, payload: dict[str, Any]) -> ToolResult:
         return ToolResult.of(payload, max_chars=self._limits.output_max_chars)

@@ -340,16 +340,36 @@ tool sends, with the same checks and errors; no other endpoint is involved.
   primary attachment. Without `--notify` the command is unchanged. If the notify is
   refused, the card stays, the command exits 1 and says so.
 - `forge-notify --kind K --title T [--body …] [--details-file x.md] [--attach a.pdf
-  --attach b.png] [--primary b.png] [--private] [--passive | --delivery …] [--stream s]
-  [--correlation-id id] [--supersedes id] [--idempotency-key k]`. Each `--attach` is
-  staged like present-file (workspace or home, never `/tmp`, same message) but without
-  a card (`POST /api/present-file` with `card: false`, whose refusals are coded:
-  `path_outside_roots`, `file_not_found`, `not_a_file`, `file_too_large`,
-  `storage_full`, `stage_failed`). It prints `{notification_id, state, attachments}`;
-  a refusal prints `{"status": "error", "stage": "attach"|"notify", "error": {status,
-  code, …}}` and exits 1 (2 usage, 3 not available). `--idempotency-key` gives the turn
-  a fixed id: sending again with the same key returns the recorded notification with
-  `state: duplicate`. Questions (`question=true` with an `ask`) stay MCP-only.
+  --attach b.png] [--attach-file-id pf_…] [--primary b.png|pf_…] [--private]
+  [--passive | --delivery …] [--stream s] [--correlation-id id] [--supersedes id]
+  [--idempotency-key k]`. Each `--attach` is staged like present-file (workspace or
+  home, never `/tmp`, same message) but without a card (`POST /api/present-file` with
+  `card: false`, whose refusals are coded: `path_outside_roots`, `file_not_found`,
+  `not_a_file`, `file_too_large`, `storage_full`, `stage_failed`); `--attach-file-id`
+  carries a file already presented without a new copy. It prints
+  `{notification_id, state, attachments}`; a refusal prints `{"status": "error",
+  "stage": "attach"|"notify", "error": {status, code, …}, "staged": [{attach,
+  file_id}]}` and exits 1 (2 usage, 3 not available). Questions (`question=true` with
+  an `ask`) stay MCP-only.
+
+Both check what the notify tool would refuse (kind, severity, delivery, lengths,
+stream, key, attachment count and sizes; limits from `niuu.domain.notifications`)
+before anything is presented or staged, so a bad call leaves no copy behind. With
+`present-file --notify` a flag never takes the next flag as its value
+(`--summary=--x` for a value that starts with `--`), and one path only.
+
+`--idempotency-key` makes a send safe to repeat:
+
+- Each `--attach` is staged with the key and its position (`idempotency_key`, `index`
+  on `/api/present-file`), which gives it a fixed file id: a retry with the same bytes
+  reuses the copy (`reused: true`); other bytes are refused with 409
+  `idempotency_key_conflict` (one key is one notification).
+- The notification gets a fixed turn id. A retry returns `state: duplicate` (with the
+  first answer's `session_seq` and attachment receipts) only when Forge stored the
+  first send. A send whose log entry Forge refused is sent again; one still
+  unconfirmed answers `pending` again. After a broker restart the broker asks Forge
+  (`GET /notifications?ids=…`); if it cannot, the call fails and nothing is sent.
+- Different keys never wait for each other: each key has its own lock.
 
 Both read `FORGE_NOTIFY_TIMEOUT_S` (the broker exports
 `forge_mcp.broker_request_timeout_s`) as their HTTP timeout for notify and staging.

@@ -137,9 +137,12 @@ session is deleted."""
 
 
 # The shell commands a Forge session has next to the MCP tool (LEX-3058). Only the
-# session's own notify can use them: they ride the broker's loopback route.
+# session's own notify can use them: they ride the broker's loopback route, so they work
+# from the session's shell and nowhere else. Said once, in the forge-notify skill; the
+# session instructions name the two commands.
 NOTIFICATION_CLI_GUIDANCE = """\
-From the shell (any engine, scripts, cron jobs), the same notify in one line:
+From the session's shell (any engine, and the scripts the session runs), the same notify \
+in one line:
 - `present-file <path> --notify "title"` presents the file (its card in the conversation, \
 as usual) and sends one milestone notification with that file as the primary attachment. \
 Options: `--summary` (the body), `--private`, `--passive`, `--stream <s>`, \
@@ -147,10 +150,13 @@ Options: `--summary` (the body), `--private`, `--passive`, `--stream <s>`, \
 --notify "Afternoon digest: 3 things need you" --summary "Pricing call moved to Thu; 2 PRs \
 shipped." --stream digest --passive`.
 - `forge-notify --kind <kind> --title "..."` sends any notification, with `--body`, \
-`--details-file x.md`, `--attach <path>` (repeatable, in order; the first is primary unless \
-`--primary <path>`), `--private`, `--passive` or `--delivery`, `--stream`, `--correlation-id`, \
-`--supersedes` and `--idempotency-key`. It prints {notification_id, state, attachments} as \
-JSON and exits non-zero with Forge's coded error on a refusal. Example: `forge-notify --kind \
-milestone --title "Q3 analysis is ready" --attach ~/tmp/q3.pdf --attach ~/tmp/q3-chart.png`.
+`--details-file x.md`, `--attach <path>` and `--attach-file-id pf_...` (repeatable, in \
+order; the first is primary unless `--primary` names another), `--private`, `--passive` or \
+`--delivery`, `--stream`, `--correlation-id`, `--supersedes` and `--idempotency-key` (a \
+retry with the same key stages no new copies and returns the notification Forge already \
+has, state duplicate). It checks everything before staging, prints {notification_id, \
+state, attachments} as JSON, and on a refusal exits 1 with Forge's coded error and the \
+file ids it already staged. Example: `forge-notify --kind milestone --title "Q3 analysis \
+is ready" --attach ~/tmp/q3.pdf --attach ~/tmp/q3-chart.png`.
 Questions (question=true with an ask) go through the notify tool, not these commands. The \
 same etiquette applies: milestones, decisions, blockers and failures, never progress."""

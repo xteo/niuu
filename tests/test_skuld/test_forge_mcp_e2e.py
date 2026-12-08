@@ -738,16 +738,23 @@ def test_notify_commands_round_trip_through_the_real_broker(broker, forge, tmp_p
     cards = [t for t in turns() if t.get("metadata", {}).get("present_file")]
     assert len(cards) == 1  # no card for --attach
 
-    # A retry with the same key records nothing new.
-    again = run(
-        "forge-notify",
-        *("--kind", "milestone", "--title", "Q3 analysis is ready"),
-        *("--attach", "q3.pdf", "--idempotency-key", "q3-2026"),
-    )
-    assert again.returncode == 0, again.stderr
-    assert json.loads(again.stdout)["state"] == "duplicate"
-    assert json.loads(again.stdout)["notification_id"] == result["notification_id"]
+    # Retries with the same key record nothing new and stage no new copy (r1 M2): three
+    # identical invocations, one notification, one stored copy per attachment.
+    stored = len(forge.presented)
+    for _ in range(2):
+        again = run(
+            "forge-notify",
+            *("--kind", "milestone", "--title", "Q3 analysis is ready"),
+            *("--attach", "q3.pdf", "--attach", "chart.png", "--primary", "chart.png"),
+            *("--idempotency-key", "q3-2026"),
+        )
+        assert again.returncode == 0, again.stderr
+        repeated = json.loads(again.stdout)
+        assert repeated["state"] == "duplicate"
+        assert repeated["notification_id"] == result["notification_id"]
+        assert repeated["attachments"] == result["attachments"]
     assert len(forge.notification_turns()) == 2
+    assert len(forge.presented) == stored
 
     # /tmp (outside the workspace and home) is refused with present-file's message.
     outside = run(

@@ -19,7 +19,12 @@ from typing import Any
 
 import pytest
 
-from niuu.domain.notifications import MAX_DETAILS_BYTES
+from niuu.domain.notifications import (
+    MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS,
+    MAX_DETAILS_BYTES,
+    MAX_TITLE_CHARS,
+)
 from skuld.forge_mcp.routes import NOTIFY_TOOL_PATH
 from skuld.transports.session_tools import (
     BROKER_TOKEN_FILE_ENV,
@@ -213,6 +218,7 @@ def test_help_names_every_option(shims) -> None:
         "--body",
         "--details-file",
         "--attach",
+        "--attach-file-id",
         "--primary",
         "--private",
         "--passive",
@@ -335,6 +341,10 @@ def test_a_refused_notify_says_the_card_stays_and_exits_one(shims, loopback, hom
     assert "its card stays in the conversation" in done.stderr
     assert "NOT sent" in done.stderr and "HTTP 413 attachment_too_large" in done.stderr
     assert "do not present the file again" in done.stderr
+    # r1 L6/M2: the remedy reuses the presented copy and quotes what it prints.
+    assert (
+        "forge-notify --kind milestone --title 'Report ready' --attach-file-id " + _file_id(1)
+    ) in done.stderr
 
 
 def test_notify_without_the_forge_mcp_presents_nothing(shims, loopback, home) -> None:
@@ -390,9 +400,10 @@ def test_forge_notify_stages_in_order_and_prints_the_result(shims, loopback, hom
     )
     assert done.returncode == 0, done.stderr
     staged = loopback.to(PRESENT)
+    # Keyed: each file is staged under the id its key and position get (r1 M2).
     assert [r["body"] for r in staged] == [
-        {"path": str(home / "q3.pdf"), "card": False},
-        {"path": str(home / "chart.png"), "card": False},
+        {"path": str(home / "q3.pdf"), "card": False, "idempotency_key": "q3-2026", "index": 0},
+        {"path": str(home / "chart.png"), "card": False, "idempotency_key": "q3-2026", "index": 1},
     ]
     [notify] = loopback.to(NOTIFY_TOOL_PATH)
     assert notify["body"] == {
@@ -588,7 +599,7 @@ def test_a_staging_refusal_is_coded(shims, loopback, home, status, code) -> None
 )
 def test_a_forge_refusal_exits_one_with_its_code(shims, loopback, error) -> None:
     loopback.notify_reply = _tool_error("notify failed: …", error)
-    done = shims("forge-notify", "--kind", "info", "--title", "t", "--stream", "Bad Stream")
+    done = shims("forge-notify", "--kind", "info", "--title", "t", "--stream", "reports")
     assert done.returncode == 1
     printed = json.loads(done.stdout)
     assert printed["status"] == "error" and printed["stage"] == "notify"
@@ -630,4 +641,164 @@ def test_not_available_without_the_broker(shims, loopback) -> None:
     env = {k: v for k, v in shims.env.items() if k != FORGE_NOTIFY_TIMEOUT_ENV}
     done = shims("forge-notify", "--kind", "info", "--title", "t", environ=env)
     assert done.returncode == 3 and FORGE_NOTIFY_TIMEOUT_ENV in done.stderr
+    assert loopback.requests == []
+
+
+# --------------------------------------------------------------------------- r1 fixes
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (("r.md", "--notify", "--summary", "x"), "--notify needs a value"),
+        (("r.md", "--notify", "Done", "--summary", "--stream", "digest"), "--summary needs a"),
+        (("r.md", "--notify", "Done", "--private=yes"), "unexpected option '--private=yes'"),
+        (("r.md", "--notify", "Done", "--sumary", "x"), "unexpected option '--sumary'"),
+        (("r.md", "other.md", "--notify", "Done"), "one file at a time"),
+        (("r.md", "--notify", "Done", "--stream", "Digest"), "--stream must be [a-z0-9-]"),
+        (("r.md", "--notify", "x" * (MAX_TITLE_CHARS + 1)), f"at most {MAX_TITLE_CHARS}"),
+    ],
+)
+def test_with_notify_a_bad_call_presents_nothing(shims, loopback, home, args, message) -> None:
+    """r1 L1 + M2: a flag never swallows the next one, and the notify is checked first."""
+    _doc(home, "r.md")
+    _doc(home, "other.md")
+    done = shims("present-file", *args)
+    assert done.returncode == 2, done.stderr
+    assert message in done.stderr
+    assert loopback.requests == []
+
+
+def test_with_notify_a_value_may_start_with_dashes_when_inline(shims, loopback, home) -> None:
+    _doc(home, "r.md")
+    done = shims("present-file", "r.md", "--notify", "Done", "--summary=--all green--")
+    assert done.returncode == 0, done.stderr
+    assert loopback.to(NOTIFY_TOOL_PATH)[0]["body"]["body"] == "--all green--"
+
+
+def test_with_notify_a_file_over_the_attachment_limit_is_not_presented(
+    shims, loopback, home
+) -> None:
+    big = home / "big.bin"
+    with big.open("wb") as handle:
+        handle.truncate(MAX_ATTACHMENT_BYTES + 1)
+    done = shims("present-file", "big.bin", "--notify", "Done")
+    assert done.returncode == 2
+    assert f"at most {MAX_ATTACHMENT_BYTES} bytes" in done.stderr
+    assert loopback.requests == []
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (("--stream", "Digest"), "--stream must be [a-z0-9-]"),
+        (("--kind", "reply_ready"), "--kind must be one of"),
+        (("--severity", "loud"), "--severity must be one of"),
+        (("--delivery", "shout"), "--delivery must be one of"),
+        (("--title", "x" * (MAX_TITLE_CHARS + 1)), f"at most {MAX_TITLE_CHARS}"),
+        (("--body", "x" * 5000), "at most 4000"),
+        (("--idempotency-key", "has space"), "--idempotency-key must be"),
+        (("--attach-file-id", "pf_nope"), "not a presented file id"),
+        (("--supersedes=",), "--supersedes needs a correlation id"),
+    ],
+)
+def test_forge_notify_checks_everything_before_staging(
+    shims, loopback, home, extra, message
+) -> None:
+    """r1 M2: what the notify tool would refuse is refused before any upload."""
+    _doc(home, "a.pdf")
+    base = ["--kind", "info", "--title", "t", "--attach", "a.pdf"]
+    if extra[0] in ("--kind", "--title"):  # replaces the base value
+        base[base.index(extra[0]) + 1] = extra[1]
+        extra = ()
+    done = shims("forge-notify", *base, *extra)
+    assert done.returncode == 2, done.stderr
+    assert message in done.stderr and "nothing was staged or sent" in done.stderr
+    assert loopback.requests == []
+
+
+def test_too_many_attachments_stage_nothing(shims, loopback, home) -> None:
+    attach = []
+    for n in range(MAX_ATTACHMENTS + 1):
+        _doc(home, f"f{n}.md")
+        attach += ["--attach", f"f{n}.md"]
+    done = shims("forge-notify", "--kind", "info", "--title", "t", *attach)
+    assert done.returncode == 2
+    assert f"at most {MAX_ATTACHMENTS} attachments" in done.stderr
+    assert loopback.requests == []
+
+
+def test_files_over_the_limits_stage_nothing(shims, loopback, home) -> None:
+    big = home / "big.bin"
+    with big.open("wb") as handle:
+        handle.truncate(MAX_ATTACHMENT_BYTES + 1)
+    done = shims("forge-notify", "--kind", "info", "--title", "t", "--attach", "big.bin")
+    assert done.returncode == 2 and "one attachment may be at most" in done.stderr
+    halves = []
+    for n in range(3):
+        part = home / f"part{n}.bin"
+        with part.open("wb") as handle:
+            handle.truncate(MAX_ATTACHMENT_BYTES)
+        halves += ["--attach", part.name]
+    done = shims("forge-notify", "--kind", "info", "--title", "t", *halves)
+    assert done.returncode == 2 and "add up to" in done.stderr
+    assert loopback.requests == []
+
+
+def test_a_refused_notify_lists_the_staged_copies(shims, loopback, home) -> None:
+    """r1 M2: a refusal after staging names every copy it left, to reuse."""
+    _doc(home, "a.pdf")
+    _doc(home, "b.png")
+    error = {"status": 507, "code": "storage_full", "detail": "full"}
+    loopback.notify_reply = _tool_error("notify failed: …", error)
+    done = shims(
+        "forge-notify", "--kind", "info", "--title", "t", "--attach", "a.pdf", "--attach", "b.png"
+    )
+    assert done.returncode == 1
+    printed = json.loads(done.stdout)
+    assert printed["staged"] == [
+        {"attach": "a.pdf", "file_id": _file_id(1)},
+        {"attach": "b.png", "file_id": _file_id(2)},
+    ]
+    assert f"{_file_id(1)} (a.pdf), {_file_id(2)} (b.png)" in done.stderr
+    assert "--attach-file-id" in done.stderr
+
+
+def test_a_refused_second_stage_lists_the_first(shims, loopback, home) -> None:
+    _doc(home, "a.pdf")
+    _doc(home, "b.png")
+    loopback.present_replies = [
+        (200, {"file_id": _file_id(1), "name": "a.pdf", "size": 3, "mime": "application/pdf"}),
+        (413, {"detail": {"code": "file_too_large", "message": "big"}}),
+    ]
+    done = shims(
+        "forge-notify", "--kind", "info", "--title", "t", "--attach", "a.pdf", "--attach", "b.png"
+    )
+    assert done.returncode == 1
+    printed = json.loads(done.stdout)
+    assert printed["stage"] == "attach" and printed["attach"] == "b.png"
+    assert printed["staged"] == [{"attach": "a.pdf", "file_id": _file_id(1)}]
+    assert loopback.to(NOTIFY_TOOL_PATH) == []
+
+
+def test_attach_file_id_carries_a_staged_file_without_a_copy(shims, loopback, home) -> None:
+    _doc(home, "chart.png")
+    presented = _file_id(9)
+    done = shims(
+        "forge-notify",
+        *("--kind", "milestone", "--title", "Q3"),
+        *("--attach", "chart.png", "--attach-file-id", presented, "--primary", presented),
+    )
+    assert done.returncode == 0, done.stderr
+    assert len(loopback.to(PRESENT)) == 1  # only chart.png is staged
+    [notify] = loopback.to(NOTIFY_TOOL_PATH)
+    assert notify["body"]["attachments"] == [
+        {"file_id": _file_id(1), "role": "supporting"},
+        {"file_id": presented, "role": "primary"},
+    ]
+
+
+def test_a_flag_never_takes_the_next_flag_as_its_value(shims, loopback) -> None:
+    done = shims("forge-notify", "--kind", "info", "--title", "--body", "x")
+    assert done.returncode == 2 and "--title needs a value" in done.stderr
     assert loopback.requests == []

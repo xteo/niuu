@@ -8,6 +8,9 @@ import os
 import re
 import socket
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -112,15 +115,39 @@ def keyed_notification_turn_id(session_id: str, idempotency_key: str) -> str:
     return f"{NOTIFICATION_TURN_PREFIX}{uuid.uuid5(uuid.NAMESPACE_URL, name).hex}"
 
 
+def keyed_attachment_file_id(session_id: str, idempotency_key: str, index: int) -> str:
+    """The presented-file id attachment ``index`` of a keyed notify always gets.
+
+    ``forge-notify --idempotency-key`` stages under it, so a retry reuses the copy the
+    first try staged instead of leaving another one behind (LEX-3058 r1).
+    """
+    name = f"forge-notify-attachment:{session_id}:{idempotency_key}:{index}"
+    return f"pf_{uuid.uuid5(uuid.NAMESPACE_URL, name).hex}"
+
+
+@dataclass
+class _KeyedSend:
+    """A keyed notify Forge accepted (``stored``) or may still accept (``receipt``)."""
+
+    result: dict[str, Any]
+    receipt: asyncio.Future[bool] | None
+    stored: bool
+
+
 class BrokerForgeMcpHost(ForgeMcpHost):
     """Environment and notify for the broker's own session."""
 
     def __init__(self, broker: Broker, client: ForgeClient) -> None:
         self._broker = broker
         self._client = client
-        # Keyed notifies run one at a time, so two concurrent retries of one key
-        # cannot both miss the recorded turn and record it twice.
-        self._keyed_notify_lock = asyncio.Lock()
+        # One lock per idempotency key (by its turn id), held only by sends of that
+        # key: two concurrent retries of one key cannot both send, and unrelated keys
+        # never wait for each other's uploads. Value: (lock, holders and waiters).
+        self._key_locks: dict[str, tuple[asyncio.Lock, int]] = {}
+        # What each keyed send of this broker's lifetime got back, by turn id, and the
+        # keyed turns whose log entry Forge refused (sent again on a retry).
+        self._keyed_sends: dict[str, _KeyedSend] = {}
+        self._keyed_refused: set[str] = set()
 
     @property
     def session_id(self) -> str | None:
@@ -184,30 +211,113 @@ class BrokerForgeMcpHost(ForgeMcpHost):
         if idempotency_key is None:
             return await self._record(draft, new_notification_turn_id())
         turn_id = keyed_notification_turn_id(str(broker.session_id), idempotency_key)
-        async with self._keyed_notify_lock:
-            recorded = self._recorded_notification(turn_id)
-            if recorded is not None:
-                return recorded
-            return await self._record(draft, turn_id)
+        async with self._key_lock(turn_id):
+            earlier = await self._earlier_send(turn_id)
+            if earlier is not None:
+                return earlier
+            # Nothing Forge holds: a turn an earlier try left in this session only (its
+            # log entry refused or dropped) is replaced by this one, under the same id.
+            self._drop_local_turn(turn_id)
+            return await self._record(draft, turn_id, keyed=True)
 
-    def _recorded_notification(self, turn_id: str) -> dict[str, Any] | None:
-        """What an earlier keyed notify recorded under ``turn_id``, from the history."""
+    @asynccontextmanager
+    async def _key_lock(self, turn_id: str) -> AsyncIterator[None]:
+        lock, users = self._key_locks.get(turn_id, (asyncio.Lock(), 0))
+        self._key_locks[turn_id] = (lock, users + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            lock, users = self._key_locks[turn_id]
+            if users == 1:
+                del self._key_locks[turn_id]
+            else:
+                self._key_locks[turn_id] = (lock, users - 1)
+
+    async def _earlier_send(self, turn_id: str) -> dict[str, Any] | None:
+        """What an earlier send of this key got, when Forge has or may get it.
+
+        Only Forge's word counts, never the local history: a send whose log entry was
+        refused or dropped is in this session's history but not on Forge, and answers
+        ``None`` so it is sent again. A send still unconfirmed after
+        ``forge_mcp.notify_confirm_timeout_s`` answers ``pending`` again.
+        """
+        if turn_id in self._keyed_refused:
+            return None
+        sent = self._keyed_sends.get(turn_id)
+        if sent is None:
+            return await self._forge_copy(turn_id)
+        if not sent.stored and sent.receipt is not None:
+            stored = await self._broker._await_event_log_receipt(
+                sent.receipt, self._broker._settings.forge_mcp.notify_confirm_timeout_s
+            )
+            if stored is None:
+                return {**sent.result, "state": STATE_PENDING}
+            if stored is False:
+                del self._keyed_sends[turn_id]
+                self._keyed_refused.add(turn_id)
+                return None
+            sent.stored = True
+        return {**sent.result, "state": STATE_DUPLICATE}
+
+    async def _forge_copy(self, turn_id: str) -> dict[str, Any] | None:
+        """Ask Forge for a keyed send this broker has no outcome for (it restarted).
+
+        A key with no turn in the session history was never sent from this session.
+        """
+        notification = self._local_notification(turn_id)
+        if notification is None:
+            return None
+        notification_id = str(notification.get("notification_id") or "")
+        try:
+            feed = await self._client.list_notifications(
+                {"ids": notification_id, "session_id": str(self._broker.session_id)}
+            )
+        except ForgeApiError as exc:
+            raise ForgeApiError(
+                "could not ask Forge whether the earlier send of this idempotency_key "
+                f"reached it, so nothing was sent: {exc.detail}",
+                status=exc.status,
+                code=exc.code,
+            ) from None
+        items = [item for item in feed.get("items") or [] if str(item.get("id")) == notification_id]
+        if not items:
+            return None
+        file_ids = [ref.get("file_id") for ref in notification.get("attachments") or []]
+        attachments = []
+        for item in items[0].get("attachments") or []:
+            index = item.get("index")
+            receipt = {key: item.get(key) for key in _RECEIPT_KEYS}
+            receipt["file_id"] = (
+                file_ids[index] if isinstance(index, int) and index < len(file_ids) else None
+            )
+            attachments.append(receipt)
+        result = {
+            "notification_id": notification_id,
+            "turn_id": turn_id,
+            "session_seq": items[0].get("session_seq"),
+            "state": STATE_COMMITTED,
+            "attachments": attachments,
+        }
+        self._keyed_sends[turn_id] = _KeyedSend(result=result, receipt=None, stored=True)
+        return {**result, "state": STATE_DUPLICATE}
+
+    def _local_notification(self, turn_id: str) -> dict[str, Any] | None:
         for turn in reversed(self._broker._conversation_turns):
-            if turn.id != turn_id or not turn.parts:
-                continue
-            notification = turn.parts[0].get("input") or {}
-            return {
-                "notification_id": notification.get("notification_id"),
-                "turn_id": turn_id,
-                "state": STATE_DUPLICATE,
-                "attachments": [
-                    {"index": index, "file_id": ref.get("file_id"), "role": ref.get("role")}
-                    for index, ref in enumerate(notification.get("attachments") or [])
-                ],
-            }
+            if turn.id == turn_id and turn.parts:
+                return turn.parts[0].get("input") or {}
         return None
 
-    async def _record(self, draft: NotificationDraft, turn_id: str) -> dict[str, Any]:
+    def _drop_local_turn(self, turn_id: str) -> None:
+        broker = self._broker
+        kept = [turn for turn in broker._conversation_turns if turn.id != turn_id]
+        if len(kept) != len(broker._conversation_turns):
+            broker._conversation_turns = kept
+            broker._save_conversation_history()
+
+    async def _record(
+        self, draft: NotificationDraft, turn_id: str, *, keyed: bool = False
+    ) -> dict[str, Any]:
         broker = self._broker
         draft, receipts, warning = await self._stage_attachments(draft)
         created_at = datetime.now(UTC).isoformat()
@@ -220,8 +330,11 @@ class BrokerForgeMcpHost(ForgeMcpHost):
             )
         )
         # Same durable path as present-file: history + durable log first, then live.
+        self._keyed_refused.discard(turn_id)
         entry = broker._append_turn(turn)
         if entry is None:
+            if keyed:
+                self._keyed_refused.add(turn_id)
             raise ForgeApiError("the durable log refused the notification turn", status=503)
         receipt = broker._watch_event_log_entry(entry)
         await broker._channels.broadcast({"type": "conversation.turn", "turn": turn_record(turn)})
@@ -229,6 +342,8 @@ class BrokerForgeMcpHost(ForgeMcpHost):
             receipt, broker._settings.forge_mcp.notify_confirm_timeout_s
         )
         if stored is False:
+            if keyed:
+                self._keyed_refused.add(turn_id)
             raise ForgeApiError(
                 "the notification's log entry was not stored (dropped while Forge was "
                 "unreachable, or its sequence conflicted); it is visible in this session only",
@@ -244,6 +359,10 @@ class BrokerForgeMcpHost(ForgeMcpHost):
         }
         if warning:
             result["attachments_warning"] = warning
+        if keyed:
+            self._keyed_sends[turn_id] = _KeyedSend(
+                result=dict(result), receipt=receipt, stored=bool(stored)
+            )
         return result
 
     async def _stage_attachments(

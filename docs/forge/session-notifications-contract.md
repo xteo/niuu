@@ -587,10 +587,15 @@ nothing again.
 **Returned.** MCP `notify`: `{notification_id, …, state, attachments: [{index, file_id,
 kind, mime, size, sha256, state}]}`. A transcript `notify` may carry an optional
 `idempotency_key` (LEX-3058): the turn id is then derived from the session and the key,
-so a retry returns the recorded notification with `state: duplicate` (and Forge's
-projection, keyed by the derived notification id, dedupes too). A refused call's MCP
-result carries `structuredContent: {"error": {status, code, detail | fields}}`, which the
-`present-file --notify` and `forge-notify` commands print and exit 1 on. The submit response is the item plus
+so a retry returns the notification Forge stored with `state: duplicate`, in the shape the
+first answer had (`session_seq`, full attachment receipts), and Forge's projection, keyed by
+the derived notification id, dedupes too. A key is a duplicate only when Forge stored its
+first send: a refused log entry is sent again, an unconfirmed one answers `pending`, and
+after a broker restart the broker asks Forge (`ids=`); a failed lookup fails the call. A
+refused `notify` call's MCP result carries `structuredContent: {"error": {status, code,
+detail | fields, message}}` (`message` is the text result), which the
+`present-file --notify` and `forge-notify` commands print and exit 1 on; other tools'
+refusals stay text only. The submit response is the item plus
 `attachment_receipts` in that shape.
 
 **Read.** Every item (feed, session list, submit, live event) carries `details`,

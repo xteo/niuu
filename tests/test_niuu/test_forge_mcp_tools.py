@@ -295,14 +295,20 @@ class TestOwnSession:
         await toolbox.call("notify", {"kind": "milestone", "title": "Digest"})
         assert host.idempotency_keys[-1] is None
 
-    async def test_notify_schema_and_text_offer_the_key_and_the_commands(self) -> None:
+    async def test_notify_schema_offers_the_key_and_the_skill_the_commands(self) -> None:
         toolbox, _, _ = _toolbox()
         [spec] = [tool for tool in toolbox.list_tools() if tool["name"] == "notify"]
         assert "idempotency_key" in spec["inputSchema"]["properties"]
         assert "idempotency_key" not in spec["inputSchema"]["required"]
-        assert "present-file out/digest-1400.md" in spec["description"]
-        assert "--attach ~/tmp/q3.pdf --attach ~/tmp/q3-chart.png" in spec["description"]
         assert "state=duplicate" in spec["description"]
+        # r1 L5: the shell commands are explained once, in the skill, not in every tool list.
+        from skuld.forge_mcp.skill import forge_notify_skill_markdown
+
+        assert "present-file out/digest-1400.md" not in spec["description"]
+        skill = forge_notify_skill_markdown("forge")
+        assert "present-file out/digest-1400.md" in skill
+        assert "--attach ~/tmp/q3.pdf --attach ~/tmp/q3-chart.png" in skill
+        assert "From the session's shell" in skill and "cron" not in skill
 
     @pytest.mark.parametrize(
         ("arguments", "message"),
@@ -521,15 +527,34 @@ class TestErrors:
         result = await toolbox.call("list_sessions", {})
         assert result.is_error and text in result.text
 
-    async def test_forge_errors_carry_status_and_code_as_data(self) -> None:
+    async def test_notify_errors_carry_status_and_code_as_data(self) -> None:
         """forge-notify exits with Forge's status and code (LEX-3058)."""
-        toolbox, client, _ = _toolbox()
-        client.fail = ForgeApiError("storage_full: raise it", status=507, code="storage_full")
-        result = await toolbox.call("list_sessions", {})
+        toolbox, _, host = _toolbox()
+
+        async def refuse(*_args, **_kwargs):
+            raise ForgeApiError("storage_full: raise it", status=507, code="storage_full")
+
+        host.notify = refuse
+        result = await toolbox.call("notify", {"kind": "milestone", "title": "t"})
         assert result.is_error
         assert result.to_mcp()["structuredContent"] == {
-            "error": {"status": 507, "code": "storage_full", "detail": "storage_full: raise it"}
+            "error": {
+                "status": 507,
+                "code": "storage_full",
+                "detail": "storage_full: raise it",
+                "message": result.text,
+            }
         }
+
+    async def test_other_tools_errors_stay_text_only(self) -> None:
+        """r1 L3: a client preferring structuredContent still sees the guidance text."""
+        toolbox, client, _ = _toolbox()
+        client.fail = ForgeApiError("down", status=None)
+        result = await toolbox.call("list_sessions", {})
+        assert result.is_error and "Try again later" in result.text
+        assert "structuredContent" not in result.to_mcp()
+        invalid = await toolbox.call("list_sessions", {"scope": "everywhere"})
+        assert invalid.is_error and "structuredContent" not in invalid.to_mcp()
 
     async def test_invalid_arguments_name_the_field_as_data(self) -> None:
         toolbox, _, host = _toolbox()
