@@ -1626,7 +1626,10 @@ class PushGateway:
         standby = self._standby
         for notification in fresh:
             if notification.delivery == DELIVERY_SILENT:
-                # LEX-3059 r2: in the feed only; it never puts up (or starts) a slide.
+                # LEX-3059: never a slide, but a running Live Activity is still updated
+                # at once, as before the show (r3). The owner is silent-only this tick,
+                # so that update never push-starts one.
+                self._live_owed.add(notification.owner_id)
                 continue
             owner_id = notification.owner_id
             show = self._new_show(owner_id)
@@ -1832,8 +1835,9 @@ class PushGateway:
             resume=not owed,
             new_slide=new_slide,
             # A heartbeat only refreshes a running activity; a slide, an immediate
-            # update or their retry may start a dismissed one (LEX-3052 r2).
-            may_start=count_slide or owed,
+            # update or their retry may start a dismissed one (LEX-3052 r2), but an
+            # update owed only to silent items never does (LEX-3059 r3).
+            may_start=count_slide or (owed and owner_id not in self._silent_only),
         )
         # The heartbeat counts from the attempt, so a phone that takes nothing is not
         # pushed on every tick; a retryable failure is retried below instead.

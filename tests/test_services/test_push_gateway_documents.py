@@ -906,3 +906,64 @@ class TestReviewRound2:
         assert "supersedes' IS NOT NULL" in NEWER_IN_CHAIN_SQL
         bare = PushDelivery(notification=note("x"), attempts=1, created_at=START)
         assert await repository.newer_in_chain(bare) is None
+
+
+# -- r3: silent with the StandBy show on -------------------------------------------------
+
+
+class TestReviewRound3:
+    PROJECT = "project-standby"
+
+    async def _standby_harness(self) -> tuple[Harness, str]:
+        from volundr.domain.services.push_gateway import StandbySettings
+
+        standby = StandbySettings(
+            enabled=True,
+            policy=StandbyPolicy(
+                projects=frozenset({self.PROJECT}),
+                kinds=frozenset({"milestone", "info"}),
+                sources=frozenset({"agent"}),
+                exclude_words=frozenset(),
+                exclude_session_patterns=(),
+                exclude_agents=frozenset(),
+            ),
+        )
+        settings = gateway_settings(
+            live_activity=LiveActivitySettings(
+                enabled=True,
+                priority=10,
+                stale_seconds=28800,
+                start_enabled=True,
+                start_min_interval_seconds=3600.0,
+                relevance_score=10,
+                standby=standby,
+            ),
+        )
+        h = await Harness(agents=Agents(GRACE), settings=settings).started()
+        return h, self.PROJECT
+
+    async def test_silent_updates_a_running_activity_with_the_show_on(self):
+        h, project = await self._standby_harness()
+        h.devices.add(device("la-1", PushTokenKind.LIVE_ACTIVITY, activity_id="act-1"))
+        h.devices.add(device("start-1", PushTokenKind.LIVE_ACTIVITY_START))
+
+        await h.push(note("s-1", seq=1, delivery="silent", project_id=project))
+
+        (update,) = h.apns.of_type("liveactivity")
+        assert update.token == "la-1"
+        assert update.payload["aps"]["event"] == "update"
+        assert "slide" not in update.payload["aps"]["content-state"]
+        assert [i["id"] for i in update.payload["aps"]["content-state"]["items"]] == ["s-1"]
+        assert h.gateway._shows == {}  # No slide was put up.
+        assert h.alerts() == []
+
+    async def test_silent_sends_nothing_without_a_running_activity_with_the_show_on(self):
+        h, project = await self._standby_harness()
+        h.devices.add(device("start-1", PushTokenKind.LIVE_ACTIVITY_START))
+
+        await h.push(note("s-1", seq=1, delivery="silent", project_id=project))
+        h.clock.advance(60)
+        await h.gateway.run_once()
+
+        assert h.apns.sent == []
+        assert h.gateway._shows == {}
