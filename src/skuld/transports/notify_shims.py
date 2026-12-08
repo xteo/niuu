@@ -263,6 +263,33 @@ def usage_error(message):
     sys.exit(2)
 
 
+# notify field -> the forge-notify option that sets it (for the remedy line).
+FORGE_NOTIFY_VALUES = {
+    "title": "--title",
+    "body": "--body",
+    "stream": "--stream",
+    "correlation_id": "--correlation-id",
+    "supersedes": "--supersedes",
+}
+
+
+def remedy(note, file_id):
+    """The forge-notify command that sends this same notification with the presented copy.
+
+    Every field is carried, each value quoted and written --option=value, so a value
+    that starts with -- survives forge-notify's parser."""
+    words = ["forge-notify", "--kind", "milestone"]
+    for field, option in FORGE_NOTIFY_VALUES.items():
+        if field in note:
+            words.append(option + "=" + shlex.quote(note[field]))
+    if note.get("sensitivity") == "private":
+        words.append("--private")
+    if note.get("delivery") == "passive":
+        words.append("--passive")
+    words += ["--attach-file-id", file_id]
+    return " ".join(words)
+
+
 def parse_plain(args):
     """Without --notify: exactly as present-file always parsed (the last word is the path)."""
     path = caption = title = None
@@ -389,8 +416,7 @@ def main() -> None:
         print("present-file: the file was presented (" + shown["file_id"] + "; its card stays "
               "in the conversation), but the notification was NOT sent: " + describe(error)
               + ". To send only the notification, with the copy already presented, run: "
-              "forge-notify --kind milestone --title " + shlex.quote(note["title"])
-              + " --attach-file-id " + shown["file_id"] + " (do not present the file again).",
+              + remedy(note, shown["file_id"]) + " (do not present the file again).",
               file=sys.stderr)
         sys.exit(1)
     print_warnings("present-file", result)
@@ -592,6 +618,12 @@ def main():
             error = (http_error(status, body) if status is not None
                      else {"status": None, "code": "unreachable", "detail": body.get("detail")})
             refuse("attach", error, staged, {"attach": given, "index": index})
+        if "duplicate" in body:
+            # Forge already has this key's notification (a re-run with rebuilt files):
+            # that is the answer; nothing more is staged or sent.
+            print_warnings("forge-notify", body["duplicate"])
+            print(json.dumps(body["duplicate"]))
+            return
         staged.append({"attach": given, "file_id": body["file_id"]})
         refs.append({"file_id": body["file_id"], "role": role})
     if refs:

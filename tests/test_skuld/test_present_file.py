@@ -311,6 +311,18 @@ def test_card_false_refusals_are_coded_and_card_true_ones_unchanged(
 # --- keyed stages: a forge-notify retry reuses its copy (LEX-3058 r1) ---------------
 
 
+@pytest.fixture
+def offline(monkeypatch):
+    """No durable upload: the copy stays staged as is (other broker tests in the same
+    process can leave the module broker pointed at a Forge)."""
+    from skuld import broker_api as api_mod
+
+    async def not_uploaded(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(api_mod, "upload_presented_file", not_uploaded)
+
+
 def _keyed(client, src, key="digest-1400", index=0):
     return client.post(
         "/api/present-file",
@@ -318,7 +330,7 @@ def _keyed(client, src, key="digest-1400", index=0):
     )
 
 
-def test_a_keyed_stage_gets_the_keys_id_and_a_retry_reuses_the_copy(client, tmp_path):
+def test_a_keyed_stage_gets_the_keys_id_and_a_retry_reuses_the_copy(client, tmp_path, offline):
     from skuld import broker as bmod
     from skuld import broker_api as api_mod
     from skuld.forge_mcp.host import keyed_attachment_file_id
@@ -346,7 +358,69 @@ def test_a_keyed_stage_gets_the_keys_id_and_a_retry_reuses_the_copy(client, tmp_
     assert client.logged == [] and client.broadcast == []
 
 
-def test_a_keyed_restage_with_other_bytes_is_refused(client, tmp_path):
+def test_a_refused_keyed_copy_is_staged_again_under_the_same_id(client, tmp_path, monkeypatch):
+    """r2 A: a copy Forge refused once (quota, a rotated token) does not block its key."""
+    from skuld import broker_api as api_mod
+    from skuld.presented_durable import REFUSED_MARKER
+
+    uploads: list[str] = []
+
+    async def refuse_then_keep(_broker, file_id, staged, **_kwargs):
+        uploads.append(file_id)
+        if len(uploads) == 1:
+            (staged.parent / REFUSED_MARKER).write_text('{"status": 401}')
+            return None
+        return {"url": f"/files/{file_id}"}
+
+    monkeypatch.setattr(api_mod, "upload_presented_file", refuse_then_keep)
+    src = tmp_path / "q3.pdf"
+    src.write_bytes(b"%PDF q3")
+    first = _keyed(client, src).json()
+    assert first["durable"] is False
+    again = _keyed(client, src)
+    assert again.status_code == 200, again.text
+    body = again.json()
+    assert body["file_id"] == first["file_id"]
+    assert body["durable"] is True and "reused" not in body
+    assert uploads == [first["file_id"], first["file_id"]]
+    staged = tmp_path / "staging" / first["file_id"]
+    assert not (staged / REFUSED_MARKER).exists()
+    assert (staged / "content").read_bytes() == b"%PDF q3"
+
+
+def test_rebuilt_bytes_under_a_stored_key_answer_the_duplicate(
+    client, tmp_path, offline, monkeypatch
+):
+    """r2 B: Forge already has the key's notification, so new bytes are a duplicate."""
+    from skuld import broker_api as api_mod
+
+    duplicate = {"notification_id": "n-1", "state": "duplicate", "attachments": []}
+    asked: list[str] = []
+
+    async def stored(key):
+        asked.append(key)
+        return duplicate
+
+    monkeypatch.setattr(api_mod, "_keyed_notification", stored)
+    src = tmp_path / "report.pdf"
+    src.write_bytes(b"%PDF built 10:00")
+    file_id = _keyed(client, src).json()["file_id"]
+    src.write_bytes(b"%PDF built 10:05")
+    again = _keyed(client, src)
+    assert again.status_code == 200, again.text
+    assert again.json() == {"duplicate": duplicate}
+    assert asked == ["digest-1400"]
+    # The stored copy is untouched.
+    assert client.get(f"/api/files/presented/{file_id}").content == b"%PDF built 10:00"
+
+
+def test_a_keyed_restage_with_other_bytes_is_refused(client, tmp_path, offline, monkeypatch):
+    from skuld import broker_api as api_mod
+
+    async def never_sent(_key):
+        return None
+
+    monkeypatch.setattr(api_mod, "_keyed_notification", never_sent)
     src = tmp_path / "q3.pdf"
     src.write_bytes(b"%PDF one")
     file_id = _keyed(client, src).json()["file_id"]

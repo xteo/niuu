@@ -10,6 +10,7 @@ coded JSON error and a non-zero exit.
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import threading
 from collections.abc import Iterator
@@ -343,7 +344,7 @@ def test_a_refused_notify_says_the_card_stays_and_exits_one(shims, loopback, hom
     assert "do not present the file again" in done.stderr
     # r1 L6/M2: the remedy reuses the presented copy and quotes what it prints.
     assert (
-        "forge-notify --kind milestone --title 'Report ready' --attach-file-id " + _file_id(1)
+        "forge-notify --kind milestone --title='Report ready' --attach-file-id " + _file_id(1)
     ) in done.stderr
 
 
@@ -802,3 +803,61 @@ def test_a_flag_never_takes_the_next_flag_as_its_value(shims, loopback) -> None:
     done = shims("forge-notify", "--kind", "info", "--title", "--body", "x")
     assert done.returncode == 2 and "--title needs a value" in done.stderr
     assert loopback.requests == []
+
+
+# --------------------------------------------------------------------------- r2 fixes
+
+
+def test_the_remedy_line_sends_the_same_notification(shims, loopback, home) -> None:
+    """r2 C/D: every field survives the suggested forge-notify, a "--" title included."""
+    _doc(home, "letter.pdf", b"%PDF")
+    error = {"status": 503, "code": None, "detail": "Forge is unreachable"}
+    loopback.notify_reply = _tool_error("notify failed: …", error)
+    done = shims(
+        "present-file",
+        "letter.pdf",
+        "--notify=--salary letter's ready",
+        "--summary",
+        'Signed; "final" $HOME copy',
+        "--private",
+        "--passive",
+        "--stream",
+        "hr",
+        "--correlation-id",
+        "letter-2026",
+        "--supersedes",
+        "letter-draft",
+    )
+    assert done.returncode == 1
+    [original] = loopback.to(NOTIFY_TOOL_PATH)
+    line = done.stderr.split("run: ", 1)[1].split(" (do not present", 1)[0]
+    words = shlex.split(line)
+    assert words[0] == "forge-notify"
+
+    loopback.notify_reply = None
+    loopback.requests.clear()
+    again = shims(*words)
+    assert again.returncode == 0, again.stderr
+    [resent] = loopback.to(NOTIFY_TOOL_PATH)
+    assert loopback.to(PRESENT) == []  # the presented copy is reused, not staged again
+    assert resent["body"] == original["body"]
+    assert resent["body"]["title"] == "--salary letter's ready"
+    assert resent["body"]["sensitivity"] == "private"
+    assert resent["body"]["supersedes"] == "letter-draft"
+
+
+def test_a_stored_key_with_rebuilt_files_prints_the_duplicate(shims, loopback, home) -> None:
+    """r2 B: the broker says the key's notification is already on Forge: exit 0, no send."""
+    _doc(home, "a.pdf")
+    _doc(home, "b.png")
+    duplicate = {"notification_id": NID, "state": "duplicate", "attachments": []}
+    loopback.present_replies = [(200, {"duplicate": duplicate})]
+    done = shims(
+        "forge-notify",
+        *("--kind", "info", "--title", "t", "--idempotency-key", "daily"),
+        *("--attach", "a.pdf", "--attach", "b.png"),
+    )
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == duplicate
+    assert len(loopback.to(PRESENT)) == 1
+    assert loopback.to(NOTIFY_TOOL_PATH) == []

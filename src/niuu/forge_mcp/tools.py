@@ -1303,6 +1303,10 @@ class ForgeMcpToolbox:
     def grants(self) -> frozenset[ForgeMcpGrant]:
         return self._grants
 
+    @property
+    def host(self) -> ForgeMcpHost:
+        return self._host
+
     def list_tools(self) -> list[dict[str, Any]]:
         """Every tool, granted or not, so the model learns why a denied one fails."""
         return [spec.to_mcp() for spec in self._tool_specs]

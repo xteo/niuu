@@ -362,13 +362,21 @@ before anything is presented or staged, so a bad call leaves no copy behind. Wit
 
 - Each `--attach` is staged with the key and its position (`idempotency_key`, `index`
   on `/api/present-file`), which gives it a fixed file id: a retry with the same bytes
-  reuses the copy (`reused: true`); other bytes are refused with 409
-  `idempotency_key_conflict` (one key is one notification).
+  reuses the copy (`reused: true`). A copy Forge refused once (quota, a rotated
+  token) is staged and uploaded again under the same id. Other bytes (a re-run that
+  rebuilt the file) answer the stored notification (`{"duplicate": …}`, printed with
+  exit 0) when Forge already has the key's notification, and are refused with 409
+  `idempotency_key_conflict` only when it does not (one key is one notification).
 - The notification gets a fixed turn id. A retry returns `state: duplicate` (with the
   first answer's `session_seq` and attachment receipts) only when Forge stored the
   first send. A send whose log entry Forge refused is sent again; one still
   unconfirmed answers `pending` again. After a broker restart the broker asks Forge
   (`GET /notifications?ids=…`); if it cannot, the call fails and nothing is sent.
+  The attachment checksums of a duplicate rebuilt after a restart come from the
+  session's staged copies (the feed does not carry them); `null` when none is left.
+- If `present-file --notify` presents the file but the notification is refused, it
+  prints the `forge-notify` command that sends the same notification (every option,
+  quoted) with the presented copy (`--attach-file-id`).
 - Different keys never wait for each other: each key has its own lock.
 
 Both read `FORGE_NOTIFY_TIMEOUT_S` (the broker exports

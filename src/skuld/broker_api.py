@@ -42,6 +42,7 @@ from niuu.domain.presented_files import (
 )
 from niuu.domain.presented_placement import ANCHOR_KEY, NAMES_KEY, presenting_call_anchor
 from niuu.domain.text_projection import projection_revision
+from niuu.forge_mcp.models import ForgeApiError
 from niuu.room_access import ROOM_ROLE_HEADER, ROOM_ROLE_RANK, required_role_for_route
 from skuld.control_errors import NativeControlsUnsupportedError
 from skuld.conversation_models import ConversationTurn, turn_record
@@ -50,7 +51,7 @@ from skuld.conversation_shallow import SHALLOW_DETAIL, elide_turn, is_elided_inp
 from skuld.conversation_snapshot import ConversationSnapshotTooLargeError, prepare_history_page
 from skuld.event_log import FORGE_SESSIONS_PATH
 from skuld.file_routes import register_file_routes
-from skuld.forge_mcp.host import keyed_attachment_file_id
+from skuld.forge_mcp.host import BrokerForgeMcpHost, keyed_attachment_file_id
 from skuld.forge_mcp.routes import register_forge_mcp_routes
 from skuld.host_path_links import (
     LINK_CAPABILITIES,
@@ -73,6 +74,7 @@ from skuld.presented_durable import (
     SIDECARS,
     PresentedFileQuotaRefusedError,
     durable_record,
+    is_refused,
     pending_record,
     pending_uploads,
     retry_presented_upload,
@@ -1209,22 +1211,50 @@ def _file_sha256(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+async def _keyed_notification(key: str) -> dict | None:
+    """What Forge has for a forge-notify key (duplicate or pending), or ``None``."""
+    if not broker._settings.forge_mcp.enabled:
+        return None
+    host = broker._forge_mcp_toolbox().host
+    if not isinstance(host, BrokerForgeMcpHost):
+        return None
+    try:
+        return await host.keyed_send(key)
+    except ForgeApiError as exc:
+        raise _staging_refusal(
+            False, exc.status or 503, exc.code or "forge_unreachable", str(exc.detail)
+        ) from None
+
+
 async def _reuse_keyed_stage(
-    file_id: str, source: Path, index: int, *, name: str, mime: str
+    file_id: str, source: Path, key: str, index: int, *, name: str, mime: str
 ) -> dict | None:
     """The copy an earlier stage of this key and index left, when it holds these bytes.
 
-    ``None`` when nothing was staged under ``file_id`` yet (or a quota refusal removed
-    it), so the caller stages it. A copy is reused as it stands, durable or not (its
-    upload keeps retrying, and notify waits for it). Different bytes are refused: one key
-    is one notification, and its attachment ``index`` is already that copy.
+    ``None`` when nothing usable was staged under ``file_id`` yet (never staged, or
+    Forge refused the copy, which is then staged again), so the caller stages it. A
+    copy is reused as it stands otherwise, durable or not (its upload keeps retrying,
+    and notify waits for it). Different bytes answer ``{"duplicate": result}`` when Forge
+    already has the key's notification, and are refused otherwise: one key is one
+    notification, and its attachment ``index`` is already that copy.
     """
     dest_dir = _presented_staging_dir() / file_id
     staged = dest_dir / "content"
     if staged.is_symlink() or not staged.is_file():
         return None
+    if is_refused(staged):
+        # Forge refused this copy once (quota, a rotated token): it is not on Forge,
+        # so stage it again under the same id instead of reusing a dead copy.
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        _presented_registry.pop(file_id, None)
+        return None
     same = await anyio.to_thread.run_sync(lambda: _file_sha256(staged) == _file_sha256(source))
     if not same:
+        earlier = await _keyed_notification(key)
+        if earlier is not None:
+            # Forge already has this key's notification: a re-run with rebuilt bytes is
+            # a duplicate, never a reason for a second notification.
+            return {"duplicate": earlier}
         raise _staging_refusal(
             False,
             409,
@@ -1264,8 +1294,9 @@ async def present_file(body: dict) -> dict:
     ``card: false`` may name the notification's ``idempotency_key`` and the attachment's
     ``index``: the file then gets the id that key and index always get, and a retry
     that stages the same bytes again reuses the copy already staged (``reused: true``)
-    instead of making another one. Other bytes under the same key and index are refused
-    (409 ``idempotency_key_conflict``).
+    instead of making another one. Other bytes under the same key and index answer
+    ``{"duplicate": <notify result>}`` when Forge already has that key's notification, and
+    are refused otherwise (409 ``idempotency_key_conflict``).
     """
     card = (body or {}).get("card", True)
     if not isinstance(card, bool):
@@ -1315,7 +1346,7 @@ async def present_file(body: dict) -> dict:
         file_id = "pf_" + uuid.uuid4().hex
     else:
         file_id = keyed_attachment_file_id(str(broker.session_id), *keyed)
-        reused = await _reuse_keyed_stage(file_id, safe_source, keyed[1], name=name, mime=mime)
+        reused = await _reuse_keyed_stage(file_id, safe_source, *keyed, name=name, mime=mime)
         if reused is not None:
             return reused
 

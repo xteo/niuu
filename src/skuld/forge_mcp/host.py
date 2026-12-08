@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -220,6 +221,16 @@ class BrokerForgeMcpHost(ForgeMcpHost):
             self._drop_local_turn(turn_id)
             return await self._record(draft, turn_id, keyed=True)
 
+    async def keyed_send(self, idempotency_key: str) -> dict[str, Any] | None:
+        """What Forge has (or may still get) for this key, or ``None`` if nothing.
+
+        The forge-notify staging route asks before refusing changed bytes under a key:
+        a key Forge already stored answers ``duplicate``, never "use a new key".
+        """
+        turn_id = keyed_notification_turn_id(str(self._broker.session_id), idempotency_key)
+        async with self._key_lock(turn_id):
+            return await self._earlier_send(turn_id)
+
     @asynccontextmanager
     async def _key_lock(self, turn_id: str) -> AsyncIterator[None]:
         lock, users = self._key_locks.get(turn_id, (asyncio.Lock(), 0))
@@ -288,9 +299,10 @@ class BrokerForgeMcpHost(ForgeMcpHost):
         for item in items[0].get("attachments") or []:
             index = item.get("index")
             receipt = {key: item.get(key) for key in _RECEIPT_KEYS}
-            receipt["file_id"] = (
-                file_ids[index] if isinstance(index, int) and index < len(file_ids) else None
-            )
+            file_id = file_ids[index] if isinstance(index, int) and index < len(file_ids) else None
+            receipt["file_id"] = file_id
+            # The feed does not carry the checksum; the staged copy holds the same bytes.
+            receipt["sha256"] = await asyncio.to_thread(self._staged_sha256, file_id)
             attachments.append(receipt)
         result = {
             "notification_id": notification_id,
@@ -301,6 +313,18 @@ class BrokerForgeMcpHost(ForgeMcpHost):
         }
         self._keyed_sends[turn_id] = _KeyedSend(result=result, receipt=None, stored=True)
         return {**result, "state": STATE_DUPLICATE}
+
+    def _staged_sha256(self, file_id: str | None) -> str | None:
+        """The checksum of this session's staged copy of ``file_id`` (``None`` without one)."""
+        if not file_id or not _PRESENTED_FILE_ID.fullmatch(file_id):
+            return None
+        root = Path(self._broker._settings.presented_files_path).expanduser()
+        try:
+            staged = resolve_contained_path(root, f"{file_id}/content", strict=True)
+            with staged.open("rb") as handle:
+                return hashlib.file_digest(handle, "sha256").hexdigest()
+        except (OSError, UnsafePathError):
+            return None
 
     def _local_notification(self, turn_id: str) -> dict[str, Any] | None:
         for turn in reversed(self._broker._conversation_turns):

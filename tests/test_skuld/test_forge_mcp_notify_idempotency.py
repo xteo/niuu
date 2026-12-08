@@ -301,3 +301,53 @@ async def test_the_same_key_still_waits_for_its_first_send(flushing, forge, monk
     release.set()
     states = sorted(r["structuredContent"]["state"] for r in await asyncio.gather(first, second))
     assert states == ["committed", "duplicate"]
+
+
+# --------------------------------------------------------------------------- r2 fixes
+
+
+async def test_keyed_send_answers_what_forge_has_for_a_key(flushing, forge) -> None:
+    """r2 B: the staging route asks the host before refusing rebuilt bytes."""
+    host = flushing._forge_mcp_toolbox().host
+    assert await host.keyed_send("daily") is None
+    sent = await _call(flushing, "notify", {**NOTIFY, "idempotency_key": "daily"})
+    known = await host.keyed_send("daily")
+    assert known is not None and known["state"] == "duplicate"
+    assert known["notification_id"] == sent["structuredContent"]["notification_id"]
+
+
+async def test_after_a_restart_a_duplicate_keeps_the_checksum(flushing, forge) -> None:
+    """r2 (Codex P2 3): the feed has no sha256; the staged copy gives it back."""
+    import hashlib
+
+    _stage(flushing, MD_ID, b"# digest", name="digest.md", durable=True)
+    turn_id = keyed_notification_turn_id(SESSION_ID, "nightly")
+    draft = NotificationDraft(
+        kind="milestone", title="Tests green", attachments=[{"file_id": MD_ID}]
+    )
+    turn = ConversationTurn(
+        **build_notification_turn(
+            draft, turn_id=turn_id, session_id=SESSION_ID, created_at="2026-12-08T10:00:00+00:00"
+        )
+    )
+    flushing._conversation_turns.append(turn)
+    notification = turn.parts[0]["input"]
+    item = {
+        "id": notification["notification_id"],
+        "session_seq": 3,
+        "attachments": [
+            {
+                "index": 0,
+                "role": "primary",
+                "kind": "markdown",
+                "mime": "text/markdown",
+                "size": 8,
+                "state": "ready",
+            }
+        ],
+    }
+    forge.routes[("GET", FEED)] = lambda r: httpx.Response(200, json={"items": [item]})
+    result = await _call(flushing, "notify", {**NOTIFY, "idempotency_key": "nightly"})
+    [receipt] = result["structuredContent"]["attachments"]
+    assert receipt["file_id"] == MD_ID
+    assert receipt["sha256"] == hashlib.sha256(b"# digest").hexdigest()

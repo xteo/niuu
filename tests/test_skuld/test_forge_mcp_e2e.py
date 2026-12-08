@@ -756,6 +756,21 @@ def test_notify_commands_round_trip_through_the_real_broker(broker, forge, tmp_p
     assert len(forge.notification_turns()) == 2
     assert len(forge.presented) == stored
 
+    # A re-run that rebuilt its file (new bytes) under the stored key is the same
+    # notification, not a 409 "use a new key" (r2 B).
+    (workspace / "q3.pdf").write_bytes(b"%PDF-1.4 q3 rebuilt")
+    rebuilt = run(
+        "forge-notify",
+        *("--kind", "milestone", "--title", "Q3 analysis is ready"),
+        *("--attach", "q3.pdf", "--attach", "chart.png", "--primary", "chart.png"),
+        *("--idempotency-key", "q3-2026"),
+    )
+    assert rebuilt.returncode == 0, rebuilt.stderr
+    assert json.loads(rebuilt.stdout)["state"] == "duplicate"
+    assert json.loads(rebuilt.stdout)["notification_id"] == result["notification_id"]
+    assert len(forge.notification_turns()) == 2
+    assert len(forge.presented) == stored
+
     # /tmp (outside the workspace and home) is refused with present-file's message.
     outside = run(
         "forge-notify", "--kind", "info", "--title", "t", "--attach", str(tmp_path / "outside.pdf")
