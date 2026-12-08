@@ -32,3 +32,7 @@ def control_error_frame(error: object, message: Any = None, *, code: str | None 
 
 class NativeControlsUnsupportedError(RuntimeError):
     """The session's transport surfaces no native-control cards to list or dismiss."""
+
+
+class NativeControlDismissError(RuntimeError):
+    """An operator's dismissal could not close the card's live menu; the card stays."""

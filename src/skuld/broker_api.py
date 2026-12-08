@@ -44,7 +44,7 @@ from niuu.domain.presented_placement import ANCHOR_KEY, NAMES_KEY, presenting_ca
 from niuu.domain.text_projection import projection_revision
 from niuu.forge_mcp.models import ForgeApiError
 from niuu.room_access import ROOM_ROLE_HEADER, ROOM_ROLE_RANK, required_role_for_route
-from skuld.control_errors import NativeControlsUnsupportedError
+from skuld.control_errors import NativeControlDismissError, NativeControlsUnsupportedError
 from skuld.conversation_models import ConversationTurn, turn_record
 from skuld.conversation_read import conversation_rows, wait_history_quiet
 from skuld.conversation_shallow import SHALLOW_DETAIL, elide_turn, is_elided_input
@@ -2123,7 +2123,7 @@ async def dismiss_native_control(
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
-    except NativeControlsUnsupportedError as exc:
+    except (NativeControlsUnsupportedError, NativeControlDismissError) as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"status": "dismissed", "control": control}
 

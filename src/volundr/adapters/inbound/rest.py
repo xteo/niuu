@@ -6317,8 +6317,10 @@ def create_router(
         """Dismiss a native-control card the automatic checks keep open (audited).
 
         Owner or admin only. The card closes for every client with
-        ``dismiss_reason=dismissed_by_operator``. A menu that is still on screen keeps
-        refusing messages; answer it in the terminal.
+        ``dismiss_reason=dismissed_by_operator``. A question card whose menu is on screen
+        is closed the CLI's way first: Esc (Cancel on the review page), then the card
+        closes once the menu is gone, so the next message goes through. If Esc does not
+        close the menu, the broker answers 409 and the card stays.
         """
         principal, base_url = await _native_controls_target(request, session_id)
         logger.warning(

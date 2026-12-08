@@ -593,6 +593,9 @@ def apply_tool_result_blocks(
             "content": block.get("content"),
             "is_error": bool(block.get("is_error")),
         }
+        marker = declined_question_marker(block, acc.parts)
+        if marker is not None:
+            part["metadata"] = marker
         # D1: prefer a transport-stamped end (hook-exact) over the frame ts.
         block_ended = _stamp_iso(block.get(TOOL_ENDED_AT)) or ended_at
         if block_ended:
@@ -600,6 +603,52 @@ def apply_tool_result_blocks(
         acc.parts.append(part)
         if block_ended:
             _close_tool_use(acc.parts, str(tool_use_id), block_ended)
+
+
+#: How Claude's tool result for a declined call begins (Esc, or "Chat about this").
+CLI_REJECTION_PREFIX = "The user doesn't want to proceed with this tool use."
+#: ``dismiss_reason`` of a question the person declined in Claude's own terminal.
+RESOLVED_IN_TERMINAL = "resolved_in_terminal"
+
+
+def _result_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type", "text") == "text"
+        )
+    return ""
+
+
+def declined_question_marker(block: dict, parts: list) -> dict | None:
+    """The dismissal marker a question's tool_result carries in history (LEX-3081).
+
+    Skuld marks the result of a question Claude declined with ``metadata.dismissed``
+    and ``dismiss_reason``; that marker is kept. A result with no marker (a session
+    file read back, an older log) gets one when it is Claude's decline text for an
+    ``AskUserQuestion`` call in the same turn: declined in the terminal.
+    """
+    metadata = block.get("metadata")
+    if isinstance(metadata, dict) and metadata.get("dismissed"):
+        return dict(metadata)
+    if not block.get("is_error"):
+        return None
+    if not _result_text(block.get("content")).lstrip().startswith(CLI_REJECTION_PREFIX):
+        return None
+    tool_use_id = str(block.get("tool_use_id") or "")
+    asked = any(
+        isinstance(part, dict)
+        and part.get("type") == "tool_use"
+        and str(part.get("id") or "") == tool_use_id
+        and part.get("name") == "AskUserQuestion"
+        for part in parts
+    )
+    if not asked:
+        return None
+    return {"dismissed": True, "dismiss_reason": RESOLVED_IN_TERMINAL}
 
 
 def _close_tool_use(parts: list[dict], tool_use_id: str, ended_at: str) -> None:

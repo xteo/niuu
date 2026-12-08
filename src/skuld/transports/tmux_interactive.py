@@ -39,7 +39,7 @@ from skuld.claude_permission import (
     DEFAULT_CLAUDE_PERMISSION_MODE,
     resolve_claude_permission_mode,
 )
-from skuld.control_errors import ControlRecoveryError
+from skuld.control_errors import ControlRecoveryError, NativeControlDismissError
 from skuld.delivery_errors import (
     DeliveryNotAcceptedError,
     NativeControlPendingError,
@@ -134,6 +134,12 @@ DISMISS_NEVER_SHOWN = "never_shown"
 #: A message arrived while a question was live: Skuld closed the question the CLI's
 #: own way ("Chat about this", else Esc) and delivered the message (LEX-2016).
 DISMISS_CLOSED_FOR_MESSAGE = "closed_for_message"
+#: ``dismiss_detail`` of a question the person declined in Claude's own terminal (Esc).
+_DECLINED_IN_TERMINAL = "declined in the terminal"
+#: How Claude's tool result for a declined call begins (Esc, or "Chat about this").
+_CLI_REJECTION_PREFIX = "The user doesn't want to proceed with this tool use."
+#: ``toolUseResult`` Claude records for a declined call.
+_CLI_REJECTION_RESULT = "User rejected tool use"
 _DISMISS_DETAILS = {
     DISMISS_RESOLVED_IN_TERMINAL: "resolved in terminal",
     DISMISS_MENU_NOT_SHOWN: "menu no longer shown",
@@ -146,11 +152,23 @@ _DISMISS_DETAILS = {
 _QUESTION_CHAT_ROW = "Chat about this"
 #: The line Claude's review page shows when some questions were left unanswered.
 _QUESTION_PARTIAL_WARNING = "⚠ You have not answered all questions"
+#: A question page's custom-answer row before text is typed ("Type something." on a
+#: single-select page, "[ ] Type something" on a checkbox page).
+_QUESTION_TYPE_PLACEHOLDER = "Type something"
+#: The mark Claude Code 2.1.331 appends to the chosen row of an answered question page.
+_ANSWERED_MARK_RE = re.compile(r"\s+✔$")
 #: Main-agent hooks that show the CLI is no longer waiting on a main-agent menu opened
 #: before them (LEX-1979): Claude takes no prompt and starts no new tool while one of its
 #: own menus waits. A PostToolUse is not evidence: a slow tool started in parallel with
 #: the waiting one finishes while its menu is still up.
 _SUPERSEDING_HOOKS = frozenset({"UserPromptSubmit", "PreToolUse"})
+#: What re-reading an uncertain answer found (LEX-3081): Claude's record settled the
+#: card, its menu is on screen (answerable again), the menu is gone (the absent checks
+#: decide), or the screen could not be read (the card stays as it is).
+_RECOVERY_SETTLED = "settled"
+_RECOVERY_LIVE = "live"
+_RECOVERY_GONE = "gone"
+_RECOVERY_UNKNOWN = "unknown"
 #: What the pane shows for an open native control: its menu (``live``), the empty chat
 #: composer and no menu (``gone``), or neither / both (``unknown``, never cleared).
 MENU_LIVE = "live"
@@ -505,6 +523,8 @@ class TmuxInteractiveTransport(CLITransport):
         # Dismissals by reason, transcript read failures and sweep failures; served by
         # GET /api/native-controls so a stuck or misjudged card is counted, not discovered.
         self._native_control_counts: Counter[str] = Counter()
+        #: The signature of a live menu with no card, seen on the last check (LEX-3081).
+        self._untracked_menu: list[str] | None = None
         # Initial-prompt fix: the REPL isn't ready to accept input the instant the
         # CLI is spawned — pasting the seed prompt into a still-booting Claude makes
         # it land mid-startup (it was being parsed as a slash command). Wait for a
@@ -1270,7 +1290,20 @@ class TmuxInteractiveTransport(CLITransport):
                 screen = await self._capture_pane_text()
             if self._native_menu_state(screen) == MENU_LIVE:
                 # A menu with no card (dismissed by an operator, or one no hook
-                # surfaced). Enter would confirm its highlighted row, so type nothing.
+                # surfaced). Enter would confirm its highlighted row, so type nothing;
+                # the menu gets a card built from the screen (LEX-3081).
+                menu = self._generic_menu(screen)
+                if menu is not None:
+                    request_id = await self._open_generic_card(menu, trigger="delivery")
+                    raise NativeControlPendingError(
+                        f"A Claude menu is on screen with no card; Forge opened card "
+                        f"{request_id} for it. Answer or dismiss it, then send again "
+                        "(nothing was typed)",
+                        control_request_id=request_id,
+                        control_kind="question",
+                        opened_at=self._pending_tty_prompts[request_id]["opened_at"],
+                        menu_state=MENU_LIVE,
+                    )
                 raise NativeControlPendingError(
                     "A Claude menu is on screen; answer it in the terminal before "
                     "sending another message (nothing was typed)",
@@ -2506,8 +2539,12 @@ class TmuxInteractiveTransport(CLITransport):
             question["native_result"] = {
                 "is_error": is_error,
                 "answers": response.get("answers") if isinstance(response, dict) else None,
+                "rejected": is_error and self._is_cli_rejection(tool_result_block["content"]),
                 "frame": frame,
             }
+            frame["message"]["content"] = [
+                self._mark_declined_result(question, question["native_result"], tool_result_block)
+            ]
             await self._emit_question_result_once(tool_use_id, frame)
             # Answers entered in Claude's terminal or another client also finish
             # the native tool. Retire its card immediately, not at turn end.
@@ -2518,7 +2555,14 @@ class TmuxInteractiveTransport(CLITransport):
                 # A message's close confirmed after its delivery gave up (LEX-2016).
                 await self._settle_closing_question(request_id, question, trigger="tool_result")
                 return
-            await self._resolve_tty_answer(request_id, "completed_elsewhere", accepted=False)
+            await self._resolve_tty_answer(
+                request_id,
+                "completed_elsewhere",
+                accepted=False,
+                dismissal=self._terminal_dismissal(
+                    question, question["native_result"], trigger="tool_result"
+                ),
+            )
             return
         await self._emit(frame)
         if question is not None and not question.get("answer_in_flight"):
@@ -2859,6 +2903,7 @@ class TmuxInteractiveTransport(CLITransport):
             tool_name != "AskUserQuestion"
             and self._permission_mode(payload) == _PERSON_ONLY_PERMISSION_MODE
         )
+        await self._retire_generic_cards()
         self._pending_tty_prompts[request_id] = {
             "kind": "permission",
             "tool_name": tool_name,
@@ -3051,6 +3096,7 @@ class TmuxInteractiveTransport(CLITransport):
         request_id = self._next_tty_request_id()
         self._cancel_submit_confirmations()
         native = self._question_native_identity(payload or {})
+        await self._retire_generic_cards()
         self._pending_tty_prompts[request_id] = {
             "kind": "question",
             "questions": questions,
@@ -3186,6 +3232,11 @@ class TmuxInteractiveTransport(CLITransport):
                 found = {
                     "is_error": bool(block.get("is_error")),
                     "answers": result.get("answers") if isinstance(result, dict) else None,
+                    "rejected": bool(block.get("is_error"))
+                    and (
+                        result == _CLI_REJECTION_RESULT
+                        or self._is_cli_rejection(block.get("content"))
+                    ),
                     "block": block,
                     "uuid": record.get("uuid"),
                 }
@@ -3206,7 +3257,7 @@ class TmuxInteractiveTransport(CLITransport):
         if frame is None:
             frame = {
                 "type": "user",
-                "message": {"content": [result["block"]]},
+                "message": {"content": [self._mark_declined_result(pending, result)]},
                 "metadata": {
                     "source": "claude_native_transcript",
                     "claude_session_id": pending["native_session_id"],
@@ -3244,6 +3295,11 @@ class TmuxInteractiveTransport(CLITransport):
                     "requires_all_answers": False,
                     **self._card_wire_metadata(self._pending_tty_prompts[request_id]),
                     **(
+                        {"generic": True, "dismiss_key": "Escape"}
+                        if self._pending_tty_prompts[request_id].get("generic")
+                        else {}
+                    ),
+                    **(
                         {"answerable": False, "recovery_required": True}
                         if self._tty_prompt_unanswerable(self._pending_tty_prompts[request_id])
                         else {}
@@ -3268,8 +3324,10 @@ class TmuxInteractiveTransport(CLITransport):
         native identity its answer proof needs (answer it in the terminal instead)."""
         if pending.get("answer_uncertain") or pending.get("closing_for_message"):
             return True
-        return pending.get("kind") == "question" and not (
-            pending.get("native_tool_use_id") and pending.get("native_session_id")
+        return (
+            pending.get("kind") == "question"
+            and not pending.get("generic")
+            and not (pending.get("native_tool_use_id") and pending.get("native_session_id"))
         )
 
     @staticmethod
@@ -3317,10 +3375,24 @@ class TmuxInteractiveTransport(CLITransport):
                 "A message is closing this Claude question; it can no longer be answered"
             )
         if pending.get("answer_uncertain"):
-            raise ControlRecoveryError(
-                "The previous answer may have reached Claude. Inspect the native session "
-                "before answering again."
+            if pending.get("kind") != "question":
+                raise ControlRecoveryError(
+                    "The previous answer may have reached Claude. Inspect the native session "
+                    "before answering again."
+                )
+            # Never a permanent lock (LEX-3081): read Claude's record and screen again.
+            outcome = await self._recover_uncertain_question(
+                request_id, pending, trigger="answer", pane_id=pane_id
             )
+            if outcome == _RECOVERY_SETTLED:
+                raise ValueError(
+                    "The native Claude question had already completed; this answer was not sent"
+                )
+            if outcome != _RECOVERY_LIVE:
+                raise ControlRecoveryError(
+                    "Claude's menu for this question is not on screen, so it cannot be "
+                    "answered from here yet; dismiss the card, or answer in the terminal"
+                )
 
         kind = pending.get("kind")
         if kind == "permission":
@@ -3371,6 +3443,12 @@ class TmuxInteractiveTransport(CLITransport):
                 pending.pop("answer_in_flight", None)
             return
 
+        if pending.get("generic"):
+            await self._answer_generic_menu(
+                request_id, pending, answers, skipped=skipped, pane_id=pane_id
+            )
+            return
+
         plans = self._question_answer_plans(pending.get("questions"), answers, skipped)
         answered = [plan for plan in plans if not plan["skip"]]
         if not pending.get("native_tool_use_id") or not pending.get("native_session_id"):
@@ -3390,6 +3468,10 @@ class TmuxInteractiveTransport(CLITransport):
             if result is not None:
                 await self._reject_native_question(request_id, result, pane_id=pane_id)
                 raise ValueError("The native Claude question already completed before this answer")
+            # A menu left on a later page or its review (a partly driven answer, or a
+            # person moving through it in the terminal) goes back to the first page.
+            # ← only moves between pages, so no answer is sent by it.
+            await self._rewind_question_menu(plans, pane_id=pane_id)
             # Validate the first page before claiming an attempt. Later transitions
             # can already have consumed an answer, so any failure then is uncertain.
             try:
@@ -3424,6 +3506,12 @@ class TmuxInteractiveTransport(CLITransport):
                 await self._reject_native_question(request_id, result, pane_id=pane_id)
                 raise ValueError("The native Claude question already completed before this answer")
             pending["answer_uncertain"] = True
+            pending["answer_plans"] = answered
+            decision = (
+                plans[0]["values"][0]
+                if len(plans) == 1 and not plans[0]["multi"] and not plans[0]["skip"]
+                else "answered"
+            )
             try:
                 for plan in plans:
                     if plan["skip"]:
@@ -3441,30 +3529,47 @@ class TmuxInteractiveTransport(CLITransport):
                     digit = self._match_menu_digit("Submit answers", self._menu_rows(review))
                     await self._send_key(str(digit), pane_id=pane_id)
                 result = await self._wait_native_question_result(pending)
-                actual = result.get("answers")
-                matched = (
-                    not result["is_error"]
-                    and isinstance(actual, dict)
-                    and set(actual) == {plan["text"] for plan in answered}
-                    and all(
-                        self._question_answer_matches(actual[plan["text"]], plan)
-                        for plan in answered
-                    )
-                )
-                if not matched:
+                if not self._result_matches_plans(result, answered):
                     await self._reject_native_question(request_id, result, pane_id=pane_id)
                     raise ValueError("Claude did not consume the requested question answers")
-                decision = (
-                    plans[0]["values"][0]
-                    if len(plans) == 1 and not plans[0]["multi"] and not plans[0]["skip"]
-                    else "answered"
-                )
                 await self._resolve_tty_answer(request_id, decision)
             except Exception as exc:
+                resolution = pending.get("resolution_pending")
+                if request_id in self._pending_tty_prompts and isinstance(resolution, dict):
+                    # Claude has the result; only its receipt failed. Send it again now
+                    # (it raises again, keeping the card, if it still cannot be sent).
+                    await self._recover_uncertain_question(
+                        request_id, pending, trigger="answer", pane_id=pane_id
+                    )
+                    if resolution["accepted"]:
+                        return
+                    raise ValueError(
+                        "Claude did not consume the requested question answers"
+                    ) from exc
                 if request_id in self._pending_tty_prompts:
                     result = await self._native_question_result(pending)
                     if result is not None and not pending.get("resolution_pending"):
+                        if self._result_matches_plans(result, answered):
+                            # The answer landed although a step after it failed.
+                            await self._resolve_tty_answer(request_id, decision)
+                            return
                         await self._reject_native_question(request_id, result, pane_id=pane_id)
+                        raise ValueError(
+                            "Claude question completed outside the expected answer state"
+                        ) from exc
+                    # Re-read at once (LEX-3081): a menu still on screen with no result
+                    # means nothing reached Claude, so the card is answerable again.
+                    pending.pop("answer_in_flight", None)
+                    outcome = await self._recover_uncertain_question(
+                        request_id, pending, trigger="answer", pane_id=pane_id
+                    )
+                    if outcome == _RECOVERY_LIVE:
+                        raise ValueError(
+                            "The answer could not be completed in Claude's menu and nothing "
+                            "was submitted; the question is open again, so answer it again "
+                            "or dismiss it"
+                        ) from exc
+                    if outcome == _RECOVERY_SETTLED:
                         raise ValueError(
                             "Claude question completed outside the expected answer state"
                         ) from exc
@@ -3477,15 +3582,221 @@ class TmuxInteractiveTransport(CLITransport):
         finally:
             pending.pop("answer_in_flight", None)
 
+    @classmethod
+    def _result_matches_plans(cls, result: dict[str, Any], answered: list[dict[str, Any]]) -> bool:
+        actual = result.get("answers")
+        return (
+            not result["is_error"]
+            and isinstance(actual, dict)
+            and set(actual) == {plan["text"] for plan in answered}
+            and all(cls._question_answer_matches(actual[plan["text"]], plan) for plan in answered)
+        )
+
+    @classmethod
+    def _question_menu_page(cls, screen: str, questions: object) -> int | None:
+        """Which page of this question's menu is on screen: its index, ``len`` for the
+        review page, or None when the screen is not this question's menu."""
+        if not isinstance(questions, list) or not screen:
+            return None
+        review = cls._review_entries(screen)
+        if review is not None:
+            texts = {
+                " ".join(q["question"].split())
+                for q in questions
+                if isinstance(q, dict) and isinstance(q.get("question"), str)
+            }
+            ours = all(question in texts for question, _ in review[1])
+            return len(questions) if ours else None
+        for index, question in enumerate(questions):
+            if not isinstance(question, dict) or not isinstance(question.get("question"), str):
+                return None
+            if cls._question_page_matches(screen, cls._question_page_plan(question)):
+                return index
+        return None
+
+    async def _rewind_question_menu(
+        self, plans: list[dict[str, Any]], *, pane_id: str | None
+    ) -> None:
+        """Bring this question's menu back to its first page, one observed page at a time.
+
+        A page's custom-answer editor takes ← as a cursor move, so the focus leaves it
+        first (↑). Only the menu's own pages are touched; any other screen is left
+        alone for the first-page check to refuse.
+        """
+        questions = [plan["question"] for plan in plans]
+        for _ in range(len(plans) + 1):
+            screen = await self._capture_question_screen(pane_id=pane_id)
+            page = self._question_menu_page(screen, questions)
+            if not page:
+                return
+            if page < len(plans):
+                custom = len(plans[page]["labels"]) + 1
+                focus = self._focused_line(screen)
+                row = _MENU_ROW_RE.match(focus or "")
+                if row is not None and int(row.group(1)) == custom:
+                    await self._send_key("Up", pane_id=pane_id)
+                    await self._wait_question_screen(
+                        lambda s, before=focus: before not in s.splitlines(), pane_id=pane_id
+                    )
+            await self._send_key("Left", pane_id=pane_id)
+            await self._wait_question_screen(
+                lambda s, before=page: self._question_menu_page(s, questions) == before - 1,
+                pane_id=pane_id,
+            )
+        raise ValueError("Claude's question menu did not return to its first page")
+
+    async def _recover_uncertain_question(
+        self,
+        request_id: str,
+        pending: dict[str, Any],
+        *,
+        trigger: str,
+        pane_id: str | None = None,
+    ) -> str:
+        """Settle or reopen a card whose answer was left uncertain (LEX-3081).
+
+        Callers hold the input locks. A resolution that could not be sent is sent again.
+        Claude's record of the tool's result settles the card (answered, or declined).
+        Without one, the screen decides: this question's menu on screen makes the card
+        answerable again (the next answer starts from the page Claude shows); the empty
+        composer hands the card to the ordinary absent checks. Anything else keeps the
+        card as it is, and an operator can still dismiss it.
+        """
+        resolution = pending.get("resolution_pending")
+        if isinstance(resolution, dict):
+            await self._resolve_tty_answer(
+                request_id,
+                resolution["decision"],
+                accepted=resolution["accepted"],
+                dismissal=resolution["dismissal"],
+            )
+            self._native_control_counts["uncertain.settled"] += 1
+            return _RECOVERY_SETTLED
+        if pending.get("generic"):
+            text = await self._capture_pane_text(self._target_pane(pane_id))
+            menu = self._generic_menu(text)
+            if menu is not None and menu["signature"] == pending.get("menu_signature"):
+                return await self._reopen_uncertain(request_id, pending, _RECOVERY_LIVE)
+            if self._native_menu_state(text) == MENU_GONE:
+                return await self._reopen_uncertain(request_id, pending, _RECOVERY_GONE)
+            return _RECOVERY_UNKNOWN
+        proof = bool(pending.get("native_tool_use_id") and pending.get("native_session_id"))
+        # A key whose send failed may still land: Claude gets the render window to
+        # record a result before a menu still on screen counts as unanswered.
+        deadline = time.monotonic() + (max(self._menu_render_wait_s, 0.0) if proof else 0.0)
+        while True:
+            result = await self._native_question_result(pending) if proof else None
+            if result is not None:
+                if self._result_matches_plans(result, pending.get("answer_plans") or []):
+                    await self._resolve_tty_answer(request_id, "answered")
+                else:
+                    await self._reject_native_question(request_id, result, pane_id=pane_id)
+                self._native_control_counts["uncertain.settled"] += 1
+                return _RECOVERY_SETTLED
+            screen = await self._capture_question_screen(pane_id=pane_id)
+            if self._question_menu_page(screen, pending.get("questions")) is None:
+                break
+            if time.monotonic() >= deadline:
+                return await self._reopen_uncertain(request_id, pending, _RECOVERY_LIVE)
+            await asyncio.sleep(self._menu_poll_step_s)
+        text = await self._capture_pane_text(self._target_pane(pane_id))
+        if self._native_menu_state(text) == MENU_GONE:
+            return await self._reopen_uncertain(request_id, pending, _RECOVERY_GONE)
+        return _RECOVERY_UNKNOWN
+
+    async def _reopen_uncertain(
+        self, request_id: str, pending: dict[str, Any], outcome: str
+    ) -> str:
+        pending.pop("answer_uncertain", None)
+        pending.pop("answer_plans", None)
+        self._native_control_counts[f"uncertain.{outcome}"] += 1
+        logger.warning(
+            "Native control %s: its uncertain answer did not reach Claude (menu %s); the "
+            "card is open again",
+            request_id,
+            outcome,
+        )
+        if outcome == _RECOVERY_LIVE:
+            pending["menu_state"] = MENU_LIVE
+            await self._emit_ask_user_question(request_id, pending["questions"])
+        else:
+            await self._emit_native_control_state(request_id, pending)
+        return outcome
+
+    @staticmethod
+    def _is_cli_rejection(content: object) -> bool:
+        """Whether a tool result's content is Claude's own "declined" text."""
+        if isinstance(content, list):
+            content = "".join(
+                block.get("text", "")
+                for block in content
+                if isinstance(block, dict) and block.get("type", "text") == "text"
+            )
+        return isinstance(content, str) and content.lstrip().startswith(_CLI_REJECTION_PREFIX)
+
+    def _question_dismiss_reason(self, pending: dict[str, Any]) -> str:
+        """Why a declined question closed: Skuld's own close, else the person in the terminal."""
+        if pending.get("closing_for_message"):
+            return pending.get("closing_reason") or DISMISS_CLOSED_FOR_MESSAGE
+        return DISMISS_RESOLVED_IN_TERMINAL
+
+    def _mark_declined_result(
+        self,
+        pending: dict[str, Any],
+        result: dict[str, Any],
+        block: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """The question's tool_result block, marked as a dismissal when Claude declined it.
+
+        A question declined in the terminal (Esc) has a real result: Claude's rejection
+        text. History keeps it and carries ``metadata.dismissed`` and
+        ``dismiss_reason`` on it, so clients read it as a dismissal (LEX-3081).
+        """
+        block = dict(block if block is not None else result["block"])
+        if pending.get("kind") != "question" or not result.get("rejected"):
+            return block
+        metadata = block.get("metadata") if isinstance(block.get("metadata"), dict) else {}
+        block["metadata"] = {
+            **metadata,
+            "dismissed": True,
+            "dismiss_reason": self._question_dismiss_reason(pending),
+        }
+        return block
+
+    def _terminal_dismissal(
+        self, pending: dict[str, Any] | None, result: dict[str, Any], *, trigger: str
+    ) -> dict[str, Any] | None:
+        """The resolution's dismissal fields when Claude declined the question, else None."""
+        if pending is None or pending.get("kind") != "question" or not result.get("rejected"):
+            return None
+        reason = self._question_dismiss_reason(pending)
+        detail = (
+            pending.get("closing_detail") or _DISMISS_DETAILS[reason]
+            if reason != DISMISS_RESOLVED_IN_TERMINAL
+            else _DECLINED_IN_TERMINAL
+        )
+        return self._dismissal_fields(pending, reason, detail, trigger=trigger)
+
     async def _resolve_tty_answer(
-        self, request_id: str | None, decision: str, *, accepted: bool = True
+        self,
+        request_id: str | None,
+        decision: str,
+        *,
+        accepted: bool = True,
+        dismissal: dict[str, Any] | None = None,
     ) -> None:
         pending = self._pending_tty_prompts.get(request_id)
         if pending is not None:
             pending["answer_uncertain"] = True
-            pending["resolution_pending"] = True
+            pending["resolution_pending"] = {
+                "decision": decision,
+                "accepted": accepted,
+                "dismissal": dismissal,
+            }
         try:
-            await self._emit_ask_user_resolved(request_id, decision, accepted=accepted)
+            await self._emit_ask_user_resolved(
+                request_id, decision, accepted=accepted, dismissal=dismissal
+            )
         except Exception as exc:
             if pending is not None:
                 await self._emit_ask_user_question(request_id, pending["questions"])
@@ -3498,7 +3809,12 @@ class TmuxInteractiveTransport(CLITransport):
         self, request_id: str | None, result: dict[str, Any], *, pane_id: str | None
     ) -> None:
         pending = self._pending_tty_prompts.get(request_id)
-        await self._resolve_tty_answer(request_id, "native_answer_rejected", accepted=False)
+        await self._resolve_tty_answer(
+            request_id,
+            "native_answer_rejected",
+            accepted=False,
+            dismissal=self._terminal_dismissal(pending, result, trigger="answer"),
+        )
         if not result["is_error"] or not self._turn_active:
             return
         # Cancellation skips PostToolUse/Stop in native Claude. Only an exact
@@ -3685,15 +4001,42 @@ class TmuxInteractiveTransport(CLITransport):
         if isinstance(actual, str):
             if actual == ", ".join(values):
                 return True
-            if any(", " in value for value in values):
-                return False  # A lossy delimiter cannot prove a different ordering.
-            actual = actual.split(", ")
+            actual = TmuxInteractiveTransport._split_multi_answer(actual)
         return (
             isinstance(actual, list)
             and len(actual) == len(values)
             and all(isinstance(v, str) for v in actual)
             and set(actual) == set(values)
         )
+
+    @staticmethod
+    def _split_multi_answer(actual: str) -> list[str] | None:
+        """A checkbox answer's values, as Claude joins them: ``Bell, "A \\"loud\\" horn"``.
+
+        Claude Code 2.1.331 joins the values with ", " and writes a value holding a
+        comma or a quote as a JSON string. Returns None for text that is not in that
+        form, which matches no answer.
+        """
+        items: list[str] = []
+        decoder = json.JSONDecoder()
+        index = 0
+        while True:
+            if actual.startswith('"', index):
+                try:
+                    value, index = decoder.raw_decode(actual, index)
+                except ValueError:
+                    return None
+                items.append(value)
+            else:
+                end = actual.find(", ", index)
+                end = len(actual) if end < 0 else end
+                items.append(actual[index:end])
+                index = end
+            if index == len(actual):
+                return items
+            if not actual.startswith(", ", index):
+                return None
+            index += 2
 
     @staticmethod
     def _menu_rows(screen: str) -> list[tuple[int, str]]:
@@ -3706,6 +4049,83 @@ class TmuxInteractiveTransport(CLITransport):
                     rows.clear()
                 rows.append((digit, match.group(2).strip()))
         return rows
+
+    @staticmethod
+    def _answered_label(label: str) -> str:
+        """A question row's label without the "✔" Claude appends to the page's answer.
+
+        Claude Code 2.1.331 marks the chosen row of an answered page ("2. Large ✔"),
+        which a page revisited with ← (or a partly driven menu) shows.
+        """
+        return _ANSWERED_MARK_RE.sub("", label)
+
+    @classmethod
+    def _question_rows(cls, screen: str) -> list[tuple[int, str]]:
+        return [(digit, cls._answered_label(label)) for digit, label in cls._menu_rows(screen)]
+
+    @staticmethod
+    def _same_text(left: str, right: str) -> bool:
+        """Text equal once whitespace is ignored: Claude may wrap a row mid-word."""
+        return "".join(left.split()) == "".join(right.split())
+
+    @classmethod
+    def _question_row_text(cls, screen: str, digit: int) -> str | None:
+        """The whole text of a question's custom-answer row, wrapped lines included.
+
+        Claude Code 2.1.331 wraps a long typed answer onto indented lines under its
+        row. That row has no description, so every following line up to the next row,
+        the Submit row, a rule or a blank line is its text. The checkbox and the
+        answered mark are removed.
+        """
+        lines = screen.splitlines()
+        start = None
+        for index, line in enumerate(lines):
+            match = _MENU_ROW_RE.match(line)
+            if match and int(match.group(1)) == digit:
+                start = index
+                break
+        if start is None:
+            return None
+        match = _MENU_ROW_RE.match(lines[start])
+        parts = [cls._answered_label(match.group(2).strip())] if match else []
+        for line in lines[start + 1 :]:
+            stripped = line.strip()
+            if (
+                not stripped
+                or _MENU_ROW_RE.match(line)
+                or stripped == "Submit"
+                or stripped.startswith(("─", "❯"))
+            ):
+                break
+            # The answered mark sits at the end of the row's first line when it wraps.
+            parts.append(cls._answered_label(stripped))
+        return re.sub(r"^\[[ ✔xX]\]\s+", "", " ".join(parts))
+
+    @staticmethod
+    def _focused_line(screen: str) -> str | None:
+        return next((line for line in screen.splitlines() if line.lstrip().startswith("❯")), None)
+
+    @classmethod
+    def _custom_row_digit(cls, screen: str, plan: dict[str, Any]) -> int | None:
+        """The digit of the page's custom-answer row: the row right after its options.
+
+        Its label is "Type something." until text is typed; then it is that text.
+        """
+        rows = dict(cls._question_rows(screen))
+        labels = plan["labels"]
+        for index, label in enumerate(labels, start=1):
+            shown = rows.get(index, "")
+            checkbox = re.match(r"^\[[ ✔xX]\]\s+(.+)$", shown)
+            if (checkbox.group(1) if checkbox else shown) != label:
+                return None
+        digit = len(labels) + 1
+        return digit if digit in rows else None
+
+    @staticmethod
+    def _checkbox_checked(screen: str, digit: int) -> bool | None:
+        label = dict(TmuxInteractiveTransport._menu_rows(screen)).get(digit)
+        match = re.match(r"^\[([ ✔xX])\]", label or "")
+        return match.group(1) != " " if match else None
 
     async def _capture_question_screen(self, *, pane_id: str | None = None) -> str:
         capture = await self._run_tmux("capture-pane", "-t", self._target_pane(pane_id), "-p")
@@ -3753,7 +4173,7 @@ class TmuxInteractiveTransport(CLITransport):
         )
         if " ".join(plan["text"].split()) != " ".join(body.split()):
             return False
-        rows = TmuxInteractiveTransport._menu_rows(screen)
+        rows = TmuxInteractiveTransport._question_rows(screen)
         labels = []
         for _, label in rows:
             checkbox = re.match(r"^\[([ ✔xX])\]\s+(.+)$", label)
@@ -3765,6 +4185,56 @@ class TmuxInteractiveTransport(CLITransport):
         return all(label in labels for label in plan["labels"])
 
     @staticmethod
+    def _review_entries(screen: str) -> tuple[bool, list[tuple[str, str | None]]] | None:
+        """Claude's review page as ``(warned, [(question, answer)])``, or None.
+
+        ``warned``: the page shows the partial-answer warning. An entry's answer is None
+        when the page lists the question with no answer. Claude Code 2.1.331 no longer
+        prints "Ready to submit your answers?"; the page ends at its Submit answers and
+        Cancel rows either way. The review wraps both question and answer text, and
+        newer versions add a left gutter to the focused question: only this bounded
+        section is reconstructed; native tool-result proof remains exact.
+        """
+        if "Review your answers" not in screen:
+            return None
+        if TmuxInteractiveTransport._menu_rows(screen) != [(1, "Submit answers"), (2, "Cancel")]:
+            return None
+        body = screen.split("Review your answers", 1)[1]
+        entries: list[tuple[list[str], list[str]]] = []
+        question: list[str] | None = None
+        answer: list[str] | None = None
+        warned = False
+        for line in body.splitlines():
+            if _MENU_ROW_RE.match(line):
+                break
+            value = re.sub(r"^\s*│ ?", "", line).strip()
+            if not value:
+                continue
+            if value == "Ready to submit your answers?":
+                break
+            if value == _QUESTION_PARTIAL_WARNING and question is None and not warned:
+                warned = True
+                continue
+            if value.startswith("● "):
+                question, answer = [value[2:]], []
+                entries.append((question, answer))
+            elif value.startswith("→ ") and question is not None and answer is not None:
+                if answer:
+                    return None
+                answer.append(value[2:])
+            elif question is not None and answer is not None:
+                (answer if answer else question).append(value)
+            else:
+                return None
+
+        def normalize(text: str) -> str:
+            return " ".join(text.split())
+
+        return warned, [
+            (normalize(" ".join(q)), normalize(" ".join(a)) if a else None) for q, a in entries
+        ]
+
+    @staticmethod
     def _question_review_matches(
         screen: str, plans: list[dict[str, Any]], *, partial: bool = False
     ) -> bool:
@@ -3773,43 +4243,15 @@ class TmuxInteractiveTransport(CLITransport):
         ``partial``: some questions were left unanswered, so Claude must show its
         warning above the list; without it, the warning must not be there.
         """
-        if "Review your answers" not in screen or "Ready to submit your answers?" not in screen:
+        review = TmuxInteractiveTransport._review_entries(screen)
+        if review is None:
             return False
-        if TmuxInteractiveTransport._menu_rows(screen) != [(1, "Submit answers"), (2, "Cancel")]:
-            return False
-        # The review wraps both question and answer text, and newer Claude
-        # versions add a left gutter to the focused question. Reconstruct only
-        # this bounded review section; native tool-result proof remains exact.
-        body = screen.split("Review your answers", 1)[1].split("Ready to submit your answers?", 1)[
-            0
-        ]
-        entries: list[tuple[list[str], list[str]]] = []
-        question: list[str] | None = None
-        answer: list[str] | None = None
-        warned = False
-        for line in body.splitlines():
-            value = re.sub(r"^\s*│ ?", "", line).strip()
-            if not value:
-                continue
-            if value == _QUESTION_PARTIAL_WARNING and question is None and not warned:
-                warned = True
-                continue
-            if value.startswith("● "):
-                question, answer = [value[2:]], []
-                entries.append((question, answer))
-            elif value.startswith("→ ") and question is not None:
-                if answer:
-                    return False
-                answer.append(value[2:])
-            elif question is not None:
-                (answer if answer else question).append(value)
-            else:
-                return False
+        warned, entries = review
 
         def normalize(text: str) -> str:
             return " ".join(text.split())
 
-        observed = {normalize(" ".join(q)): normalize(" ".join(a)) for q, a in entries if a}
+        observed = {q: a for q, a in entries if a}
         return (
             warned == partial
             and len(observed) == len(entries) == len(plans)
@@ -3834,34 +4276,67 @@ class TmuxInteractiveTransport(CLITransport):
         screen = await self._wait_question_screen(
             lambda s: self._question_page_matches(s, plan), pane_id=pane_id
         )
-        rows = self._menu_rows(screen)
         if plan["multi"]:
             await self._drive_checkbox_page(plan, screen, pane_id=pane_id)
             return
-        target = "Type something." if plan["custom"] is not None else plan["values"][0]
-        digit = self._match_menu_digit(target, rows)
+        if plan["custom"] is None:
+            digit = self._match_menu_digit(plan["values"][0], self._question_rows(screen))
+            if digit is None:
+                raise ValueError("The requested answer does not match the live Claude menu")
+            await self._send_key(str(digit), pane_id=pane_id)
+            return
+        digit = self._custom_row_digit(screen, plan)
         if digit is None:
-            raise ValueError("The requested answer does not match the live Claude menu")
-        await self._send_key(str(digit), pane_id=pane_id)
-        if plan["custom"] is not None:
-            await self._enter_question_text(plan, digit, pane_id=pane_id)
+            raise ValueError("The live Claude menu has no custom answer row")
+        if self._question_row_text(screen, digit) == _QUESTION_TYPE_PLACEHOLDER + ".":
+            # The digit of an empty custom row opens its editor.
+            await self._send_key(str(digit), pane_id=pane_id)
+        else:
+            # Its digit would submit the text already there: reach the row by focus.
+            await self._focus_question_row(plan, digit, screen, pane_id=pane_id)
+        await self._enter_question_text(plan, digit, pane_id=pane_id)
 
     async def _enter_question_text(
         self, plan: dict[str, Any], digit: int, *, pane_id: str | None
     ) -> None:
-        def editor(screen: str, text: str) -> bool:
+        """Type the plan's custom answer into the focused custom row's editor.
+
+        Text already in the editor (a partly driven or revisited page) is cleared
+        first: ctrl+u clears one wrapped line at a time, and each press must change
+        the row. With no custom answer in the plan the row is only cleared.
+        """
+        placeholder = _QUESTION_TYPE_PLACEHOLDER + ("" if plan["multi"] else ".")
+
+        def focused(screen: str) -> bool:
             return (
                 self._question_page_matches(screen, plan)
                 and "ctrl+g to edit" in screen
-                and any(
-                    re.match(rf"^\s*❯\s+{digit}\.\s+(?:\[[ ✔xX]\]\s+)?{re.escape(text)}\s*$", line)
-                    for line in screen.splitlines()
-                )
+                and any(re.match(rf"^\s*❯\s+{digit}[.)]\s", line) for line in screen.splitlines())
             )
 
-        await self._wait_question_screen(
-            lambda s: editor(s, "Type something" + ("" if plan["multi"] else ".")), pane_id=pane_id
-        )
+        def editor(screen: str, text: str) -> bool:
+            return focused(screen) and self._same_text(
+                self._question_row_text(screen, digit) or "", text
+            )
+
+        screen = await self._wait_question_screen(focused, pane_id=pane_id)
+        # Each press removes at least one wrapped line of the row, and the row cannot
+        # have more lines than the screen: past that, the editor is not responding.
+        for _ in range(len(screen.splitlines()) + 1):
+            current = self._question_row_text(screen, digit)
+            if current == placeholder:
+                break
+            await self._send_key("C-u", pane_id=pane_id)
+            screen = await self._wait_question_screen(
+                lambda s, before=current: (
+                    focused(s) and self._question_row_text(s, digit) != before
+                ),
+                pane_id=pane_id,
+            )
+        else:
+            raise ValueError("The custom answer editor could not be cleared")
+        if plan["custom"] is None:
+            return
         await self._paste_text(plan["custom"], enter=False, pane_id=pane_id)
         await self._wait_question_screen(lambda s: editor(s, plan["custom"]), pane_id=pane_id)
         # Single-select commits its populated editor with Enter. Checkbox text
@@ -3872,11 +4347,23 @@ class TmuxInteractiveTransport(CLITransport):
     @staticmethod
     def _checkbox_values(screen: str) -> dict[str, tuple[int, bool]]:
         result = {}
-        for digit, label in TmuxInteractiveTransport._menu_rows(screen):
+        for digit, label in TmuxInteractiveTransport._question_rows(screen):
             match = re.match(r"^\[([ ✔xX])\]\s+(.+)$", label)
             if match:
                 result[match.group(2)] = (digit, match.group(1) != " ")
         return result
+
+    def _checkbox_page_settled(self, screen: str, plan: dict[str, Any], digit: int) -> bool:
+        """The declared boxes and the custom row hold exactly the plan's answer."""
+        values = self._checkbox_values(screen)
+        expected = set(plan["values"]) - ({plan["custom"]} if plan["custom"] else set())
+        checked = {label for label in plan["labels"] if values.get(label, (0, False))[1]}
+        if checked != expected:
+            return False
+        text = self._question_row_text(screen, digit) or ""
+        if plan["custom"] is None:
+            return text == _QUESTION_TYPE_PLACEHOLDER and not self._checkbox_checked(screen, digit)
+        return bool(self._checkbox_checked(screen, digit)) and self._same_text(text, plan["custom"])
 
     async def _drive_checkbox_page(
         self, plan: dict[str, Any], screen: str, *, pane_id: str | None
@@ -3894,29 +4381,25 @@ class TmuxInteractiveTransport(CLITransport):
                     ),
                     pane_id=pane_id,
                 )
-        if plan["custom"] is not None:
-            digit = self._checkbox_values(screen).get("Type something", (None, False))[0]
-            if digit is None:
-                raise ValueError("The native checkbox menu has no custom answer row")
-            await self._focus_checkbox_other(plan, digit, screen, pane_id=pane_id)
-            await self._enter_question_text(plan, digit, pane_id=pane_id)
+        custom_digit = self._custom_row_digit(screen, plan)
+        if custom_digit is None:
+            raise ValueError("The native checkbox menu has no custom answer row")
+        stale = self._question_row_text(screen, custom_digit) != _QUESTION_TYPE_PLACEHOLDER
+        if plan["custom"] is not None or stale:
+            await self._focus_question_row(plan, custom_digit, screen, pane_id=pane_id)
+            await self._enter_question_text(plan, custom_digit, pane_id=pane_id)
         # Digit shortcuts toggle boxes without moving focus. Enter toggles the
         # focused box; it submits only after the unnumbered Submit gains focus.
         for _ in range(len(plan["labels"]) + 2):
             screen = await self._wait_question_screen(
                 lambda s: self._question_page_matches(s, plan), pane_id=pane_id
             )
-            checked = {
-                label for label, (_, selected) in self._checkbox_values(screen).items() if selected
-            }
-            if checked != expected:
+            if not self._checkbox_page_settled(screen, plan, custom_digit):
                 raise ValueError("The native checkbox selections differ from the requested answers")
             if any(re.match(r"^\s*❯\s+Submit\s*$", line) for line in screen.splitlines()):
                 await self._send_key("Enter", pane_id=pane_id)
                 return
-            focus = next(
-                (line for line in screen.splitlines() if line.lstrip().startswith("❯")), None
-            )
+            focus = self._focused_line(screen)
             if focus is None:
                 raise ValueError("The native checkbox focus is unknown")
             await self._send_key("Down", pane_id=pane_id)
@@ -3926,25 +4409,28 @@ class TmuxInteractiveTransport(CLITransport):
             )
         raise ValueError("The native checkbox Submit control was not reached")
 
-    async def _focus_checkbox_other(
+    async def _focus_question_row(
         self, plan: dict[str, Any], digit: int, screen: str, *, pane_id: str | None
     ) -> None:
-        # Checkbox digit shortcuts only toggle selection; they do not focus the
-        # text editor. Navigate one observed focus change at a time instead.
-        for _ in range(len(self._menu_rows(screen)) + 1):
-            if any(re.match(rf"^\s*❯\s+{digit}\.\s+", line) for line in screen.splitlines()):
+        """Move the focus onto row ``digit`` one observed change at a time.
+
+        Checkbox digit shortcuts only toggle selection, and the digit of a custom row
+        that already holds text submits it, so the arrows move the focus instead.
+        """
+        for _ in range(len(self._menu_rows(screen)) + 2):
+            if any(re.match(rf"^\s*❯\s+{digit}[.)]\s+", line) for line in screen.splitlines()):
                 return
-            focus = next(
-                (line for line in screen.splitlines() if line.lstrip().startswith("❯")), None
-            )
+            focus = self._focused_line(screen)
             if focus is None:
-                raise ValueError("The native checkbox focus is unknown")
-            await self._send_key("Down", pane_id=pane_id)
+                raise ValueError("The native question focus is unknown")
+            row = _MENU_ROW_RE.match(focus)
+            key = "Down" if row is not None and int(row.group(1)) < digit else "Up"
+            await self._send_key(key, pane_id=pane_id)
             screen = await self._wait_question_screen(
                 lambda s: self._question_page_matches(s, plan) and focus not in s.splitlines(),
                 pane_id=pane_id,
             )
-        raise ValueError("The native checkbox custom editor was not reached")
+        raise ValueError("The native question custom editor was not reached")
 
     async def _wait_native_question_result(self, pending: dict[str, Any]) -> dict[str, Any]:
         deadline = time.monotonic() + max(self._question_result_wait_s, 0.0)
@@ -4124,7 +4610,8 @@ class TmuxInteractiveTransport(CLITransport):
         )
         self._pending_tty_prompts.pop(request_id, None)
         self._native_control_counts[f"dismissed.{reason}"] += 1
-        return {"request_id": request_id, **fields}
+        pending["dismissed_fields"] = {"request_id": request_id, **fields}
+        return pending["dismissed_fields"]
 
     async def _clear_pending_tty_prompts(self, reason: str) -> None:
         """Resolve + drop any unanswered TTY prompts (turn ended / answered in-terminal) so a remote
@@ -4215,7 +4702,7 @@ class TmuxInteractiveTransport(CLITransport):
             return False
         frame = {
             "type": "user",
-            "message": {"content": [result["block"]]},
+            "message": {"content": [self._mark_declined_result(pending, result)]},
             "metadata": {
                 "source": "claude_native_transcript",
                 "claude_session_id": pending["native_session_id"],
@@ -4225,6 +4712,7 @@ class TmuxInteractiveTransport(CLITransport):
         }
         # The tool card closes too: no hook ever reported this result.
         await self._emit_question_result_once(pending["native_tool_use_id"], frame)
+        pending["native_result"] = result
         return True
 
     def _note_main_transcript_path(self, payload: dict[str, Any]) -> None:
@@ -4339,6 +4827,23 @@ class TmuxInteractiveTransport(CLITransport):
         selected reads as ``unknown``. A card being answered, or whose answer is
         uncertain, is left alone.
         """
+        retired: list[str] = []
+        for rid, pending in list(self._pending_tty_prompts.items()):
+            if (
+                pending.get("kind") != "question"
+                or not pending.get("answer_uncertain")
+                or pending.get("answer_in_flight")
+            ):
+                continue
+            # An uncertain answer is re-read on every check, never left as a lock.
+            try:
+                outcome = await self._recover_uncertain_question(rid, pending, trigger=trigger)
+            except ControlRecoveryError:
+                self._native_control_counts["uncertain.proof_unreadable"] += 1
+                logger.error("Question %s: its answer proof is unreadable", rid, exc_info=True)
+                continue
+            if outcome == _RECOVERY_SETTLED:
+                retired.append(rid)
         candidates = [
             (rid, pending)
             for rid, pending in list(self._pending_tty_prompts.items())
@@ -4346,7 +4851,6 @@ class TmuxInteractiveTransport(CLITransport):
             and not pending.get("answer_in_flight")
             and not pending.get("answer_uncertain")
         ]
-        retired: list[str] = []
         for rid, pending in candidates:
             if pending.get("closing_for_message"):
                 # A message pressed its closing key (LEX-2016); the proof it closed
@@ -4365,17 +4869,34 @@ class TmuxInteractiveTransport(CLITransport):
                 continue
             if await self._permission_result_in_transcript(rid, pending):
                 if self._pending_tty_prompts.get(rid) is pending:
+                    declined = (pending.get("native_result") or {}).get("rejected")
                     await self._dismiss_tty_prompt(
                         rid,
                         DISMISS_RESOLVED_IN_TERMINAL,
                         trigger=trigger,
                         decision="completed_elsewhere",
+                        detail=_DECLINED_IN_TERMINAL if declined else None,
                     )
                 retired.append(rid)
         remaining = [(r, p) for r, p in candidates if self._pending_tty_prompts.get(r) is p]
         if not remaining:
             return retired
         state = await self._observe_native_menu()
+        if state == MENU_LIVE and any(p.get("generic") for _, p in remaining):
+            text = await self._capture_pane_text(self._target_pane())
+            for rid, pending in remaining:
+                if pending.get("generic") and not self._generic_menu_matches(pending, text):
+                    # Another menu replaced the one this card was built from.
+                    await self._dismiss_tty_prompt(
+                        rid,
+                        DISMISS_MENU_NOT_SHOWN,
+                        trigger=trigger,
+                        detail="a different menu replaced it",
+                    )
+                    retired.append(rid)
+            remaining = [(r, p) for r, p in remaining if self._pending_tty_prompts.get(r) is p]
+            if not remaining:
+                return retired
         checked_at = datetime.now(UTC).isoformat()
         for rid, pending in remaining:
             changed = pending.get("menu_state") != state
@@ -4455,11 +4976,16 @@ class TmuxInteractiveTransport(CLITransport):
         )
 
     async def sweep_native_controls(self, *, trigger: str = "sweep") -> list[str]:
-        """One check: dismiss every card the CLI has already settled."""
-        if not self._pending_tty_prompts:
-            return []
+        """One check: dismiss every card the CLI has already settled.
+
+        With no card open, a live menu seen on two checks in a row gets a card built
+        from the screen (LEX-3081): no menu waits on the terminal alone.
+        """
         async with self._answer_lock:
             async with self._send_lock:
+                if not self._pending_tty_prompts:
+                    await self._check_untracked_menu_locked()
+                    return []
                 return await self._retire_stale_tty_prompts_locked(trigger=trigger)
 
     async def _run_native_control_sweep_loop(self) -> None:
@@ -4497,6 +5023,7 @@ class TmuxInteractiveTransport(CLITransport):
             ),
             "answer_in_flight": bool(pending.get("answer_in_flight")),
             "answerable": not self._tty_prompt_unanswerable(pending),
+            "generic": bool(pending.get("generic")),
         }
 
     def list_native_controls(self) -> dict[str, Any]:
@@ -4549,9 +5076,13 @@ class TmuxInteractiveTransport(CLITransport):
     async def dismiss_native_control(self, request_id: str, *, dismissed_by: str) -> dict:
         """An operator closes a card the automatic checks did not (audited).
 
-        Dismissal only closes the card. If its menu is in fact still on screen,
-        messages stay refused (Enter would confirm the menu's highlighted row); the
-        menu must then be answered in the terminal.
+        A question card whose menu is on screen is closed the way a person closes it in
+        the terminal: Esc (on the review page Esc is its Cancel). The card closes once
+        Claude's record (or, for a card built from the screen, the screen) shows the
+        menu is gone, so the next message goes through. If Esc does not close it, the
+        dismissal is refused with :class:`NativeControlDismissError` and the card stays.
+        Any other card (a permission, or a question whose menu is not on screen) is
+        closed as it is.
         """
         if not dismissed_by.strip():
             raise ValueError("A dismissal must name who dismissed the card")
@@ -4573,12 +5104,259 @@ class TmuxInteractiveTransport(CLITransport):
                     view["opened_at"],
                     view["menu_state"],
                 )
+                if pending.get("kind") == "question" and not pending.get("closing_for_message"):
+                    closed = await self._escape_question_menu(request_id, pending, dismissed_by)
+                    if closed is not None:
+                        return closed
                 return await self._dismiss_tty_prompt(
                     request_id,
                     DISMISS_BY_OPERATOR,
                     trigger="operator",
                     detail=f"dismissed by operator {dismissed_by}",
                 )
+
+    @classmethod
+    def _generic_menu(cls, text: str) -> dict[str, Any] | None:
+        """A live Claude menu read from the screen, as one question (LEX-3081).
+
+        Its rows are the options, except a custom-answer row ("Type something"), which
+        needs typing. A menu of checkboxes is a multi-select question whose options are
+        its boxes. The question is the text block right above the rows. None when the
+        screen shows no live menu or no row can be read.
+        """
+        if cls._native_menu_state(text) != MENU_LIVE:
+            return None
+        lines = cls._normalize_terminal_rows(text)
+        starts = [i for i, line in enumerate(lines) if "☐" in line or "☒" in line]
+        if starts:
+            lines = lines[starts[-1] :]
+        rows = cls._menu_rows("\n".join(lines))
+        if not rows:
+            return None
+        first = next(
+            index
+            for index in range(len(lines) - 1, -1, -1)
+            if (m := _MENU_ROW_RE.match(lines[index])) and int(m.group(1)) == rows[0][0]
+        )
+        above: list[str] = []
+        for line in reversed(lines[:first]):
+            stripped = TmuxInteractiveTransport._strip_question_border(line)
+            if not stripped or stripped.startswith("─") or "☐" in line or "☒" in line:
+                if above:
+                    break
+                continue
+            above.insert(0, stripped)
+        boxes = [
+            (digit, m.group(1))
+            for digit, label in rows
+            if (m := re.match(r"^\[[ ✔xX]\]\s+(.+)$", cls._answered_label(label)))
+        ]
+        multi = bool(boxes)
+        options = boxes if multi else [(digit, cls._answered_label(label)) for digit, label in rows]
+        labels = [label for _, label in options if label.rstrip(".") != _QUESTION_TYPE_PLACEHOLDER]
+        if not labels or len(set(labels)) != len(labels):
+            return None
+        question = (
+            " ".join(" ".join(above).split()) or "Claude is waiting on a menu in the terminal"
+        )
+        return {
+            "question": {
+                "question": question,
+                "header": "Terminal menu",
+                "multiSelect": multi,
+                "options": [{"label": label, "description": ""} for label in labels],
+            },
+            "signature": [question, *labels],
+        }
+
+    @classmethod
+    def _generic_menu_matches(cls, pending: dict[str, Any], text: str) -> bool:
+        menu = cls._generic_menu(text)
+        return menu is not None and menu["signature"] == pending.get("menu_signature")
+
+    async def _open_generic_card(self, menu: dict[str, Any], *, trigger: str) -> str:
+        request_id = self._next_tty_request_id()
+        self._pending_tty_prompts[request_id] = {
+            "kind": "question",
+            "generic": True,
+            "questions": [menu["question"]],
+            "menu_signature": menu["signature"],
+            **self._card_opened(),
+            "menu_state": MENU_LIVE,
+        }
+        self._native_control_counts["generic_cards"] += 1
+        logger.warning(
+            "Native control %s: a live Claude menu had no card; opened one from the screen "
+            "(%d options, multi=%s) [%s]",
+            request_id,
+            len(menu["question"]["options"]),
+            menu["question"]["multiSelect"],
+            trigger,
+        )
+        await self._emit_ask_user_question(request_id, [menu["question"]])
+        return request_id
+
+    async def _check_untracked_menu_locked(self) -> None:
+        """Open a card for a live menu no card stands for, once two checks agree."""
+        if not self._alive or not self._startup_ready:
+            self._untracked_menu = None
+            return
+        menu = self._generic_menu(await self._capture_pane_text(self._target_pane()))
+        if menu is None:
+            self._untracked_menu = None
+            return
+        if self._untracked_menu != menu["signature"]:
+            # A menu draws a beat before its hook card: wait one check for the hook.
+            self._untracked_menu = menu["signature"]
+            return
+        self._untracked_menu = None
+        await self._open_generic_card(menu, trigger="sweep")
+
+    async def _retire_generic_cards(self) -> None:
+        """A hook opened a real card: the menu a screen-built card stood for has moved on."""
+        for request_id, pending in list(self._pending_tty_prompts.items()):
+            if pending.get("generic") and not pending.get("answer_in_flight"):
+                await self._dismiss_tty_prompt(
+                    request_id,
+                    DISMISS_SUPERSEDED,
+                    trigger="hook",
+                    detail="a card from Claude's own hook replaced it",
+                )
+
+    async def _answer_generic_menu(
+        self,
+        request_id: str,
+        pending: dict[str, Any],
+        answers: object,
+        *,
+        skipped: object,
+        pane_id: str | None,
+    ) -> None:
+        """Answer a card built from the screen by pressing its rows (LEX-3081).
+
+        No Claude record proves such an answer, so the screen does: the menu must be
+        the one the card was built from before any key, and must change after it.
+        """
+        [plan] = self._question_answer_plans(pending["questions"], answers, skipped)
+        if plan["skip"] or plan["custom"] is not None:
+            raise ValueError("A terminal menu card takes one of its listed options")
+        text = await self._capture_pane_text(self._target_pane(pane_id))
+        menu = self._generic_menu(text)
+        if menu is None or menu["signature"] != pending["menu_signature"]:
+            raise ValueError("The terminal no longer shows this menu; no keys were sent")
+        pending["answer_in_flight"] = True
+        try:
+            pending["answer_uncertain"] = True
+            if plan["multi"]:
+                page = {**plan, "text": menu["question"]["question"]}
+                screen = await self._capture_question_screen(pane_id=pane_id)
+                await self._drive_checkbox_page(page, screen, pane_id=pane_id)
+            else:
+                rows = [(d, self._answered_label(label)) for d, label in self._menu_rows(text)]
+                digit = self._match_menu_digit(plan["values"][0], rows)
+                if digit is None:
+                    raise ValueError("The requested answer does not match the live menu")
+                await self._send_key(str(digit), pane_id=pane_id)
+            deadline = time.monotonic() + max(self._question_result_wait_s, 0.0)
+            submitted = False
+            while True:
+                text = await self._capture_pane_text(self._target_pane(pane_id))
+                review = self._review_entries(text) if plan["multi"] else None
+                if review is not None and not submitted:
+                    digit = self._match_menu_digit("Submit answers", self._menu_rows(text))
+                    await self._send_key(str(digit), pane_id=pane_id)
+                    submitted = True
+                elif review is None and not self._generic_menu_matches(pending, text):
+                    break
+                if time.monotonic() >= deadline:
+                    raise ControlRecoveryError(
+                        "The terminal menu did not change after the answer; the card can be "
+                        "answered again"
+                    )
+                await asyncio.sleep(self._menu_poll_step_s)
+            await self._resolve_tty_answer(
+                request_id, plan["values"][0] if not plan["multi"] else "answered"
+            )
+        except Exception:
+            if self._pending_tty_prompts.get(request_id) is pending:
+                await self._recover_uncertain_question(
+                    request_id, pending, trigger="answer", pane_id=pane_id
+                )
+            raise
+        finally:
+            pending.pop("answer_in_flight", None)
+
+    async def _escape_question_menu(
+        self, request_id: str, pending: dict[str, Any], dismissed_by: str
+    ) -> dict | None:
+        """Close a dismissed question's live menu with Esc and wait until it is gone.
+
+        Returns the dismissal, or None when the menu is not on screen (the card alone
+        closes). Callers hold the input locks.
+        """
+        if pending.get("generic"):
+            live = self._generic_menu_matches(
+                pending, await self._capture_pane_text(self._target_pane())
+            )
+        else:
+            screen = await self._capture_question_screen()
+            live = self._question_menu_page(screen, pending.get("questions")) is not None
+        if not live:
+            return None
+        if pending.get("answer_in_flight"):
+            raise NativeControlDismissError(
+                f"Native control {request_id} is being answered right now; dismiss it again "
+                "once that answer finishes"
+            )
+        detail = f"dismissed by operator {dismissed_by} (Esc closed its menu)"
+        proof = bool(pending.get("native_tool_use_id") and pending.get("native_session_id"))
+        pending["answer_in_flight"] = True
+        try:
+            await self._send_key("Escape")
+            if proof:
+                pending["closing_for_message"] = "Escape"
+                pending["closing_monotonic"] = time.monotonic()
+                pending["closing_reason"] = DISMISS_BY_OPERATOR
+                pending["closing_detail"] = detail
+                await self._emit_native_control_state(request_id, pending)
+            deadline = time.monotonic() + max(self._question_result_wait_s, 0.0)
+            while True:
+                if proof:
+                    if await self._settle_closing_question(request_id, pending, trigger="operator"):
+                        return pending.get("dismissed_fields")
+                elif not await self._dismissed_menu_live(pending):
+                    return await self._dismiss_tty_prompt(
+                        request_id, DISMISS_BY_OPERATOR, trigger="operator", detail=detail
+                    )
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(self._menu_poll_step_s)
+            if await self._dismissed_menu_live(pending):
+                for key in ("closing_for_message", "closing_monotonic"):
+                    pending.pop(key, None)
+                for key in ("closing_reason", "closing_detail"):
+                    pending.pop(key, None)
+                self._native_control_counts["operator_dismiss.not_taken"] += 1
+                await self._emit_native_control_state(request_id, pending)
+                raise NativeControlDismissError(
+                    f"Esc did not close Claude's menu for {request_id}; the card stays open. "
+                    "Answer it, or dismiss it again"
+                )
+            self._native_control_counts["operator_dismiss.unconfirmed"] += 1
+            raise NativeControlDismissError(
+                f"Esc closed Claude's menu for {request_id}, but Claude has not yet recorded "
+                "it; the card closes on the next check. Dismiss it again to close it now"
+            )
+        finally:
+            pending.pop("answer_in_flight", None)
+
+    async def _dismissed_menu_live(self, pending: dict[str, Any]) -> bool:
+        if pending.get("generic"):
+            return self._generic_menu_matches(
+                pending, await self._capture_pane_text(self._target_pane())
+            )
+        screen = await self._capture_question_screen()
+        return self._question_menu_page(screen, pending.get("questions")) is not None
 
     async def _close_questions_for_message_locked(self) -> None:
         """Close the live question so a message can be typed. Callers hold the input lock.
@@ -4670,9 +5448,10 @@ class TmuxInteractiveTransport(CLITransport):
             how = "Esc" if key == "Escape" else _QUESTION_CHAT_ROW
             await self._dismiss_tty_prompt(
                 request_id,
-                DISMISS_CLOSED_FOR_MESSAGE,
+                pending.get("closing_reason") or DISMISS_CLOSED_FOR_MESSAGE,
                 trigger=trigger,
-                detail=f"closed so a message could be delivered ({how})",
+                detail=pending.get("closing_detail")
+                or f"closed so a message could be delivered ({how})",
             )
         if declined and self._turn_active:
             await self._finish_hook_turn(
@@ -4721,11 +5500,12 @@ class TmuxInteractiveTransport(CLITransport):
             for q in questions
             if isinstance(q, dict) and isinstance(q.get("question"), str)
         }
-        if "Review your answers" in screen and "Ready to submit your answers?" in screen:
-            body = " ".join(re.sub(r"^\s*│ ?", "", line).strip() for line in screen.splitlines())
-            listed = re.findall(r"● (.+?)(?= → | ● | Ready to submit)", body)
-            ours = all(" ".join(t.split()) in texts for t in listed)
+        review = cls._review_entries(screen)
+        if review is not None:
+            ours = all(question in texts for question, _ in review[1])
             return "Escape" if ours else None
+        if "Review your answers" in screen:
+            return None
         for question in questions:
             if not isinstance(question, dict) or not isinstance(question.get("question"), str):
                 return None

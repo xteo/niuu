@@ -676,7 +676,10 @@ async def test_dismissing_a_card_whose_menu_is_live_still_types_nothing(tmp_path
         await s.transport.dismiss_native_control(rid, dismissed_by="dfagnou")
         with pytest.raises(NativeControlPendingError) as refused:
             await s.transport.send_message("steer")
-        assert refused.value.control_request_id == ""
+        # LEX-3081: the menu left on screen gets a card built from it.
+        generic = refused.value.control_request_id
+        assert generic and generic != rid
+        assert s.transport._pending_tty_prompts[generic]["generic"] is True
         assert refused.value.menu_state == MENU_LIVE
         assert s.typed() == [] and _keys(s.transport) == []
 
