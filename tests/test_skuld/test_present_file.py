@@ -237,3 +237,91 @@ def test_the_session_prompt_states_where_present_file_reads_from():
     assert "workspace or your home directory" in text
     assert "~/tmp/" in text
     assert "ANY path" not in text
+
+
+# --- card: false — forge-notify --attach stages without a card (LEX-3058) ------------
+
+
+def test_card_false_stages_the_same_way_without_a_card(client, tmp_path):
+    from skuld import broker as bmod
+    from skuld import broker_api as api_mod
+
+    src = tmp_path / "q3.pdf"
+    src.write_bytes(b"%PDF-1.4 q3")
+    response = client.post("/api/present-file", json={"path": str(src), "card": False})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["name"] == "q3.pdf" and body["mime"] == "application/pdf"
+    fid = body["file_id"]
+    # Staged and servable like any presented file ...
+    assert fid in api_mod._presented_registry
+    served = client.get(f"/api/files/presented/{fid}")
+    assert served.status_code == 200 and served.content == b"%PDF-1.4 q3"
+    # ... but no turn: nothing in history, the durable log or the live channel.
+    assert bmod.broker._conversation_turns == []
+    assert client.logged == [] and client.broadcast == []
+
+
+def test_card_must_be_a_boolean(client, tmp_path):
+    src = tmp_path / "a.md"
+    src.write_text("# a")
+    response = client.post("/api/present-file", json={"path": str(src), "card": "false"})
+    assert response.status_code == 400
+    assert response.json()["detail"] == "card must be true or false"
+
+
+def test_card_false_refusals_are_coded_and_card_true_ones_unchanged(
+    client, tmp_path, tmp_path_factory, monkeypatch
+):
+    from skuld import broker as bmod
+
+    outside = tmp_path_factory.mktemp("outside") / "report.pdf"
+    outside.write_bytes(b"%PDF")
+    plain = client.post("/api/present-file", json={"path": str(outside)})
+    coded = client.post("/api/present-file", json={"path": str(outside), "card": False})
+    assert plain.status_code == coded.status_code == 400
+    message = plain.json()["detail"]
+    assert isinstance(message, str) and "/tmp is outside both" in message
+    # The same message present-file gives, with a code.
+    assert coded.json()["detail"] == {"code": "path_outside_roots", "message": message}
+
+    missing = client.post(
+        "/api/present-file", json={"path": str(tmp_path / "nope.pdf"), "card": False}
+    )
+    assert missing.status_code == 404
+    assert missing.json()["detail"] == {"code": "file_not_found", "message": "no such file"}
+    folder = client.post("/api/present-file", json={"path": str(tmp_path), "card": False})
+    assert folder.json()["detail"]["code"] == "not_a_file"
+    assert client.post("/api/present-file", json={"card": False}).json()["detail"] == {
+        "code": "path_required",
+        "message": "path is required",
+    }
+
+    monkeypatch.setattr(bmod.broker._settings, "max_presented_file_bytes", 2)
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"x" * 10)
+    too_big = client.post("/api/present-file", json={"path": str(big), "card": False})
+    assert too_big.status_code == 413
+    assert too_big.json()["detail"]["code"] == "file_too_large"
+    assert client.post("/api/present-file", json={"path": str(big)}).json()["detail"] == (
+        "file exceeds max_presented_file_bytes"
+    )
+
+
+def test_card_false_reports_a_full_store_as_storage_full(client, tmp_path, monkeypatch):
+    from skuld import broker_api as api_mod
+    from skuld.presented_durable import PresentedFileQuotaRefusedError
+
+    async def _refuse(*_args, **_kwargs):
+        raise PresentedFileQuotaRefusedError("raise presented_files.max_total_bytes")
+
+    monkeypatch.setattr(api_mod, "upload_presented_file", _refuse)
+    src = tmp_path / "a.md"
+    src.write_text("# a")
+    response = client.post("/api/present-file", json={"path": str(src), "card": False})
+    assert response.status_code == 507
+    assert response.json()["detail"] == {
+        "code": "storage_full",
+        "message": "raise presented_files.max_total_bytes",
+    }
+    assert api_mod._presented_registry == {}

@@ -107,8 +107,14 @@ class ForgeMcpHost(ABC):
         """Describe the caller's runtime. Must never include credentials."""
 
     @abstractmethod
-    async def notify(self, draft: NotificationDraft) -> dict[str, Any]:
-        """Record a notification; return ``{notification_id, turn_id, session_seq, state}``."""
+    async def notify(
+        self, draft: NotificationDraft, *, idempotency_key: str | None = None
+    ) -> dict[str, Any]:
+        """Record a notification; return ``{notification_id, turn_id, session_seq, state}``.
+
+        With ``idempotency_key``, a retry with the same key returns the notification
+        already recorded for it instead of recording a second one.
+        """
 
     async def read_icon_file(self, path: str) -> bytes:
         """Read an image file from the caller's own workspace or home.

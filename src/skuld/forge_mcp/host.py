@@ -46,6 +46,8 @@ NOTIFICATION_TURN_PREFIX = "nt_"
 REPORT_TURN_PREFIX = "ar_"
 STATE_COMMITTED = "committed"
 STATE_PENDING = "pending"
+#: An earlier notify with the same idempotency_key already recorded this one (LEX-3058).
+STATE_DUPLICATE = "duplicate"
 #: What the sender gets back per attachment (LEX-3057).
 _RECEIPT_KEYS = ("index", "file_id", "kind", "mime", "size", "sha256", "state")
 ATTACHMENTS_OFF_WARNING = (
@@ -100,12 +102,25 @@ def new_notification_turn_id() -> str:
     return f"{NOTIFICATION_TURN_PREFIX}{uuid.uuid4().hex}"
 
 
+def keyed_notification_turn_id(session_id: str, idempotency_key: str) -> str:
+    """The turn id a keyed notify always gets, so a retry finds what it recorded.
+
+    The notification id derives from the turn id, so Forge's projection dedupes a
+    retry too.
+    """
+    name = f"forge-notify:{session_id}:{idempotency_key}"
+    return f"{NOTIFICATION_TURN_PREFIX}{uuid.uuid5(uuid.NAMESPACE_URL, name).hex}"
+
+
 class BrokerForgeMcpHost(ForgeMcpHost):
     """Environment and notify for the broker's own session."""
 
     def __init__(self, broker: Broker, client: ForgeClient) -> None:
         self._broker = broker
         self._client = client
+        # Keyed notifies run one at a time, so two concurrent retries of one key
+        # cannot both miss the recorded turn and record it twice.
+        self._keyed_notify_lock = asyncio.Lock()
 
     @property
     def session_id(self) -> str | None:
@@ -156,7 +171,9 @@ class BrokerForgeMcpHost(ForgeMcpHost):
             "forge_reachable": True,
         }
 
-    async def notify(self, draft: NotificationDraft) -> dict[str, Any]:
+    async def notify(
+        self, draft: NotificationDraft, *, idempotency_key: str | None = None
+    ) -> dict[str, Any]:
         broker = self._broker
         if not (broker._settings.event_log_enabled and broker.volundr_api_url):
             raise ForgeApiError(
@@ -164,8 +181,35 @@ class BrokerForgeMcpHost(ForgeMcpHost):
                 "event_log_enabled=false), so a notification could never reach Forge",
                 status=503,
             )
+        if idempotency_key is None:
+            return await self._record(draft, new_notification_turn_id())
+        turn_id = keyed_notification_turn_id(str(broker.session_id), idempotency_key)
+        async with self._keyed_notify_lock:
+            recorded = self._recorded_notification(turn_id)
+            if recorded is not None:
+                return recorded
+            return await self._record(draft, turn_id)
+
+    def _recorded_notification(self, turn_id: str) -> dict[str, Any] | None:
+        """What an earlier keyed notify recorded under ``turn_id``, from the history."""
+        for turn in reversed(self._broker._conversation_turns):
+            if turn.id != turn_id or not turn.parts:
+                continue
+            notification = turn.parts[0].get("input") or {}
+            return {
+                "notification_id": notification.get("notification_id"),
+                "turn_id": turn_id,
+                "state": STATE_DUPLICATE,
+                "attachments": [
+                    {"index": index, "file_id": ref.get("file_id"), "role": ref.get("role")}
+                    for index, ref in enumerate(notification.get("attachments") or [])
+                ],
+            }
+        return None
+
+    async def _record(self, draft: NotificationDraft, turn_id: str) -> dict[str, Any]:
+        broker = self._broker
         draft, receipts, warning = await self._stage_attachments(draft)
-        turn_id = new_notification_turn_id()
         created_at = datetime.now(UTC).isoformat()
         turn = ConversationTurn(
             **build_notification_turn(
@@ -343,7 +387,7 @@ class BrokerForgeMcpHost(ForgeMcpHost):
                 timeout=timeout,
             )
         except PresentedFileQuotaRefusedError as exc:
-            raise ForgeApiError(f"storage_full: {exc}", status=507) from exc
+            raise ForgeApiError(f"storage_full: {exc}", status=507, code="storage_full") from exc
         if receipt is None:
             raise ForgeApiError(
                 f"could not hand presented file {file_id} to Forge yet; send the "

@@ -329,6 +329,9 @@ class TestCallerHost:
         }
         assert client.keys[0] == client.keys[1] != client.keys[2]
         assert client.keys[0].startswith("mcp-")
+        # A caller's own key wins over the derived one (LEX-3058).
+        await host.notify(draft, idempotency_key="digest-1400")
+        assert client.keys[-1] == "digest-1400"
 
     async def test_notify_without_a_session(self) -> None:
         host = CallerForgeMcpHost(

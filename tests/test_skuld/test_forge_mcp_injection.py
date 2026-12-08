@@ -25,6 +25,8 @@ from skuld.transports.session_tools import (
     BROKER_TOKEN_FILE_ENV,
     FORGE_DESCRIBE_URL_ENV,
     FORGE_ICON_URL_ENV,
+    FORGE_NOTIFY_TIMEOUT_ENV,
+    FORGE_NOTIFY_URL_ENV,
     OPEN_URL_URL_ENV,
     PRESENT_FILE_URL_ENV,
     claude_cli_args,
@@ -95,7 +97,12 @@ class TestBrokerComposition:
             BROKER_TOKEN_FILE_ENV: str(token_file),
             FORGE_DESCRIBE_URL_ENV: "http://127.0.0.1:18765/api/forge-mcp/tools/describe_session",
             FORGE_ICON_URL_ENV: "http://127.0.0.1:18765/api/forge-mcp/tools/set_session_icon",
+            FORGE_NOTIFY_URL_ENV: "http://127.0.0.1:18765/api/forge-mcp/tools/notify",
+            FORGE_NOTIFY_TIMEOUT_ENV: "150",
         }
+        # The one-line document notification is advertised with the notify text.
+        assert 'present-file <path> --notify "title"' in tools.instructions
+        assert "forge-notify --kind" in tools.instructions
         assert "notify" in tools.instructions and "present-file" in tools.instructions
         assert "open-url <https-url>" in tools.instructions
         # Agents are told to keep their session description current, both ways.
@@ -145,6 +152,9 @@ class TestBrokerComposition:
         # forge-describe rides the Forge MCP route, so it is neither exported nor advertised.
         assert FORGE_DESCRIBE_URL_ENV not in kwargs["session_tools"].env
         assert FORGE_ICON_URL_ENV not in kwargs["session_tools"].env
+        assert FORGE_NOTIFY_URL_ENV not in kwargs["session_tools"].env
+        assert "forge-notify" not in kwargs["session_tools"].instructions
+        assert "--notify" not in kwargs["session_tools"].instructions
         assert "forge-describe" not in kwargs["session_tools"].instructions
         assert broker._effective_mcp_server_names() == []
 

@@ -327,6 +327,33 @@ presented_files:
 
 Field rules and the wire shape: `docs/forge/session-notifications-contract.md` §14.
 
+### From the shell: `present-file --notify` and `forge-notify` (LEX-3058)
+
+Every session whose broker serves the Forge MCP has two commands in
+`.skuld-tools/bin` (any engine: Claude Code, Codex, others). Both call the broker's
+loopback `notify` tool route (`FORGE_NOTIFY_URL`), so they send exactly what the MCP
+tool sends, with the same checks and errors; no other endpoint is involved.
+
+- `present-file <path> --notify "title" [--summary …] [--private] [--passive]
+  [--stream s] [--correlation-id id] [--supersedes id]` presents the file as before
+  (its card in the conversation), then sends one `milestone` with that file as the
+  primary attachment. Without `--notify` the command is unchanged. If the notify is
+  refused, the card stays, the command exits 1 and says so.
+- `forge-notify --kind K --title T [--body …] [--details-file x.md] [--attach a.pdf
+  --attach b.png] [--primary b.png] [--private] [--passive | --delivery …] [--stream s]
+  [--correlation-id id] [--supersedes id] [--idempotency-key k]`. Each `--attach` is
+  staged like present-file (workspace or home, never `/tmp`, same message) but without
+  a card (`POST /api/present-file` with `card: false`, whose refusals are coded:
+  `path_outside_roots`, `file_not_found`, `not_a_file`, `file_too_large`,
+  `storage_full`, `stage_failed`). It prints `{notification_id, state, attachments}`;
+  a refusal prints `{"status": "error", "stage": "attach"|"notify", "error": {status,
+  code, …}}` and exits 1 (2 usage, 3 not available). `--idempotency-key` gives the turn
+  a fixed id: sending again with the same key returns the recorded notification with
+  `state: duplicate`. Questions (`question=true` with an `ask`) stay MCP-only.
+
+Both read `FORGE_NOTIFY_TIMEOUT_S` (the broker exports
+`forge_mcp.broker_request_timeout_s`) as their HTTP timeout for notify and staging.
+
 ## Speak intent
 
 An agent may ask for a notification to be spoken aloud on the owner's phone with

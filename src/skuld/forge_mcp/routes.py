@@ -24,6 +24,8 @@ FORGE_MCP_TOOLS_PATH = "/api/forge-mcp/tools"
 DESCRIBE_TOOL_PATH = f"{FORGE_MCP_TOOLS_PATH}/describe_session"
 #: The ``forge-icon`` shim calls the ``set_session_icon`` tool through this route.
 ICON_TOOL_PATH = f"{FORGE_MCP_TOOLS_PATH}/set_session_icon"
+#: ``present-file --notify`` and ``forge-notify`` call the ``notify`` tool through this route.
+NOTIFY_TOOL_PATH = f"{FORGE_MCP_TOOLS_PATH}/notify"
 
 
 def register_forge_mcp_routes(

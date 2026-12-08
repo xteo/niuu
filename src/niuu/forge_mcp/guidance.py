@@ -13,6 +13,7 @@ from niuu.question_standard import QUESTION_STANDARD
 __all__ = [
     "COMPACT_NOTIFICATION_GUIDANCE",
     "NOTIFICATION_ATTACHMENT_GUIDANCE",
+    "NOTIFICATION_CLI_GUIDANCE",
     "NOTIFICATION_IMAGE_GUIDANCE",
     "NOTIFICATION_TRIGGER_GUIDANCE",
     "QUESTION_GUIDANCE",
@@ -133,3 +134,23 @@ it yet, so a notification the user's push rules match still alerts as usual. Exa
 supersedes: "digest-2026-12-08-am"`.
 Files you attach are kept for as long as the notification exists, even after this \
 session is deleted."""
+
+
+# The shell commands a Forge session has next to the MCP tool (LEX-3058). Only the
+# session's own notify can use them: they ride the broker's loopback route.
+NOTIFICATION_CLI_GUIDANCE = """\
+From the shell (any engine, scripts, cron jobs), the same notify in one line:
+- `present-file <path> --notify "title"` presents the file (its card in the conversation, \
+as usual) and sends one milestone notification with that file as the primary attachment. \
+Options: `--summary` (the body), `--private`, `--passive`, `--stream <s>`, \
+`--correlation-id <id>`, `--supersedes <id>`. Example: `present-file out/digest-1400.md \
+--notify "Afternoon digest: 3 things need you" --summary "Pricing call moved to Thu; 2 PRs \
+shipped." --stream digest --passive`.
+- `forge-notify --kind <kind> --title "..."` sends any notification, with `--body`, \
+`--details-file x.md`, `--attach <path>` (repeatable, in order; the first is primary unless \
+`--primary <path>`), `--private`, `--passive` or `--delivery`, `--stream`, `--correlation-id`, \
+`--supersedes` and `--idempotency-key`. It prints {notification_id, state, attachments} as \
+JSON and exits non-zero with Forge's coded error on a refusal. Example: `forge-notify --kind \
+milestone --title "Q3 analysis is ready" --attach ~/tmp/q3.pdf --attach ~/tmp/q3-chart.png`.
+Questions (question=true with an ask) go through the notify tool, not these commands. The \
+same etiquette applies: milestones, decisions, blockers and failures, never progress."""

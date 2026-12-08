@@ -25,6 +25,22 @@ FORGE_API_PREFIX = "/api/v1/forge"
 _ERROR_DETAIL_CHARS = 500
 
 
+def _code(response: httpx.Response) -> str | None:
+    """The ``code`` of a coded refusal (``{"detail": {"code", "message"}}``), else ``None``."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, dict) and isinstance(detail.get("code"), str):
+        return detail["code"]
+    return None
+
+
+def _error(response: httpx.Response) -> ForgeApiError:
+    return ForgeApiError(_detail(response), status=response.status_code, code=_code(response))
+
+
 def _detail(response: httpx.Response) -> str:
     try:
         body = response.json()
@@ -95,7 +111,7 @@ class RestForgeClient(ForgeClient):
         except httpx.RequestError as exc:
             raise ForgeApiError(f"{type(exc).__name__}: {exc}") from exc
         if response.status_code >= 400:
-            raise ForgeApiError(_detail(response), status=response.status_code)
+            raise _error(response)
         if not response.content:
             return {}
         try:
@@ -125,7 +141,7 @@ class RestForgeClient(ForgeClient):
         except httpx.RequestError as exc:
             raise ForgeApiError(f"{type(exc).__name__}: {exc}") from exc
         if response.status_code >= 400:
-            raise ForgeApiError(_detail(response), status=response.status_code)
+            raise _error(response)
         return response
 
     async def _object(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:

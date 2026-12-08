@@ -30,6 +30,10 @@ PRESENT_FILE_URL_ENV = "FORGE_PRESENT_FILE_URL"
 OPEN_URL_URL_ENV = "FORGE_OPEN_URL_URL"
 FORGE_DESCRIBE_URL_ENV = "FORGE_DESCRIBE_URL"
 FORGE_ICON_URL_ENV = "FORGE_ICON_URL"
+FORGE_NOTIFY_URL_ENV = "FORGE_NOTIFY_URL"
+#: The per-call HTTP timeout of forge-notify / present-file --notify:
+#: ``forge_mcp.broker_request_timeout_s``, which exceeds notify's slowest legal send.
+FORGE_NOTIFY_TIMEOUT_ENV = "FORGE_NOTIFY_TIMEOUT_S"
 BROKER_TOKEN_FILE_ENV = "FORGE_BROKER_TOKEN_FILE"
 CLAUDE_MCP_CONFIG_FILE = "claude-mcp.json"
 
@@ -60,7 +64,10 @@ both are questions, sent with question=true and an ask, see below), and when a f
 work (kind=error). Never notify for turn \
 ends, chat replies, plans or progress; if in doubt, don't. Title: the outcome or the ask in one \
 plain line; body: at most one short sentence of new context. Link artifacts (PRs, presented \
-files). The same server's `environment` tool describes where this session runs.
+files). When the outcome IS a file, make it the notification in one line: \
+`present-file <path> --notify "title" [--summary "…"]` (presents it and notifies with it \
+attached); `forge-notify --kind … --title … [--attach <path> …]` sends one from a script. \
+The same server's `environment` tool describes where this session runs.
 
 QUESTIONS: """ + QUESTION_STANDARD.replace("{", "{{").replace("}", "}}")
 

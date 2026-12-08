@@ -29,7 +29,7 @@ from niuu.forge_mcp.models import ForgeApiError, ForgeMcpLimits
 from niuu.forge_mcp.tools import ForgeMcpToolbox
 from skuld.forge_mcp.forge_client import HttpForgeClient
 from skuld.forge_mcp.host import BrokerForgeMcpHost
-from skuld.forge_mcp.routes import DESCRIBE_TOOL_PATH, ICON_TOOL_PATH
+from skuld.forge_mcp.routes import DESCRIBE_TOOL_PATH, ICON_TOOL_PATH, NOTIFY_TOOL_PATH
 from skuld.forge_mcp.skill import (
     FORGE_NOTIFY_SKILL,
     materialize_claude_plugin,
@@ -47,6 +47,8 @@ from skuld.transports.session_tools import (
     BROKER_TOKEN_FILE_ENV,
     FORGE_DESCRIBE_URL_ENV,
     FORGE_ICON_URL_ENV,
+    FORGE_NOTIFY_TIMEOUT_ENV,
+    FORGE_NOTIFY_URL_ENV,
     OPEN_URL_URL_ENV,
     PRESENT_FILE_URL_ENV,
     SessionTools,
@@ -178,12 +180,14 @@ class ForgeSessionMixin:
                 PRESENT_FILE_URL_ENV: f"{self._loopback_base_url()}/api/present-file",
                 OPEN_URL_URL_ENV: f"{self._loopback_base_url()}{OPEN_URL_PATH}",
                 BROKER_TOKEN_FILE_ENV: str(runtime.token_file),
-                # forge-describe and forge-icon ride the Forge MCP loopback route, served
-                # only when enabled.
+                # forge-describe, forge-icon, forge-notify and present-file --notify ride
+                # the Forge MCP loopback route, served only when enabled.
                 **(
                     {
                         FORGE_DESCRIBE_URL_ENV: f"{self._loopback_base_url()}{DESCRIBE_TOOL_PATH}",
                         FORGE_ICON_URL_ENV: f"{self._loopback_base_url()}{ICON_TOOL_PATH}",
+                        FORGE_NOTIFY_URL_ENV: f"{self._loopback_base_url()}{NOTIFY_TOOL_PATH}",
+                        FORGE_NOTIFY_TIMEOUT_ENV: f"{cfg.broker_request_timeout_s:g}",
                     }
                     if cfg.enabled
                     else {}

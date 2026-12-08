@@ -56,12 +56,17 @@ class ForgeMcpLimits:
 
 
 class ForgeApiError(Exception):
-    """A Forge REST call failed. ``status`` is ``None`` when Forge was unreachable."""
+    """A Forge REST call failed. ``status`` is ``None`` when Forge was unreachable.
 
-    def __init__(self, detail: str, *, status: int | None = None) -> None:
+    ``code`` is the stable machine-readable reason a coded refusal carries
+    (``attachment_too_large``, ``storage_full``, …), when there is one.
+    """
+
+    def __init__(self, detail: str, *, status: int | None = None, code: str | None = None) -> None:
         super().__init__(detail)
         self.detail = detail
         self.status = status
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -73,8 +78,8 @@ class ToolResult:
     is_error: bool = False
 
     @classmethod
-    def error(cls, message: str) -> ToolResult:
-        return cls(text=message, is_error=True)
+    def error(cls, message: str, *, structured: dict[str, Any] | None = None) -> ToolResult:
+        return cls(text=message, structured=structured, is_error=True)
 
     @classmethod
     def of(cls, payload: dict[str, Any], *, max_chars: int) -> ToolResult:

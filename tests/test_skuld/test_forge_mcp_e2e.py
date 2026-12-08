@@ -43,6 +43,11 @@ class FakeForge:
         self.logged: list[dict[str, Any]] = []
         self.described: list[tuple[str | None, dict[str, Any]]] = []
         self.icons: list[tuple[str | None, bytes | None]] = []
+        #: Durable presented-file copies (file_id -> bytes) and attachment checks (LEX-3058).
+        self.presented: dict[str, bytes] = {}
+        self.staged: list[list[dict[str, Any]]] = []
+        #: When set, the attachment check answers this (status, body) instead.
+        self.stage_refusal: tuple[int, dict[str, Any]] | None = None
         self.lock = threading.Lock()
         forge = self
 
@@ -83,6 +88,45 @@ class FakeForge:
                     seqs = [entry["seq"] for entry in body["entries"]]
                     self._send(201, {"submitted": len(seqs), "latest_seq": max(seqs)})
                     return
+                if self.path == f"/api/v1/forge/sessions/{SESSION_ID}/notifications/attachments":
+                    refs = body["attachments"]
+                    with forge.lock:
+                        forge.staged.append(refs)
+                        refusal = forge.stage_refusal
+                        missing = [
+                            r["file_id"] for r in refs if r["file_id"] not in forge.presented
+                        ]
+                    if refusal is not None:
+                        self._send(*refusal)
+                        return
+                    if missing:
+                        self._send(
+                            404,
+                            {"detail": {"code": "attachment_not_found", "message": str(missing)}},
+                        )
+                        return
+                    self._send(
+                        200,
+                        {
+                            "enabled": True,
+                            "attachments": [
+                                {
+                                    "index": index,
+                                    "file_id": ref["file_id"],
+                                    "role": ref["role"],
+                                    "label": ref.get("label"),
+                                    "alt": ref.get("alt"),
+                                    "kind": "pdf",
+                                    "mime": "application/pdf",
+                                    "size": len(forge.presented[ref["file_id"]]),
+                                    "sha256": "a" * 64,
+                                    "state": "ready",
+                                }
+                                for index, ref in enumerate(refs)
+                            ],
+                        },
+                    )
+                    return
                 self._send(200, {})
 
             def do_DELETE(self) -> None:  # noqa: N802
@@ -101,6 +145,13 @@ class FakeForge:
                     with forge.lock:
                         forge.icons.append((self.headers.get("authorization"), raw))
                     self._send(200, {"icon_etag": "e" * 64, "size": 512})
+                    return
+                presented = f"/api/v1/forge/sessions/{SESSION_ID}/files/presented/"
+                if self.path.startswith(presented):
+                    file_id = self.path.removeprefix(presented)
+                    with forge.lock:
+                        forge.presented[file_id] = raw
+                    self._send(200, {"file_id": file_id, "url": f"{presented}{file_id}"})
                     return
                 body = json.loads(raw or b"{}")
                 if self.path != f"/api/v1/forge/sessions/{SESSION_ID}/description":
@@ -171,6 +222,7 @@ def broker(tmp_path: Path, forge: FakeForge) -> Iterator[dict[str, Any]]:
             "SKULD__TRANSPORT_ADAPTER": "skuld.transports.subprocess.SubprocessTransport",
             "SKULD__EVENT_LOG_FLUSH_INTERVAL_MS": "50",
             "SKULD__FORGE_MCP__RUNTIME_DIR": str(runtime),
+            "SKULD__PRESENTED_FILES_DIR": str(tmp_path / "presented"),
             "SKULD__EXTERNAL_API_TOKEN": "svc-e2e-credential",
         }
     )
@@ -587,3 +639,136 @@ def test_open_url_round_trips_through_the_real_broker(broker, forge, tmp_path) -
 def forge_payloads(forge: FakeForge) -> list[dict[str, Any]]:
     with forge.lock:
         return [entry["payload"] for entry in forge.logged]
+
+
+def test_notify_commands_round_trip_through_the_real_broker(broker, forge, tmp_path) -> None:
+    """LEX-3058: present-file --notify and forge-notify, real shims → real broker → Forge."""
+    from skuld.forge_mcp.routes import NOTIFY_TOOL_PATH
+    from skuld.transports.session_tools import (
+        BROKER_TOKEN_FILE_ENV,
+        FORGE_NOTIFY_TIMEOUT_ENV,
+        FORGE_NOTIFY_URL_ENV,
+        PRESENT_FILE_URL_ENV,
+    )
+    from skuld.transports.tool_shims import ensure_codex_tool_shims
+
+    base = f"http://127.0.0.1:{broker['port']}"
+    bin_dir, env = ensure_codex_tool_shims(
+        str(tmp_path / "agent-ws"),
+        session_env={
+            PRESENT_FILE_URL_ENV: f"{base}/api/present-file",
+            FORGE_NOTIFY_URL_ENV: f"{base}{NOTIFY_TOOL_PATH}",
+            FORGE_NOTIFY_TIMEOUT_ENV: "60",
+            BROKER_TOKEN_FILE_ENV: str(broker["token_file"]),
+        },
+    )
+    workspace = tmp_path / "workspace"
+    (workspace / "out").mkdir()
+    (workspace / "out" / "digest-1400.md").write_text("# Afternoon digest\n- pricing call Thu\n")
+    (workspace / "q3.pdf").write_bytes(b"%PDF-1.4 q3")
+    (workspace / "chart.png").write_bytes(b"\x89PNG chart")
+    (tmp_path / "outside.pdf").write_bytes(b"%PDF")
+
+    def run(name: str, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(bin_dir / name), *args],
+            env={"PATH": "/usr/bin:/bin", **env},
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=workspace,
+        )
+
+    def turns() -> list[dict[str, Any]]:
+        deadline = time.monotonic() + 10
+        while True:
+            with forge.lock:
+                logged = [e["payload"]["turn"] for e in forge.logged if "turn" in e["payload"]]
+            if logged or time.monotonic() > deadline:
+                return logged
+            time.sleep(0.05)
+
+    # The design's one-liner: one present card, then one milestone with that file as primary.
+    digest = run(
+        "present-file",
+        "out/digest-1400.md",
+        "--notify",
+        "Afternoon digest: 3 things need you",
+        "--summary",
+        "Pricing call moved to Thu; 2 PRs shipped.",
+        "--stream",
+        "digest",
+        "--passive",
+    )
+    assert digest.returncode == 0, digest.stderr
+    shown = json.loads(digest.stdout)
+    assert shown["notification"]["state"] == "committed"
+    assert shown["notification"]["attachments"][0]["file_id"] == shown["file_id"]
+    [entry] = forge.notification_turns()
+    _, draft = draft_from_log_payload(entry["payload"])
+    assert draft.title == "Afternoon digest: 3 things need you"
+    assert (draft.stream, draft.delivery.value, draft.kind.value) == (
+        "digest",
+        "passive",
+        "milestone",
+    )
+    assert [(a.file_id, a.role.value) for a in draft.attachments] == [(shown["file_id"], "primary")]
+    cards = [t for t in turns() if t.get("metadata", {}).get("present_file")]
+    assert [c["parts"][0]["input"]["file_id"] for c in cards] == [shown["file_id"]]
+
+    # forge-notify: two attachments staged without cards, the second one primary.
+    sent = run(
+        "forge-notify",
+        *("--kind", "milestone", "--title", "Q3 analysis is ready"),
+        *("--attach", "q3.pdf", "--attach", "chart.png", "--primary", "chart.png"),
+        *("--idempotency-key", "q3-2026"),
+    )
+    assert sent.returncode == 0, sent.stderr
+    result = json.loads(sent.stdout)
+    assert result["state"] == "committed"
+    assert len(result["attachments"]) == 2
+    entries = forge.notification_turns()
+    assert len(entries) == 2
+    _, q3 = draft_from_log_payload(entries[1]["payload"])
+    assert [a.role.value for a in q3.attachments] == ["supporting", "primary"]
+    assert {forge.presented[a.file_id] for a in q3.attachments} == {
+        b"%PDF-1.4 q3",
+        b"\x89PNG chart",
+    }
+    cards = [t for t in turns() if t.get("metadata", {}).get("present_file")]
+    assert len(cards) == 1  # no card for --attach
+
+    # A retry with the same key records nothing new.
+    again = run(
+        "forge-notify",
+        *("--kind", "milestone", "--title", "Q3 analysis is ready"),
+        *("--attach", "q3.pdf", "--idempotency-key", "q3-2026"),
+    )
+    assert again.returncode == 0, again.stderr
+    assert json.loads(again.stdout)["state"] == "duplicate"
+    assert json.loads(again.stdout)["notification_id"] == result["notification_id"]
+    assert len(forge.notification_turns()) == 2
+
+    # /tmp (outside the workspace and home) is refused with present-file's message.
+    outside = run(
+        "forge-notify", "--kind", "info", "--title", "t", "--attach", str(tmp_path / "outside.pdf")
+    )
+    assert outside.returncode == 1
+    refused = json.loads(outside.stdout)
+    assert (refused["stage"], refused["error"]["code"]) == ("attach", "path_outside_roots")
+    assert "/tmp is outside both" in outside.stderr
+
+    # Forge's coded refusal comes back with its status and code, and nothing is recorded.
+    forge.stage_refusal = (
+        507,
+        {"detail": {"code": "storage_full", "message": "raise presented_files.max_total_bytes"}},
+    )
+    full = run("forge-notify", "--kind", "info", "--title", "t", "--attach", "q3.pdf")
+    assert full.returncode == 1
+    error = json.loads(full.stdout)["error"]
+    assert (error["status"], error["code"]) == (507, "storage_full")
+    failed = run("present-file", "q3.pdf", "--notify", "Report ready")
+    assert failed.returncode == 1
+    assert "its card stays in the conversation" in failed.stderr
+    assert json.loads(failed.stdout)["notification"]["error"]["code"] == "storage_full"
+    assert len(forge.notification_turns()) == 2

@@ -17,6 +17,7 @@ from pathlib import Path
 from niuu.forge_mcp.guidance import (
     COMPACT_NOTIFICATION_GUIDANCE,
     NOTIFICATION_ATTACHMENT_GUIDANCE,
+    NOTIFICATION_CLI_GUIDANCE,
     NOTIFICATION_IMAGE_GUIDANCE,
     NOTIFICATION_TRIGGER_GUIDANCE,
     QUESTION_GUIDANCE,
@@ -64,6 +65,10 @@ rules — on their phone or chat. It is how a long-running session gets the user
 - **Image**: {image_guidance}
 - **correlation_id**: reuse one id (e.g. the PR number) for follow-ups about the same thing.
 
+## From the shell: present-file --notify and forge-notify
+
+{cli_guidance}
+
 ## Do not
 
 - Send progress updates or narrate routine steps. One good notification beats five chatty ones.
@@ -100,6 +105,7 @@ def forge_notify_skill_markdown(server_name: str) -> str:
         compact_guidance=COMPACT_NOTIFICATION_GUIDANCE,
         image_guidance=NOTIFICATION_IMAGE_GUIDANCE,
         attachment_guidance=NOTIFICATION_ATTACHMENT_GUIDANCE,
+        cli_guidance=NOTIFICATION_CLI_GUIDANCE,
         question_guidance=QUESTION_GUIDANCE,
         question_standard=QUESTION_STANDARD,
     )

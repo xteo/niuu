@@ -77,6 +77,7 @@ from niuu.domain.session_icon import (
 from niuu.forge_mcp.guidance import (
     COMPACT_NOTIFICATION_GUIDANCE,
     NOTIFICATION_ATTACHMENT_GUIDANCE,
+    NOTIFICATION_CLI_GUIDANCE,
     NOTIFICATION_IMAGE_GUIDANCE,
     NOTIFICATION_TRIGGER_GUIDANCE,
     QUESTION_GUIDANCE,
@@ -95,6 +96,9 @@ from niuu.forge_mcp.question_lint import LintedNotification, lint_question
 # Wire-format patterns Forge itself enforces (request ids) or that keep ids from
 # being spliced into a REST path; they are protocol shape, not tunables.
 _REQUEST_ID_PATTERN = r"^[A-Za-z0-9._:-]{1,200}$"
+#: How a refused tool call's arguments are reported as data (the REST equivalent).
+VALIDATION_ERROR_STATUS = 422
+VALIDATION_ERROR_CODE = "validation"
 _ROLE_PATTERN = r"^[a-z][a-z0-9_-]{0,39}$"
 _INSTANCE_ID_PATTERN = r"^[A-Za-z0-9._:-]{1,100}$"
 _MCP_REQUEST_ID_PREFIX = "fmcp-"
@@ -135,6 +139,8 @@ class _NoArgs(_Args):
 
 class _NotifyArgs(NotificationDraft):
     model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str | None = Field(default=None, pattern=_REQUEST_ID_PATTERN)
 
     @field_validator("kind")
     @classmethod
@@ -573,6 +579,15 @@ _NOTIFY_SCHEMA = _object(
                 "(the newer digest replaces the older)."
             ),
         },
+        "idempotency_key": {
+            "type": "string",
+            "pattern": _REQUEST_ID_PATTERN,
+            "description": (
+                "Optional: your own id for this notification (a cron run, a digest slot). "
+                "Sending again with the same key returns the notification already "
+                "recorded instead of a second one."
+            ),
+        },
         "question": {
             "type": "boolean",
             "description": (
@@ -632,7 +647,8 @@ picture may still go in `image: {file_id}` or `image: {url}` with `alt` text.
 
 Returns {notification_id, turn_id, session_seq, state, attachments}. state=committed \
 means Forge recorded it; state=pending means it is saved in this session's durable \
-log and will reach Forge automatically when Forge is reachable — do not resend it. \
+log and will reach Forge automatically when Forge is reachable — do not resend it; \
+state=duplicate means an earlier call with the same idempotency_key recorded it. \
 attachments lists each attached file as Forge keeps it: {index, file_id, kind, mime, \
 size, sha256, state}."""
 _NOTIFY_DESCRIPTION += (
@@ -646,6 +662,8 @@ _NOTIFY_DESCRIPTION += (
     + COMPACT_NOTIFICATION_GUIDANCE
     + "\n\n"
     + NOTIFICATION_ATTACHMENT_GUIDANCE
+    + "\n\n"
+    + NOTIFICATION_CLI_GUIDANCE
     + "\n\n"
     + NOTIFICATION_IMAGE_GUIDANCE
 )
@@ -1202,6 +1220,27 @@ def _forge_error_text(tool: str, exc: ForgeApiError) -> str:
     return f"{tool} failed: Forge answered {exc.status}: {exc.detail}"
 
 
+def _forge_error(exc: ForgeApiError) -> dict[str, Any]:
+    """The refusal as data, so a CLI can exit with Forge's status and code (LEX-3058)."""
+    return {"error": {"status": exc.status, "code": exc.code, "detail": exc.detail}}
+
+
+def _validation_error(exc: ValidationError) -> dict[str, Any]:
+    return {
+        "error": {
+            "status": VALIDATION_ERROR_STATUS,
+            "code": VALIDATION_ERROR_CODE,
+            "fields": [
+                {
+                    "field": ".".join(str(loc) for loc in error["loc"]) or "arguments",
+                    "message": error["msg"],
+                }
+                for error in exc.errors()
+            ],
+        }
+    }
+
+
 def _validation_text(tool: str, exc: ValidationError) -> str:
     problems = "; ".join(
         f"{'.'.join(str(loc) for loc in error['loc']) or 'arguments'}: {error['msg']}"
@@ -1271,11 +1310,11 @@ class ForgeMcpToolbox:
         try:
             args = spec.args_model.model_validate(arguments or {})
         except ValidationError as exc:
-            return ToolResult.error(_validation_text(name, exc))
+            return ToolResult.error(_validation_text(name, exc), structured=_validation_error(exc))
         try:
             return await self._handlers[name](args)
         except ForgeApiError as exc:
-            return ToolResult.error(_forge_error_text(name, exc))
+            return ToolResult.error(_forge_error_text(name, exc), structured=_forge_error(exc))
 
     def _ok(self, payload: dict[str, Any]) -> ToolResult:
         return ToolResult.of(payload, max_chars=self._limits.output_max_chars)
@@ -1298,8 +1337,11 @@ class ForgeMcpToolbox:
         return self._ok(environment)
 
     async def _notify(self, args: _NotifyArgs) -> ToolResult:
-        linted = lint_question(NotificationDraft.model_validate(args.model_dump()))
-        return self._ok(_with_lint(await self._host.notify(linted.draft), linted))
+        linted = lint_question(
+            NotificationDraft.model_validate(args.model_dump(exclude={"idempotency_key"}))
+        )
+        recorded = await self._host.notify(linted.draft, idempotency_key=args.idempotency_key)
+        return self._ok(_with_lint(recorded, linted))
 
     async def _feed_notify(self, args: _FeedNotifyArgs) -> ToolResult:
         session_id = args.session_id or self._host.session_id

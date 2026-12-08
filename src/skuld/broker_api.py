@@ -1164,16 +1164,34 @@ def _resume_presented_uploads() -> int:
     return len(pending)
 
 
+def _staging_refusal(card: bool, status: int, code: str, message: str) -> HTTPException:
+    """A present-file refusal: plain text as it always was, coded for ``card: false``.
+
+    The ``forge-notify`` shim (the only ``card: false`` caller) reports ``code`` so a
+    script can tell a full store from a file that is too large (LEX-3058).
+    """
+    if card:
+        return HTTPException(status, message)
+    return HTTPException(status, {"code": code, "message": message})
+
+
 @app.post("/api/present-file", dependencies=_LOOPBACK_GUARD)
 async def present_file(body: dict) -> dict:
     """Stage a host file, emit a durable present_file turn, and return its id/metadata.
 
     Loopback, in-session agent only (the `present-file` shim curls this). Body:
-    ``{ "path": "<absolute host path>", "caption"?: str, "title"?: str }``.
+    ``{ "path": "<absolute host path>", "caption"?: str, "title"?: str, "card"?: bool }``.
+
+    ``card: false`` (the ``forge-notify --attach`` shim, LEX-3058) stages the file and
+    hands Forge its durable copy exactly the same way, but emits no transcript card:
+    the notification that attaches the ``file_id`` is what the user sees.
     """
+    card = (body or {}).get("card", True)
+    if not isinstance(card, bool):
+        raise HTTPException(400, "card must be true or false")
     raw_path = str((body or {}).get("path") or "").strip()
     if not raw_path:
-        raise HTTPException(400, "path is required")
+        raise _staging_refusal(card, 400, "path_required", "path is required")
     caption = str((body or {}).get("caption") or "").strip() or None
     title = str((body or {}).get("title") or "").strip() or None
 
@@ -1192,20 +1210,22 @@ async def present_file(body: dict) -> dict:
         safe_source = Path(candidate_source)
     else:
         # LEX-1515: say which roots are allowed and how to get a scratch file in.
-        raise HTTPException(
+        raise _staging_refusal(
+            card,
             400,
+            "path_outside_roots",
             "path is outside the session roots: present-file accepts files under the "
             f"session workspace ({workspace_root}) or home ({home_root}). Copy scratch "
             "files there first, e.g. mkdir -p ~/tmp && cp /tmp/report.pdf ~/tmp/ "
             "(/tmp is outside both, on macOS and Linux).",
         )
     if not safe_source.exists():
-        raise HTTPException(404, "no such file")
+        raise _staging_refusal(card, 404, "file_not_found", "no such file")
     if not safe_source.is_file():
-        raise HTTPException(400, "not a regular file")
+        raise _staging_refusal(card, 400, "not_a_file", "not a regular file")
     size = safe_source.stat().st_size
     if size > broker._settings.max_presented_file_bytes:
-        raise HTTPException(413, "file exceeds max_presented_file_bytes")
+        raise _staging_refusal(card, 413, "file_too_large", "file exceeds max_presented_file_bytes")
 
     file_id = "pf_" + uuid.uuid4().hex
     name = title or safe_source.name
@@ -1224,7 +1244,7 @@ async def present_file(body: dict) -> dict:
         os.replace(partial, dest)
     except (OSError, UnsafePathError) as exc:
         logger.warning("present-file: staging copy failed: %s", repr(exc))
-        raise HTTPException(500, "could not stage file") from None
+        raise _staging_refusal(card, 500, "stage_failed", "could not stage file") from None
     _presented_registry[file_id] = str(dest)
 
     # F2: hand Forge a durable copy so the file outlives this broker; its URL goes in
@@ -1244,10 +1264,19 @@ async def present_file(body: dict) -> dict:
         # that disappears when the session stops.
         _presented_registry.pop(file_id, None)
         shutil.rmtree(dest_dir, ignore_errors=True)
-        raise HTTPException(PRESENTED_FILES_QUOTA_STATUS, str(exc)) from None
+        raise _staging_refusal(
+            card, PRESENTED_FILES_QUOTA_STATUS, "storage_full", str(exc)
+        ) from None
     if receipt is None and broker.volundr_api_url:
         _schedule_presented_retry(file_id, dest, name=name, mime=mime)
     url = (receipt or {}).get("url") or None
+    result: dict = {"file_id": file_id, "name": name, "size": size, "mime": mime}
+    if url:
+        result["url"] = url
+    result["durable"] = receipt is not None
+    if not card:
+        logger.info("present-file: staged %s (%d bytes) as %s, no card", repr(name), size, file_id)
+        return result
 
     files = list(dict.fromkeys([os.path.basename(os.path.expanduser(raw_path)), safe_source.name]))
     turn = _build_present_file_turn(
@@ -1268,10 +1297,6 @@ async def present_file(body: dict) -> dict:
         size,
         file_id,
     )
-    result: dict = {"file_id": file_id, "name": name, "size": size, "mime": mime}
-    if url:
-        result["url"] = url
-    result["durable"] = receipt is not None
     return result
 
 

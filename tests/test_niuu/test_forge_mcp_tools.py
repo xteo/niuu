@@ -139,6 +139,7 @@ class FakeClient(ForgeClient):
 class FakeHost(ForgeMcpHost):
     def __init__(self) -> None:
         self.drafts: list[NotificationDraft] = []
+        self.idempotency_keys: list[str | None] = []
 
     @property
     def session_id(self) -> str | None:
@@ -147,8 +148,11 @@ class FakeHost(ForgeMcpHost):
     async def environment(self) -> dict[str, Any]:
         return {"session": {"id": SELF}}
 
-    async def notify(self, draft: NotificationDraft) -> dict[str, Any]:
+    async def notify(
+        self, draft: NotificationDraft, *, idempotency_key: str | None = None
+    ) -> dict[str, Any]:
         self.drafts.append(draft)
+        self.idempotency_keys.append(idempotency_key)
         return {"notification_id": "nid", "turn_id": "nt_x", "session_seq": 7, "state": "pending"}
 
 
@@ -279,6 +283,26 @@ class TestOwnSession:
         assert result.structured["state"] == "pending"
         assert host.drafts[0].title == "PR opened"
         assert host.drafts[0].links[0].kind.value == "pr"
+
+    async def test_notify_passes_the_idempotency_key_apart_from_the_draft(self) -> None:
+        toolbox, _, host = _toolbox()
+        result = await toolbox.call(
+            "notify", {"kind": "milestone", "title": "Digest", "idempotency_key": "digest-1400"}
+        )
+        assert not result.is_error
+        assert host.idempotency_keys == ["digest-1400"]
+        assert host.drafts[0].title == "Digest"
+        await toolbox.call("notify", {"kind": "milestone", "title": "Digest"})
+        assert host.idempotency_keys[-1] is None
+
+    async def test_notify_schema_and_text_offer_the_key_and_the_commands(self) -> None:
+        toolbox, _, _ = _toolbox()
+        [spec] = [tool for tool in toolbox.list_tools() if tool["name"] == "notify"]
+        assert "idempotency_key" in spec["inputSchema"]["properties"]
+        assert "idempotency_key" not in spec["inputSchema"]["required"]
+        assert "present-file out/digest-1400.md" in spec["description"]
+        assert "--attach ~/tmp/q3.pdf --attach ~/tmp/q3-chart.png" in spec["description"]
+        assert "state=duplicate" in spec["description"]
 
     @pytest.mark.parametrize(
         ("arguments", "message"),
@@ -497,6 +521,24 @@ class TestErrors:
         result = await toolbox.call("list_sessions", {})
         assert result.is_error and text in result.text
 
+    async def test_forge_errors_carry_status_and_code_as_data(self) -> None:
+        """forge-notify exits with Forge's status and code (LEX-3058)."""
+        toolbox, client, _ = _toolbox()
+        client.fail = ForgeApiError("storage_full: raise it", status=507, code="storage_full")
+        result = await toolbox.call("list_sessions", {})
+        assert result.is_error
+        assert result.to_mcp()["structuredContent"] == {
+            "error": {"status": 507, "code": "storage_full", "detail": "storage_full: raise it"}
+        }
+
+    async def test_invalid_arguments_name_the_field_as_data(self) -> None:
+        toolbox, _, host = _toolbox()
+        result = await toolbox.call("notify", {"kind": "milestone", "title": "t", "stream": "A B"})
+        assert result.is_error and host.drafts == []
+        error = result.structured["error"]
+        assert (error["status"], error["code"]) == (422, "validation")
+        assert [field["field"] for field in error["fields"]] == ["stream"]
+
     async def test_invalid_arguments(self) -> None:
         toolbox, _, _ = _toolbox()
         result = await toolbox.call("list_sessions", {"scope": "everywhere"})
@@ -558,7 +600,12 @@ class TestFeedNotify:
     def test_transcript_mode_keeps_the_session_schema(self) -> None:
         toolbox, _, _ = _toolbox()
         notify = next(tool for tool in toolbox.list_tools() if tool["name"] == "notify")
-        assert "idempotency_key" not in notify["inputSchema"]["properties"]
+        schema = notify["inputSchema"]
+        assert "session_id" not in schema["properties"]
+        assert "instance_id" not in schema["properties"]
+        # The key is optional in a session (LEX-3058), required only on the feed.
+        assert "idempotency_key" in schema["properties"]
+        assert "idempotency_key" not in schema["required"]
 
     async def test_defaults_to_the_callers_session(self) -> None:
         toolbox, client = _feed_toolbox()
