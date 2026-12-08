@@ -1216,6 +1216,13 @@ def create_platform_commands(
 
         raise typer.Exit(forge_mcp_main(list(ctx.args)))
 
+    @platform_app.command("thumbnail-render", hidden=True)
+    def thumbnail_render() -> None:
+        """Render one notification attachment thumbnail (internal, spawned by Forge)."""
+        from volundr.thumbnail_render import main as thumbnail_render_main
+
+        raise typer.Exit(thumbnail_render_main())
+
     @platform_app.command(
         hidden=True,
         context_settings={

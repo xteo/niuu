@@ -9,8 +9,8 @@
 * ``GET  /notifications/{id}/image``         the stored image (``?variant=thumb`` for the
   thumbnail); readable by exactly those who may read the notification
 * ``GET  /notifications/{id}/attachments/{i}``  one attached document (LEX-3057); works
-  after the session is deleted and without its broker. ``…/thumb`` answers 404 until
-  thumbnails exist (S6)
+  after the session is deleted and without its broker. ``…/thumb`` is its thumbnail
+  once rendered (LEX-3062), 404 until then
 * ``GET  /sessions/{id}/notifications``      one session's notifications, ascending
 * ``POST /sessions/{id}/notifications``      direct submit with an idempotency key
 * ``POST /sessions/{id}/notifications/attachments``  check, copy and pin attachments at
@@ -161,7 +161,13 @@ class NotificationAttachmentResponse(BaseModel):
     content_url: str = Field(
         description="Forge-relative URL of the bytes; works after the session is deleted"
     )
-    thumb_url: str | None = Field(default=None, description="Null until thumbnails exist (S6)")
+    thumb_url: str | None = Field(
+        default=None,
+        description=(
+            "Forge-relative URL of the thumbnail (poster); null until it is rendered, and "
+            "for kinds without one (the app draws a type glyph)"
+        ),
+    )
     poster: NotificationAttachmentPoster | None = None
     state: str = Field(description="ready (kept and served) or missing (Forge never held the file)")
     expires_at: datetime | None = Field(
@@ -1133,21 +1139,40 @@ def create_notifications_router(
     @router.get(
         "/notifications/{notification_id}/attachments/{index}/thumb",
         dependencies=[Depends(require_scope(FORGE_SESSION_READ_SCOPE))],
-        responses={404: {"description": "No thumbnail (thumbnails arrive with S6)"}},
+        responses={
+            200: {"description": "The attachment's thumbnail (its poster)"},
+            304: {"description": "If-None-Match named the ETag (the thumbnail's sha256)"},
+            404: {
+                "description": "No such notification for this reader, no such attachment, "
+                "or no thumbnail (pending, failed or none)"
+            },
+        },
     )
     async def get_notification_attachment_thumb(
+        request: Request,
         notification_id: UUID = Path(description="Notification id"),
         index: int = Path(ge=0, description="Attachment index"),
         principal: Principal = Depends(extract_principal),
     ) -> Response:
-        """Reserved for attachment thumbnails; there are none yet, so always 404."""
+        """One attachment's thumbnail, for whoever may read the notification (LEX-3062).
+
+        Rendered in the background after the notification is recorded; until it is
+        ``ready`` (and when it never will be) this answers 404, and the feed's
+        ``thumb_url`` is null. Works after the session is deleted. The bytes never
+        change (``ETag`` is their sha256).
+        """
         try:
-            await notification_service.attachment_content(principal, notification_id, index)
+            thumb = await notification_service.attachment_thumb(principal, notification_id, index)
         except NotificationNotFoundError as exc:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND,
-            f"Attachment {index} of notification {notification_id} has no thumbnail",
-        )
+        etag = f'"{thumb.sha256}"'
+        headers = {
+            "cache-control": PRESENTED_FILE_DURABLE_CACHE,
+            "etag": etag,
+            **presented_file_safety_headers(thumb.mime),
+        }
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+        return Response(content=thumb.content, media_type=thumb.mime, headers=headers)
 
     return router

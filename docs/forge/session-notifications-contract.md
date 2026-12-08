@@ -601,19 +601,34 @@ refusals stay text only. The submit response is the item plus
 **Read.** Every item (feed, session list, submit, live event) carries `details`,
 `sensitivity`, `delivery`, `stream`, `supersedes`, `superseded_by` and
 `attachments: [{index, role, kind, name, mime, size, label, alt, content_url,
-thumb_url, poster, state, expires_at}]`. `thumb_url` and `poster` are null until
-thumbnails exist (S6); `expires_at` is always null. `state` is `ready` or `missing`.
+thumb_url, poster, state, expires_at}]`. `thumb_url` and `poster` (`{w, h}`, the
+thumbnail's pixel size) are null until the attachment's thumbnail is rendered, and stay
+null for kinds without one (text, media, office, other) or when it failed (see
+**Thumbnails**); `expires_at` is always null. `state` is `ready` or `missing`.
 
 **Route.** `GET /api/v1/forge/notifications/{id}/attachments/{i}` serves the pinned
 bytes with the detected type (`; charset=utf-8` for text), `X-Content-Type-Options:
 nosniff`, `Content-Security-Policy: sandbox` (not for PDF), `Cache-Control: private,
 max-age=86400, immutable`, `ETag: "<sha256>"` and range requests. It works after the
 session is deleted and without its broker, for exactly those who may read the item;
-404 otherwise. `If-None-Match` naming the ETag answers 304. `…/attachments/{i}/thumb`
-answers 404 until S6. Through the Guild facade every `content_url` carries
-`instance_id=<owning node>`, and the facade streams the node's answer without holding
-it: `Range`, `If-Range` and `If-None-Match` go to the node, and its 200/206/304 come
-back with `Content-Range`, `Accept-Ranges`, `Content-Length` and the safety headers.
+404 otherwise. `If-None-Match` naming the ETag answers 304. Through the Guild facade
+every `content_url` (and every non-null `thumb_url`) carries `instance_id=<owning
+node>`, and the facade streams the node's answer without holding it: `Range`,
+`If-Range` and `If-None-Match` go to the node, and its 200/206/304 come back with
+`Content-Range`, `Accept-Ranges`, `Content-Length` and the safety headers.
+
+**Thumbnails (LEX-3062).** Forge renders a thumbnail of each `image`, `pdf`, `html` and
+`markdown` attachment in the background after the notification is recorded (image: 1024
+px long side; PDF: page 1; HTML: the top 1024x1366 with JavaScript off and no network;
+Markdown: rendered in the Lexi preview style, then as HTML), at most 512 KiB, PNG or
+JPEG. The send never waits for it. When it is ready the item's `thumb_url` becomes
+`/api/v1/forge/notifications/{id}/attachments/{i}/thumb` and `poster` its `{w, h}`, and
+the item is sent again on the live stream (`session_notification`, same `id`).
+`GET …/attachments/{i}/thumb` answers 200 with the bytes (read access as the
+attachment, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`,
+`Cache-Control: private, max-age=86400, immutable`, `ETag: "<sha256 of the
+thumbnail>"`, 304 on a matching `If-None-Match`) and 404 while it is pending, when it
+failed and for kinds without one. It works after the session is deleted.
 
 **Flag.** `notifications.attachments.enabled` (default `true`). Off: the fields above
 are accepted and ignored, nothing is pinned, and no item (feed, session list, submit,

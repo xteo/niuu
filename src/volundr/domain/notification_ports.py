@@ -1,15 +1,18 @@
-"""Ports for Forge notifications: the feed, reader watermarks, rules, the outbox and
-the durable image copies."""
+"""Ports for Forge notifications: the feed, reader watermarks, rules, the outbox, the
+durable image copies and the attachment thumbnails."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import datetime
+from pathlib import Path
 from uuid import UUID
 
+from niuu.domain.notifications import AttachmentKind
 from niuu.ports.notifications import NotificationSink
 from volundr.domain.models import Session
 from volundr.domain.notifications import (
+    AttachmentThumbContent,
     ClaimedDelivery,
     FetchedImage,
     Notification,
@@ -21,9 +24,12 @@ from volundr.domain.notifications import (
     NotificationQuery,
     NotificationRule,
     NotificationScope,
+    PendingAttachmentThumb,
     PendingNotificationImage,
     ProcessedNotificationImage,
     ReadWatermark,
+    RenderedThumbnail,
+    ThumbnailOutcome,
 )
 
 
@@ -373,3 +379,65 @@ class NotificationImageScheduler(ABC):
     @abstractmethod
     def wake(self) -> None:
         """Start working on pending copies without waiting for the next poll."""
+
+
+class NotificationThumbnailRepository(ABC):
+    """Attachment thumbnails (LEX-3062) and the queue of renders still to make.
+
+    Attachments are recorded with ``thumb_state = pending`` by
+    ``NotificationRepository.project`` when their kind has a thumbnail. Claims follow
+    the image copies: ``FOR UPDATE SKIP LOCKED``, a lease, and settle calls fenced by
+    ``(notification_id, index, attempts)`` that return whether they applied.
+    """
+
+    @abstractmethod
+    async def claim_pending(
+        self, *, limit: int, lease_seconds: float
+    ) -> list[PendingAttachmentThumb]:
+        """Lease up to ``limit`` pending renders (unclaimed, or whose lease expired)."""
+
+    @abstractmethod
+    async def mark_ready(self, pending: PendingAttachmentThumb, thumb: RenderedThumbnail) -> bool:
+        """Store the thumbnail bytes and settle the claim as ``ready``."""
+
+    @abstractmethod
+    async def mark_settled(
+        self, pending: PendingAttachmentThumb, *, outcome: ThumbnailOutcome, error: str
+    ) -> bool:
+        """Settle the claim as ``failed`` or ``none`` with the reason."""
+
+    @abstractmethod
+    async def get_thumb(self, notification_id: UUID, index: int) -> AttachmentThumbContent | None:
+        """Return the stored thumbnail of a ``ready`` attachment thumbnail, else ``None``."""
+
+
+class AttachmentThumbnailRenderer(ABC):
+    """Renders the thumbnail of one attachment's bytes (design §4).
+
+    Raises :class:`volundr.domain.notifications.ThumbnailRenderError` when no
+    thumbnail comes out: its ``outcome`` is the state to settle in and its message
+    the reason. Untrusted bytes are rendered out of process, under a hard deadline.
+    """
+
+    @abstractmethod
+    async def render(self, kind: AttachmentKind, source: Path) -> RenderedThumbnail:
+        """The thumbnail of the file at ``source``, detected as ``kind``."""
+
+    @abstractmethod
+    def describe(self) -> dict[str, object]:
+        """What this renderer can render with (tools found), for the health surface."""
+
+    @abstractmethod
+    async def warm_up(self) -> None:
+        """Prepare caches so the first real render fits its deadline.
+
+        Never raises for a failed warm-up: it is logged and shown by :meth:`describe`.
+        """
+
+
+class NotificationThumbnailScheduler(ABC):
+    """Lets the projection ask for pending thumbnails to be rendered now."""
+
+    @abstractmethod
+    def wake(self) -> None:
+        """Start rendering pending thumbnails without waiting for the next poll."""

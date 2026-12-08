@@ -1683,6 +1683,147 @@ class NotificationImagesConfig(BaseModel):
         return self
 
 
+class NotificationThumbnailsConfig(BaseModel):
+    """Attachment thumbnails (posters) rendered at send time (LEX-3062, design §4).
+
+    After a notification is recorded, a background worker renders a thumbnail for
+    each image, PDF, HTML or Markdown attachment (other kinds get none: the app draws
+    a type glyph), stores it next to the attachment and serves it at
+    ``/notifications/{id}/attachments/{i}/thumb``. The send never waits for it. Each
+    render runs in its own process group under a hard deadline and is killed when
+    the deadline passes; HTML and Markdown render in headless Chromium with
+    JavaScript off and every request but the document refused.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description=(
+            "Render attachment thumbnails. Off: new attachments are recorded with "
+            "thumb_state none (thumb_url null, …/thumb 404); thumbnails already rendered "
+            "stay served."
+        ),
+    )
+    render_timeout_seconds: float = Field(
+        default=1.0,
+        gt=0,
+        description=(
+            "Hard deadline for one render, process start included (design §4: about a "
+            "second keeps posters current with the notification). Past it the render's "
+            "processes are killed and the thumbnail settles failed (counted as timed_out)."
+        ),
+    )
+    warm_up_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            "Deadline for the one warm-up render at start, which builds the renderer's "
+            "font caches (the first build takes over a second)."
+        ),
+    )
+    max_concurrent_renders: int = Field(
+        default=2,
+        ge=1,
+        description=(
+            "Renders at once. Each HTML or Markdown render is a Chromium; bounded so a "
+            "burst of attachments cannot take over the host's CPUs."
+        ),
+    )
+    batch_size: int = Field(default=8, ge=1, description="Pending thumbnails claimed per poll.")
+    poll_interval_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            "How often the worker looks for pending thumbnails when nothing woke it "
+            "(a send wakes it at once; the poll picks up work left by a restart)."
+        ),
+    )
+    lease_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description=(
+            "How long a claimed render is held before another worker may take it over "
+            "(after a crash). Must exceed render_timeout_seconds."
+        ),
+    )
+    max_edge: int = Field(
+        default=1024,
+        ge=64,
+        description="Longest side of a thumbnail, in pixels (images, PDF page 1 and pages).",
+    )
+    max_bytes: int = Field(
+        default=512 * 1024,
+        ge=1024,
+        description=(
+            "Largest stored thumbnail: what the iOS notification service extension can "
+            "download quickly within its memory limit (design §4). A render that cannot "
+            "fit even at min_jpeg_quality settles none and is logged at error and counted "
+            "(too_large)."
+        ),
+    )
+    jpeg_quality: int = Field(default=85, ge=1, le=95, description="First JPEG quality tried.")
+    min_jpeg_quality: int = Field(
+        default=40, ge=1, le=95, description="Lowest JPEG quality tried before giving up."
+    )
+    jpeg_quality_step: int = Field(
+        default=10, ge=1, description="How much the JPEG quality drops between tries."
+    )
+    viewport_width: int = Field(
+        default=1024, ge=64, description="Width of the HTML/Markdown page screenshot."
+    )
+    viewport_height: int = Field(
+        default=1366,
+        ge=64,
+        description="Height of the HTML/Markdown screenshot: the top of the page is the poster.",
+    )
+    chromium_path: str = Field(
+        default="",
+        description=(
+            "Chromium for HTML and Markdown thumbnails. Empty: the newest Playwright "
+            "chromium-headless-shell under ~/.cache/ms-playwright, else a system Chromium; "
+            "when none is found those thumbnails settle failed with the remedy. A path "
+            "that does not exist is fatal at start."
+        ),
+    )
+    chromium_sandbox: bool = Field(
+        default=True,
+        description=(
+            "Keep Chromium's own sandbox. Turn off only where it cannot start (some "
+            "containers without user namespaces)."
+        ),
+    )
+    pdftoppm_path: str = Field(
+        default="",
+        description=(
+            "pdftoppm (poppler-utils) for PDF thumbnails. Empty: the one on PATH; when "
+            "there is none PDF thumbnails settle failed with the remedy. A path that does "
+            "not exist is fatal at start."
+        ),
+    )
+    work_dir: str = Field(
+        default="~/.niuu/notification-thumbnails",
+        description=(
+            "The renderer's own directory: its HOME (font caches) and a fresh "
+            "subdirectory per render (Chromium profile, output), removed afterwards."
+        ),
+    )
+    max_error_chars: int = Field(
+        default=1000, ge=1, description="Longest stored thumb_error (the reason readers see)."
+    )
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.lease_seconds <= self.render_timeout_seconds:
+            raise ValueError(
+                "notifications.attachments.thumbnails.lease_seconds must exceed "
+                "render_timeout_seconds"
+            )
+        if self.min_jpeg_quality > self.jpeg_quality:
+            raise ValueError(
+                "notifications.attachments.thumbnails.min_jpeg_quality must not exceed jpeg_quality"
+            )
+        return self
+
+
 class NotificationAttachmentsConfig(BaseModel):
     """Documents attached to notifications (``attachments`` on notify / submit, LEX-3057).
 
@@ -1746,6 +1887,10 @@ class NotificationAttachmentsConfig(BaseModel):
         default=3600.0,
         gt=0,
         description="How often the sweep for unreferenced staged attachments runs.",
+    )
+    thumbnails: NotificationThumbnailsConfig = Field(
+        default_factory=NotificationThumbnailsConfig,
+        description="Thumbnails (posters) of attachments, rendered at send time (LEX-3062).",
     )
 
 

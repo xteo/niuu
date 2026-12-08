@@ -361,3 +361,95 @@ async def test_a_cancelled_send_closes_the_client():
     with pytest.raises(asyncio.CancelledError):
         await stream_remote_attachment(client, "http://remote/x", headers={})
     assert client.is_closed
+
+
+# -- thumbnails (LEX-3062) ----------------------------------------------------------
+
+THUMB = b"\xff\xd8\xff\xe0thumb"
+THUMB_ETAG = '"' + "b" * 64 + '"'
+
+
+def _with_thumb(nid: str) -> dict:
+    ready = {
+        **_attachment(nid, 0),
+        "thumb_url": f"/api/v1/forge/notifications/{nid}/attachments/0/thumb",
+        "poster": {"w": 768, "h": 1024},
+    }
+    return {**_item(10, 2), "id": nid, "attachments": [ready, _attachment(nid, 1)]}
+
+
+def _thumb_node() -> FastAPI:
+    app = _embedded()
+
+    @app.get("/api/v1/forge/notifications/{notification_id}/attachments/{index}/thumb")
+    async def thumb(request: Request, notification_id: str, index: int):
+        if notification_id != LOCAL_NID or index != 0:
+            return JSONResponse({"detail": "no thumbnail"}, status_code=404)
+        headers = {
+            "cache-control": "private, max-age=86400, immutable",
+            "x-content-type-options": "nosniff",
+            "content-security-policy": "sandbox",
+            "etag": THUMB_ETAG,
+        }
+        if request.headers.get("if-none-match") == THUMB_ETAG:
+            return Response(status_code=304, headers=headers)
+        return Response(content=THUMB, media_type="image/jpeg", headers=headers)
+
+    return app
+
+
+@respx.mock
+def test_a_ready_thumb_url_is_routed_to_the_owning_node_and_null_stays_null():
+    respx.get("http://remote/api/v1/forge/notifications").mock(
+        side_effect=lambda request: HttpxResponse(
+            200, json=_page([_with_thumb(REMOTE_NID)], request.url.params, default_limit=10)
+        )
+    )
+    client = _client([LOCAL, REMOTE], embedded_forge_app=_embedded())
+    items = client.get(URL, params={"all_instances": "true"}, headers=_headers()).json()["items"]
+    remote = next(item for item in items if item["id"] == REMOTE_NID)
+    assert [a["thumb_url"] for a in remote["attachments"]] == [
+        f"/api/v1/forge/notifications/{REMOTE_NID}/attachments/0/thumb?instance_id=remote",
+        None,
+    ]
+    assert remote["attachments"][0]["poster"] == {"w": 768, "h": 1024}
+
+
+def test_thumb_proxy_on_an_embedded_node_keeps_headers_304_and_404():
+    client = _client([LOCAL, REMOTE], embedded_forge_app=_thumb_node())
+    url = f"{URL}/{LOCAL_NID}/attachments/0/thumb"
+    response = client.get(url, headers=_headers())
+    assert response.status_code == 200 and response.content == THUMB
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["cache-control"] == "private, max-age=86400, immutable"
+    assert response.headers["etag"] == THUMB_ETAG
+    unchanged = client.get(url, headers={**_headers(), "if-none-match": THUMB_ETAG})
+    assert unchanged.status_code == 304 and unchanged.content == b""
+    missing = client.get(f"{URL}/{LOCAL_NID}/attachments/1/thumb", headers=_headers())
+    assert missing.status_code == 404
+
+
+@respx.mock
+def test_thumb_proxy_follows_instance_id_to_a_remote_node():
+    route = respx.get(f"http://remote{URL}/{REMOTE_NID}/attachments/0/thumb")
+    route.respond(200, content=THUMB, headers={"content-type": "image/jpeg", "etag": THUMB_ETAG})
+    client = _client([LOCAL, REMOTE], embedded_forge_app=_embedded())
+    response = client.get(
+        f"{URL}/{REMOTE_NID}/attachments/0/thumb",
+        params={"instance_id": "remote"},
+        headers={**_headers(), "if-none-match": '"other"'},
+    )
+    assert response.status_code == 200 and response.content == THUMB
+    sent = route.calls[-1].request
+    assert sent.headers["if-none-match"] == '"other"'
+    assert sent.headers["authorization"] == "Bearer test-token"
+    route.respond(404, json={"detail": "no thumbnail"})
+    assert (
+        client.get(
+            f"{URL}/{REMOTE_NID}/attachments/0/thumb",
+            params={"instance_id": "remote"},
+            headers=_headers(),
+        ).status_code
+        == 404
+    )

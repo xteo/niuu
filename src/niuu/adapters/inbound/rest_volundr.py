@@ -483,6 +483,24 @@ def _tag_items(payload: Any, instance: RegisteredInstance) -> Any:
     return [_with_instance(item, instance, rebase_chat_endpoint=False) for item in payload]
 
 
+def _route_attachment(
+    attachment: dict[str, Any], notification_id: str, instance: RegisteredInstance
+) -> dict[str, Any]:
+    """An attachment's URLs through this facade: its bytes and, once rendered, its
+    thumbnail (LEX-3062) are served by the node that holds them."""
+    routed = {
+        **attachment,
+        "content_url": notification_attachment_url(
+            notification_id, attachment["index"], instance_id=instance.id
+        ),
+    }
+    if attachment.get("thumb_url"):
+        routed["thumb_url"] = notification_attachment_url(
+            notification_id, attachment["index"], thumbnail=True, instance_id=instance.id
+        )
+    return routed
+
+
 def _tag_notification(item: Any, instance: RegisteredInstance) -> Any:
     """Tag a notification with its node and route its image and attachment URLs there.
 
@@ -497,12 +515,7 @@ def _tag_notification(item: Any, instance: RegisteredInstance) -> Any:
     if isinstance(notification_id, str) and isinstance(tagged.get("attachments"), list):
         # Attachments (LEX-3057) are served by the node that holds them, like images.
         tagged["attachments"] = [
-            {
-                **attachment,
-                "content_url": notification_attachment_url(
-                    notification_id, attachment["index"], instance_id=instance.id
-                ),
-            }
+            _route_attachment(attachment, notification_id, instance)
             if isinstance(attachment, dict) and isinstance(attachment.get("index"), int)
             else attachment
             for attachment in tagged["attachments"]
@@ -3210,19 +3223,9 @@ def create_volundr_router(
             headers=headers,
         )
 
-    @router.get("/notifications/{notification_id}/attachments/{index}")
-    async def get_notification_attachment(
-        request: Request,
-        notification_id: UUID,
-        index: int = Path(ge=0),
-        principal: Principal = Depends(extract_principal),
-    ) -> Response:
-        """One attached document from the node that holds it (LEX-3057; ``instance_id``
-        selects it, as for reads). The node applies the notification's read access and
-        its safety headers. Streamed, never held: ``Range``, ``If-Range`` and
-        ``If-None-Match`` go to the node, and its 206/304 come back as they are."""
+    async def _node_attachment(request: Request, principal: Principal, path: str) -> Response:
+        """Stream ``path`` (an attachment or its thumbnail) from the node holding it."""
         instance = await _notification_target(request, principal)
-        path = f"/notifications/{notification_id}/attachments/{index}"
         conditional = forwarded_request_headers(request.headers)
         if _uses_embedded_transport(instance):
             if embedded_forge_app is None:
@@ -3252,6 +3255,34 @@ def create_volundr_router(
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return await stream_remote_attachment(
             client, url, headers={**_forward_headers(request), **conditional}
+        )
+
+    @router.get("/notifications/{notification_id}/attachments/{index}")
+    async def get_notification_attachment(
+        request: Request,
+        notification_id: UUID,
+        index: int = Path(ge=0),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """One attached document from the node that holds it (LEX-3057; ``instance_id``
+        selects it, as for reads). The node applies the notification's read access and
+        its safety headers. Streamed, never held: ``Range``, ``If-Range`` and
+        ``If-None-Match`` go to the node, and its 206/304 come back as they are."""
+        return await _node_attachment(
+            request, principal, f"/notifications/{notification_id}/attachments/{index}"
+        )
+
+    @router.get("/notifications/{notification_id}/attachments/{index}/thumb")
+    async def get_notification_attachment_thumb(
+        request: Request,
+        notification_id: UUID,
+        index: int = Path(ge=0),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """An attachment's thumbnail from the node that holds it (LEX-3062), proxied like
+        the attachment: the node's 200/304/404 and headers come back as they are."""
+        return await _node_attachment(
+            request, principal, f"/notifications/{notification_id}/attachments/{index}/thumb"
         )
 
     @router.post("/sessions/{session_id}/notifications/attachments")

@@ -55,6 +55,7 @@ All routes are under `/api/v1/forge`. The Guild facade serves the same paths.
 | `GET /notifications/sinks` | Sinks a rule may name: `[{name, label, requires_integration}]` |
 | `GET /notifications/{id}/deliveries` | Outbox rows for a notification you can see. |
 | `GET /notifications/{id}/image[?variant=thumb]` | The notification's stored image or its thumbnail, for whoever can read the notification. `404` when none is stored. See [Images](#images). |
+| `GET /notifications/{id}/attachments/{i}/thumb` | An attachment's thumbnail once rendered, for whoever can read the notification; `404` until then. See [Thumbnails](#thumbnails-posters-lex-3062). |
 
 `GET /notifications` accepts these query parameters:
 
@@ -381,6 +382,74 @@ before anything is presented or staged, so a bad call leaves no copy behind. Wit
 
 Both read `FORGE_NOTIFY_TIMEOUT_S` (the broker exports
 `forge_mcp.broker_request_timeout_s`) as their HTTP timeout for notify and staging.
+
+### Thumbnails (posters, LEX-3062)
+
+After a notification is recorded, Forge renders a thumbnail of each image, PDF, HTML and
+Markdown attachment in the background, so the phone can show a poster of the document.
+The send never waits for it and never fails because of it. Other kinds (text, media,
+office, other) get none: the app draws a type glyph.
+
+| Kind | Thumbnail |
+|---|---|
+| image | Scaled down to 1024 px on its long side (EXIF orientation applied, first frame). |
+| PDF | Page 1, by `pdftoppm` (poppler-utils), 1024 px on its long side. |
+| HTML | The top 1024x1366 of the page in headless Chromium: JavaScript off, every request but the document itself refused (no images, styles, fonts, frames or redirects from the network or the disk). |
+| Markdown | Rendered (CommonMark, tables, strikethrough; raw HTML escaped) in the Lexi preview style, then as HTML. |
+
+Each render runs as its own process group (`python -I -m volundr.thumbnail_render`, or
+`niuu platform thumbnail-render` in a compiled binary) with only `HOME`, `PATH`, `LANG`
+and `TMPDIR` in its environment, under a hard deadline (`render_timeout_seconds`, 1 s);
+past it every process of the render (Chromium and pdftoppm included) is killed. Chromium
+runs with its own sandbox and a throwaway profile under `work_dir`. The result is
+re-encoded until it fits `max_bytes` (512 KiB): PNG when it has transparency and fits,
+else JPEG from `jpeg_quality` down to `min_jpeg_quality`.
+
+Each attachment's `thumb_state` is `pending`, `ready`, `failed` (refused, crashed or
+timed out; `thumb_error` says why, and it is logged at error) or `none` (no thumbnail for
+the kind, or it could not fit `max_bytes`: logged at error and counted as `too_large`).
+The feed's `thumb_url` and `poster: {w, h}` are set only when it is `ready`, and the
+notification is announced again on the live stream then. `GET
+/notifications/{id}/attachments/{i}/thumb` serves it (same read access as the
+attachment, `nosniff`, `Cache-Control: private, max-age=86400, immutable`, `ETag` = its
+sha256, 304) and answers 404 otherwise. Thumbnails are kept as long as the attachment.
+
+Chromium is Playwright's `chromium-headless-shell` under `~/.cache/ms-playwright` (the
+newest), else a system Chromium; `pdftoppm` is the one on `PATH`. When one is missing,
+those kinds settle `failed` with the remedy (counted as `unavailable`), and `/health`
+shows `renderer.chromium: null` or `renderer.pdftoppm: null`. A path set in configuration
+that does not exist stops Forge at start. At start the renderer renders one Markdown page
+(`warm_up_timeout_seconds`) so its font caches exist before the first real render;
+`renderer.warmed_up` shows whether that worked.
+
+`GET /health` shows `notification_thumbnails`: `claimed`, `rendered`, `failed`,
+`timed_out`, `none`, `too_large`, `unavailable`, `missing_bytes`, `loop_errors` and the
+`renderer` (tools found, sandbox, deadline, warm-up).
+
+```yaml
+notifications:
+  attachments:
+    thumbnails:
+      enabled: true                 # off: new attachments get none; rendered ones stay served
+      render_timeout_seconds: 1.0   # hard deadline per render; past it: failed (timed_out)
+      warm_up_timeout_seconds: 30.0
+      max_concurrent_renders: 2     # each HTML/Markdown render is one Chromium
+      batch_size: 8
+      poll_interval_seconds: 30.0   # a send wakes the worker at once
+      lease_seconds: 60.0           # > render_timeout_seconds
+      max_edge: 1024
+      max_bytes: 524288             # over it even at min_jpeg_quality: none (too_large)
+      jpeg_quality: 85
+      min_jpeg_quality: 40
+      jpeg_quality_step: 10
+      viewport_width: 1024
+      viewport_height: 1366
+      chromium_path: ""             # empty: look for one
+      chromium_sandbox: true        # off only where Chromium's sandbox cannot start
+      pdftoppm_path: ""             # empty: the one on PATH
+      work_dir: ~/.niuu/notification-thumbnails
+      max_error_chars: 1000
+```
 
 ## Speak intent
 
@@ -1175,6 +1244,15 @@ state (`pending`/`ready`/`failed`, with a lease and attempt fence), and once sto
 original bytes, the thumbnail, their types and sizes. A partial index covers pending rows.
 Thor applied the same SQL as `000072_forge_notification_images` before upstream renumbered
 the notification migrations; `migrations/lineage-aliases.json` adopts that ledger row.
+
+Migration `000100_forge_notification_attachment_thumbs` adds the thumbnail state to
+`forge_notification_attachments` (`thumb_state`, default `none`, with `thumb_size`,
+`thumb_sha256`, `thumb_error`, a lease and attempt fence, and a partial index on pending
+rows); the bytes, type and poster size go in the `thumb`, `thumb_mime`, `poster_w` and
+`poster_h` columns `000099` reserved. A `ready` row must carry all of them. It is
+additive: rows recorded before it read as `none`. Upstream `dev` numbers different
+migrations 000100 and up; reconcile through `migrations/lineage-aliases.json` when this
+lineage is rebased.
 
 Migration `000094_forge_notification_speak` adds `speak_text` and `speak_priority` to
 `forge_notifications` (both null, or both set with a check on length, priority and

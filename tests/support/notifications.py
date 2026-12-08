@@ -7,20 +7,24 @@ tests can exercise the domain without a database.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from niuu.domain.notifications import NotificationImageRef
+from niuu.domain.notifications import AttachmentKind, NotificationImageRef
 from volundr.domain.notification_ports import (
     NotificationDeliveryRepository,
     NotificationImageRepository,
     NotificationImageScheduler,
     NotificationRepository,
     NotificationRuleRepository,
+    NotificationThumbnailRepository,
+    NotificationThumbnailScheduler,
 )
 from volundr.domain.notifications import (
+    AttachmentThumbContent,
     ClaimedDelivery,
     DeliveryStatus,
     Notification,
@@ -35,9 +39,13 @@ from volundr.domain.notifications import (
     NotificationReadStateConflictError,
     NotificationRule,
     NotificationScope,
+    NotificationThumbState,
+    PendingAttachmentThumb,
     PendingNotificationImage,
     ProcessedNotificationImage,
     ReadWatermark,
+    RenderedThumbnail,
+    ThumbnailOutcome,
     rules_matching,
 )
 from volundr.domain.question_ports import QuestionRepository
@@ -82,6 +90,32 @@ class RecordingImageScheduler(NotificationImageScheduler):
         self.wakes += 1
 
 
+class RecordingThumbnailScheduler(NotificationThumbnailScheduler):
+    def __init__(self) -> None:
+        self.wakes = 0
+
+    def wake(self) -> None:
+        self.wakes += 1
+
+
+@dataclass
+class InMemoryThumbRow:
+    """The thumbnail columns of one ``forge_notification_attachments`` row (LEX-3062)."""
+
+    notification_id: UUID
+    index: int
+    kind: AttachmentKind
+    mime: str
+    name: str
+    sha256: str
+    created_at: datetime
+    state: NotificationThumbState
+    attempts: int = 0
+    lease_until: datetime | None = None
+    stored: RenderedThumbnail | None = None
+    error: str | None = None
+
+
 class InMemoryNotificationStore:
     """Shared state; ``feed``, ``rule_repo``, ``outbox`` and ``images`` are the ports.
 
@@ -97,6 +131,7 @@ class InMemoryNotificationStore:
         self.watermarks: dict[str, ReadWatermark] = {}
         self.reads: set[tuple[str, UUID]] = set()
         self.image_rows: dict[UUID, InMemoryImageRow] = {}
+        self.thumb_rows: dict[tuple[UUID, int], InMemoryThumbRow] = {}
         self.project_calls = 0
         self.seq = 0
         self.feed = InMemoryNotificationRepository(self)
@@ -104,16 +139,47 @@ class InMemoryNotificationStore:
         self.outbox = InMemoryNotificationDeliveryRepository(self)
         self.images = InMemoryNotificationImageRepository(self)
         self.image_scheduler = RecordingImageScheduler()
+        self.thumbs = InMemoryNotificationThumbnailRepository(self)
+        self.thumbnail_scheduler = RecordingThumbnailScheduler()
 
     def image_of(self, notification_id: UUID) -> NotificationImage | None:
         row = self.image_rows.get(notification_id)
         return row.view() if row is not None else None
 
     def with_image(self, notification: Notification) -> Notification:
+        """The notification as read back: its image state and its thumbnails."""
+        notification = self._with_thumbs(notification)
         image = self.image_of(notification.id)
         if image is None:
             return notification
         return notification.model_copy(update={"image": image})
+
+    def _with_thumbs(self, notification: Notification) -> Notification:
+        if not notification.attachments:
+            return notification
+        attachments = []
+        for attachment in notification.attachments:
+            row = self.thumb_rows.get((notification.id, attachment.index))
+            if row is None:
+                attachments.append(attachment)
+                continue
+            stored = row.stored
+            attachments.append(
+                attachment.model_copy(
+                    update={
+                        "thumb_state": row.state,
+                        "thumb_mime": stored.mime if stored else None,
+                        "thumb_size": len(stored.content) if stored else None,
+                        "thumb_sha256": (
+                            hashlib.sha256(stored.content).hexdigest() if stored else None
+                        ),
+                        "poster_w": stored.width if stored else None,
+                        "poster_h": stored.height if stored else None,
+                        "thumb_error": row.error,
+                    }
+                )
+            )
+        return notification.model_copy(update={"attachments": attachments})
 
 
 class InMemoryNotificationRepository(NotificationRepository):
@@ -135,6 +201,17 @@ class InMemoryNotificationRepository(NotificationRepository):
                 created_at=store.clock(),
             )
             store.notifications[candidate.dedupe_key] = notification
+            for attachment in candidate.attachments:
+                store.thumb_rows[(notification.id, attachment.index)] = InMemoryThumbRow(
+                    notification_id=notification.id,
+                    index=attachment.index,
+                    kind=attachment.kind,
+                    mime=attachment.mime,
+                    name=attachment.name,
+                    sha256=attachment.sha256,
+                    created_at=store.clock(),
+                    state=attachment.thumb_state,
+                )
             if candidate.image is not None:
                 store.image_rows[notification.id] = InMemoryImageRow(
                     notification_id=notification.id,
@@ -550,6 +627,86 @@ class InMemoryNotificationImageRepository(NotificationImageRepository):
                 mime=row.stored.thumbnail_mime, content=row.stored.thumbnail
             )
         return NotificationImageContent(mime=row.stored.mime, content=row.stored.content)
+
+
+class InMemoryNotificationThumbnailRepository(NotificationThumbnailRepository):
+    """Attachment thumbnails with the Postgres claim semantics: leases and fenced settles."""
+
+    def __init__(self, store: InMemoryNotificationStore) -> None:
+        self.store = store
+        self.rows = store.thumb_rows
+
+    async def claim_pending(
+        self, *, limit: int, lease_seconds: float
+    ) -> list[PendingAttachmentThumb]:
+        now = self.store.clock()
+        due = sorted(
+            (
+                row
+                for row in self.rows.values()
+                if row.state is NotificationThumbState.PENDING
+                and (row.lease_until is None or row.lease_until <= now)
+            ),
+            key=lambda row: row.created_at,
+        )[:limit]
+        claimed = []
+        for row in due:
+            row.attempts += 1
+            row.lease_until = now + timedelta(seconds=lease_seconds)
+            claimed.append(
+                PendingAttachmentThumb(
+                    notification_id=row.notification_id,
+                    index=row.index,
+                    kind=row.kind,
+                    mime=row.mime,
+                    name=row.name,
+                    sha256=row.sha256,
+                    attempts=row.attempts,
+                )
+            )
+        return claimed
+
+    def _claimed(self, pending: PendingAttachmentThumb) -> InMemoryThumbRow | None:
+        row = self.rows.get((pending.notification_id, pending.index))
+        if (
+            row is None
+            or row.attempts != pending.attempts
+            or row.state is not NotificationThumbState.PENDING
+        ):
+            return None
+        return row
+
+    async def mark_ready(self, pending: PendingAttachmentThumb, thumb: RenderedThumbnail) -> bool:
+        row = self._claimed(pending)
+        if row is None:
+            return False
+        row.state, row.stored, row.error, row.lease_until = (
+            NotificationThumbState.READY,
+            thumb,
+            None,
+            None,
+        )
+        return True
+
+    async def mark_settled(
+        self, pending: PendingAttachmentThumb, *, outcome: ThumbnailOutcome, error: str
+    ) -> bool:
+        row = self._claimed(pending)
+        if row is None:
+            return False
+        row.state = NotificationThumbState(outcome.value)
+        row.error, row.lease_until = error, None
+        return True
+
+    async def get_thumb(self, notification_id: UUID, index: int) -> AttachmentThumbContent | None:
+        row = self.rows.get((notification_id, index))
+        if row is None or row.stored is None or row.state is not NotificationThumbState.READY:
+            return None
+        return AttachmentThumbContent(
+            mime=row.stored.mime,
+            sha256=hashlib.sha256(row.stored.content).hexdigest(),
+            content=row.stored.content,
+        )
 
 
 class InMemoryQuestionRepository(QuestionRepository):
