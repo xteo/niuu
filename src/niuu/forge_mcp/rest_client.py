@@ -30,8 +30,13 @@ def _detail(response: httpx.Response) -> str:
         body = response.json()
     except ValueError:
         return response.text[:_ERROR_DETAIL_CHARS]
-    if isinstance(body, dict) and body.get("detail") is not None:
-        return str(body["detail"])[:_ERROR_DETAIL_CHARS]
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, dict) and detail.get("message"):
+        # Coded refusals (e.g. storage_full): the message names the remedy.
+        code = f"{detail['code']}: " if detail.get("code") else ""
+        return f"{code}{detail['message']}"[:_ERROR_DETAIL_CHARS]
+    if detail is not None:
+        return str(detail)[:_ERROR_DETAIL_CHARS]
     return response.text[:_ERROR_DETAIL_CHARS]
 
 
@@ -75,6 +80,7 @@ class RestForgeClient(ForgeClient):
         *,
         params: dict[str, str] | None = None,
         json: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
     ) -> Any:
         client = await self._http_client()
         try:
@@ -84,7 +90,7 @@ class RestForgeClient(ForgeClient):
                 params=params or None,
                 json=json,
                 headers=self._headers or None,
-                timeout=self._timeout_s,
+                timeout=self._timeout_s if timeout_s is None else timeout_s,
             )
         except httpx.RequestError as exc:
             raise ForgeApiError(f"{type(exc).__name__}: {exc}") from exc
@@ -200,6 +206,16 @@ class RestForgeClient(ForgeClient):
             f"/sessions/{quote(session_id)}/notifications",
             params=self._instance_params(instance_id),
             json=body,
+        )
+
+    async def stage_notification_attachments(
+        self, session_id: str, attachments: list[dict[str, Any]], *, timeout_s: float
+    ) -> dict[str, Any]:
+        return await self._object(
+            "POST",
+            f"/sessions/{quote(session_id)}/notifications/attachments",
+            json={"attachments": attachments},
+            timeout_s=timeout_s,
         )
 
     async def update_description(

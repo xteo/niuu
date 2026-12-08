@@ -113,6 +113,10 @@ class FakeClient(ForgeClient):
         self._record("submit_notification", (session_id, draft, idempotency_key, instance_id))
         return {"id": "nid-feed", "seq": 12, "session_id": session_id, "source": "agent"}
 
+    async def stage_notification_attachments(self, session_id, attachments, *, timeout_s):
+        self._record("stage_notification_attachments", (session_id, attachments, timeout_s))
+        return {"enabled": True, "attachments": []}
+
     async def update_description(self, session_id, changes):
         self._record("update_description", (session_id, changes))
         stamp = "2026-10-16T12:00:00+00:00"
@@ -554,6 +558,7 @@ class TestFeedNotify:
             "session_id": SELF,
             "source": "agent",
             "state": "committed",
+            "attachments": [],
         }
 
     async def test_explicit_session_and_instance(self) -> None:

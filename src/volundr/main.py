@@ -177,7 +177,7 @@ from volundr.config import Settings
 from volundr.domain.models import SessionStatus
 from volundr.domain.notifications import NotificationSinkInfo
 from volundr.domain.ports import OpenShellCredentialGrantPort
-from volundr.domain.presented_files import PresentedFileQuota
+from volundr.domain.presented_files import PresentedFileQuota, PresentedFileStore
 from volundr.domain.services import (
     ChronicleService,
     ExternalSessionService,
@@ -212,6 +212,7 @@ from volundr.infrastructure.database import database_pool
 from volundr.integration_definitions import load_integration_definition_configs
 from volundr.notification_composition import (
     NotificationDelivery,
+    create_notification_attachment_resolver,
     create_notification_delivery,
     create_notification_image_worker,
     create_push_channel,
@@ -291,6 +292,8 @@ def _create_notification_service(
     integration_repository: PostgresIntegrationRepository,
     session_lookup: SessionLookup,
     guild_instance: GuildInstance | None = None,
+    presented_file_store: PresentedFileStore | None = None,
+    presented_file_quota: PresentedFileQuota | None = None,
 ) -> tuple[NotificationService, NotificationImageWorker] | None:
     """Compose the notification feed, rules, outbox and image worker
     (``notifications.enabled``)."""
@@ -340,6 +343,13 @@ def _create_notification_service(
         guild_instance=guild_instance,
         questions=PostgresQuestionRepository(pool),
         question_host=resolve_host(settings),
+        attachments_enabled=config.attachments.enabled,
+        attachments=create_notification_attachment_resolver(
+            settings,
+            store=presented_file_store,
+            quota=presented_file_quota,
+            session_lookup=session_lookup,
+        ),
     )
     return service, image_worker
 
@@ -1137,6 +1147,18 @@ def create_app(
             # A node whose instance is not recorded yet keeps running: only
             # GET /guild reports it (503), and its items carry null instance fields.
             guild_membership = settings.guild.membership()
+            # Durable presented files (F2): Forge's own copy of every present-file.
+            # Built before notifications, which pin attachments in it (LEX-3057).
+            presented_file_store = None
+            presented_file_quota = None
+            if settings.presented_files.enabled:
+                store_config = dict(settings.presented_files.store)
+                store_cls = import_class(store_config.pop("adapter"))
+                presented_file_store = store_cls(**store_config)
+                app.state.presented_file_store = presented_file_store
+                presented_file_quota = PresentedFileQuota(settings.presented_files.max_total_bytes)
+                app.state.presented_file_quota = presented_file_quota
+
             notification_feed = _create_notification_service(
                 settings,
                 pool,
@@ -1144,6 +1166,8 @@ def create_app(
                 integration_repository=integration_repo,
                 guild_instance=guild_membership.instance if guild_membership else None,
                 session_lookup=repository.get,
+                presented_file_store=presented_file_store,
+                presented_file_quota=presented_file_quota,
             )
             notification_service, notification_image_worker = notification_feed or (None, None)
             app.state.notification_service = notification_service
@@ -1254,17 +1278,6 @@ def create_app(
                 pricing_provider=pricing_provider,
                 execution_credential_service=execution_credential_service,
             )
-
-            # Durable presented files (F2): Forge's own copy of every present-file.
-            presented_file_store = None
-            if settings.presented_files.enabled:
-                store_config = dict(settings.presented_files.store)
-                store_cls = import_class(store_config.pop("adapter"))
-                presented_file_store = store_cls(**store_config)
-                app.state.presented_file_store = presented_file_store
-                app.state.presented_file_quota = PresentedFileQuota(
-                    settings.presented_files.max_total_bytes
-                )
 
             session_service = SessionService(
                 repository,

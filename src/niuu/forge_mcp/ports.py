@@ -73,6 +73,13 @@ class ForgeClient(ABC):
         """``POST /sessions/{id}/notifications``: a feed-only direct submit."""
 
     @abstractmethod
+    async def stage_notification_attachments(
+        self, session_id: str, attachments: list[dict[str, Any]], *, timeout_s: float
+    ) -> dict[str, Any]:
+        """``POST /sessions/{id}/notifications/attachments`` (LEX-3057): Forge checks,
+        copies and pins them; returns ``{enabled, attachments: [...]}``."""
+
+    @abstractmethod
     async def update_description(
         self, session_id: str, changes: dict[str, str | None]
     ) -> dict[str, Any]:

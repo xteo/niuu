@@ -30,12 +30,18 @@ from niuu.domain.models import Principal
 from niuu.domain.notifications import (
     NOTIFICATION_ADMIN_ROLE,
     NOTIFICATION_IMAGE_THUMB_VARIANT,
+    AttachmentKind,
+    AttachmentRole,
+    NotificationAttachmentRef,
+    NotificationDeliveryLevel,
     NotificationImageRef,
     NotificationKind,
     NotificationLink,
+    NotificationSensitivity,
     NotificationSeverity,
     NotificationSource,
     NotificationSpeak,
+    notification_attachment_url,
     notification_id,
     notification_image_url,
     notification_visible_to,
@@ -108,6 +114,74 @@ class NotificationImage(BaseModel):
         }
 
 
+class NotificationAttachmentState(StrEnum):
+    """Whether an attachment's bytes are kept (LEX-3057).
+
+    ``ready``: Forge holds the file and serves it. ``missing``: the producer named a
+    file Forge did not have when it recorded the notification (``error`` says why).
+    Only a legacy ``image``/``links[kind=file]`` mapping or a turn projected from
+    the log can be ``missing``; an explicit ``attachments`` send fails instead.
+    """
+
+    READY = "ready"
+    MISSING = "missing"
+
+
+class NotificationAttachment(BaseModel):
+    """One document a notification carries, as Forge recorded it.
+
+    The bytes live in the durable presented-file store, pinned by ``sha256`` so they
+    outlive the session that presented them. Attachments are kept forever (D2):
+    ``expires_at`` is always null on the wire.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    index: int = Field(ge=0)
+    role: AttachmentRole
+    file_id: str
+    kind: AttachmentKind
+    name: str
+    mime: str
+    size: int = Field(ge=0)
+    sha256: str
+    label: str | None = None
+    alt: str | None = None
+    source_session_id: UUID | None = None
+    state: NotificationAttachmentState = NotificationAttachmentState.READY
+    error: str | None = None
+
+    def wire(self, notification_id: UUID) -> dict[str, Any]:
+        """The feed's attachment object (keys shared with the app, golden fixture)."""
+        return {
+            "index": self.index,
+            "role": self.role.value,
+            "kind": self.kind.value,
+            "name": self.name,
+            "mime": self.mime,
+            "size": self.size,
+            "label": self.label,
+            "alt": self.alt,
+            "content_url": notification_attachment_url(notification_id, self.index),
+            "thumb_url": None,
+            "poster": None,
+            "state": self.state.value,
+            "expires_at": None,
+        }
+
+    def receipt(self) -> dict[str, Any]:
+        """What a sender gets back for this attachment."""
+        return {
+            "index": self.index,
+            "file_id": self.file_id,
+            "kind": self.kind.value,
+            "mime": self.mime,
+            "size": self.size,
+            "sha256": self.sha256,
+            "state": self.state.value,
+        }
+
+
 class Notification(BaseModel):
     """One stored notification: a durable, cursor-ordered feed entry."""
 
@@ -138,6 +212,10 @@ class Notification(BaseModel):
     resolved_at: datetime | None = None
     resolved_by_notification_id: UUID | None = None
     resolution: str | None = None
+    #: The later notification that replaced this one (its ``supersedes`` named our
+    #: correlation id); ``None`` while nothing has.
+    superseded_by: UUID | None = None
+    attachments: list[NotificationAttachment] = Field(default_factory=list)
     #: Computed at read time, never stored: see ``notifications.stale_after_seconds``.
     stale: bool = False
 
@@ -184,6 +262,32 @@ class Notification(BaseModel):
             return None
         return {"kind": kind, "request_id": _metadata_text(self.metadata, "request_id")}
 
+    @property
+    def details(self) -> str | None:
+        return _metadata_text(self.metadata, "details")
+
+    @property
+    def sensitivity(self) -> NotificationSensitivity:
+        value = self.metadata.get("sensitivity")
+        return NotificationSensitivity(value) if value else NotificationSensitivity.NORMAL
+
+    @property
+    def delivery(self) -> NotificationDeliveryLevel:
+        value = self.metadata.get("delivery")
+        return NotificationDeliveryLevel(value) if value else NotificationDeliveryLevel.AUTO
+
+    @property
+    def stream(self) -> str | None:
+        """The grouping key: the one sent, else the session (``None`` without one)."""
+        sent = _metadata_text(self.metadata, "stream")
+        if sent is not None:
+            return sent
+        return str(self.session_id) if self.session_id is not None else None
+
+    @property
+    def supersedes(self) -> str | None:
+        return _metadata_text(self.metadata, "supersedes")
+
     def question_ref(self, host: str) -> str | None:
         """The question this item is or is about (LEX-1932), else ``None``.
 
@@ -203,7 +307,10 @@ class Notification(BaseModel):
 
         This is exactly the ``session_notification`` SSE payload (contract §5).
         """
-        data = self.model_dump(mode="json", exclude={"dedupe_key", "metadata", "image"})
+        data = self.model_dump(
+            mode="json",
+            exclude={"dedupe_key", "metadata", "image", "attachments", "superseded_by"},
+        )
         data["turn_id"] = self.turn_id
         data["resident_id"] = self.resident_id
         data["resident_session_id"] = self.resident_session_id
@@ -217,6 +324,14 @@ class Notification(BaseModel):
         data["image"] = self.image.wire(self.id) if self.image is not None else None
         data["image_state"] = self.image.state.value if self.image is not None else None
         data["image_error"] = self.image.error if self.image is not None else None
+        # Rich notifications (LEX-3057).
+        data["details"] = self.details
+        data["sensitivity"] = self.sensitivity.value
+        data["delivery"] = self.delivery.value
+        data["stream"] = self.stream
+        data["supersedes"] = self.supersedes
+        data["superseded_by"] = str(self.superseded_by) if self.superseded_by else None
+        data["attachments"] = [attachment.wire(self.id) for attachment in self.attachments]
         return data
 
 
@@ -244,6 +359,10 @@ class NotificationCandidate(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     image: NotificationImageRef | None = None
     speak: NotificationSpeak | None = None
+    #: Resolved attachments, recorded with the notification (LEX-3057).
+    attachments: list[NotificationAttachment] = Field(default_factory=list)
+    #: References still to resolve when it is recorded (projection, legacy mapping).
+    attachment_refs: list[NotificationAttachmentRef] = Field(default_factory=list)
 
     @property
     def id(self) -> UUID:
@@ -375,6 +494,24 @@ class NotificationReadStateConflictError(NotificationError):
 
 class NotificationImageError(NotificationError):
     """An attached image could not be copied. The message is the reader-facing reason."""
+
+
+class NotificationImageTooLargeError(NotificationImageError):
+    """The fetched bytes passed the size bound the caller set."""
+
+
+class NotificationAttachmentError(NotificationError):
+    """An attachment was refused at send time (LEX-3057); nothing was recorded.
+
+    ``status`` is the HTTP status a route answers with and ``code`` a stable
+    machine-readable reason (``attachment_too_large``, ``storage_full``, …). The
+    message names the attachment and the remedy.
+    """
+
+    def __init__(self, message: str, *, status: int, code: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
 
 
 class NotificationStoreUnavailableError(NotificationError):

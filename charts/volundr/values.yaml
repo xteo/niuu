@@ -538,6 +538,7 @@ sleipnir:
 #       max_attempts: 8
 #       default_rate_limit: {max_count: 60, window_seconds: 3600}
 #     images: {allow_private_networks: false, thumbnail_max_side: 320}
+#     attachments: {enabled: true, fetch_timeout_seconds: 60}  # needs presented_files.enabled
 #     sinks:
 #       - name: ops-webhook
 #         label: Ops webhook

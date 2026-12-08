@@ -1,10 +1,18 @@
 """Shared authoring guidance for session and feed notification tools and skills."""
 
-from niuu.domain.notifications import MAX_IMAGE_BYTES, NOTIFICATION_IMAGE_MIME_TYPES
+from niuu.domain.notifications import (
+    MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS,
+    MAX_DETAILS_BYTES,
+    MAX_IMAGE_BYTES,
+    MAX_NOTIFICATION_ATTACHMENT_BYTES,
+    NOTIFICATION_IMAGE_MIME_TYPES,
+)
 from niuu.question_standard import QUESTION_STANDARD
 
 __all__ = [
     "COMPACT_NOTIFICATION_GUIDANCE",
+    "NOTIFICATION_ATTACHMENT_GUIDANCE",
     "NOTIFICATION_IMAGE_GUIDANCE",
     "NOTIFICATION_TRIGGER_GUIDANCE",
     "QUESTION_GUIDANCE",
@@ -95,3 +103,30 @@ for an image already online, and add `alt`: a short description of what it shows
 One image per notification ({_IMAGE_TYPE_NAMES}, at most \
 {MAX_IMAGE_BYTES // _BYTES_PER_MB} MB). Forge keeps its own copy, so the file may \
 change or go away afterwards."""
+
+
+NOTIFICATION_ATTACHMENT_GUIDANCE = f"""\
+Documents (the document is the notification): when the outcome IS a file (a report, \
+a digest, a PDF, a Markdown note, an HTML page, an image), present it with present-file \
+and attach it, so one tap on the phone opens it. Fields, all optional:
+- `attachments`: up to {MAX_ATTACHMENTS} files, each `{{"file_id": "<id from present-file>"}}` \
+or `{{"url": "https://..."}}` (Forge copies it now), with optional `role` \
+(primary|supporting), `label` and `alt`. Exactly one is primary (the first unless you mark \
+one): the tap opens it. At most {MAX_ATTACHMENT_BYTES // _BYTES_PER_MB} MB per file and \
+{MAX_NOTIFICATION_ATTACHMENT_BYTES // _BYTES_PER_MB} MB in all; a larger file fails the \
+call (export a smaller PDF, or split). Example: `attachments: [{{"file_id": "pf_…", \
+"label": "Q3 analysis"}}]`.
+- `details`: longer Markdown (at most {MAX_DETAILS_BYTES // 1024} KiB) shown when the \
+notification is opened, never on the lock screen. Example: `details: "## What changed\\n- …"`.
+- `sensitivity`: `private` only when the content itself is sensitive (health, money, \
+personal); the lock screen then says only "New document from <agent>". Default normal. \
+Example: `sensitivity: "private"`.
+- `delivery`: auto (default, chosen from kind), alert, passive (lands quietly: routine \
+reports, digests) or silent (feed only). Example: `delivery: "passive"`.
+- `stream`: a grouping key ([a-z0-9-], up to 40) that stacks related notifications \
+(default: this session). Example: `stream: "digest"`.
+- `supersedes`: the correlation_id of an earlier notification this one replaces (the \
+14:00 digest replaces the 08:00 one). Example: `correlation_id: "digest-2026-12-08-pm", \
+supersedes: "digest-2026-12-08-am"`.
+Files you attach are kept for as long as the notification exists, even after this \
+session is deleted."""

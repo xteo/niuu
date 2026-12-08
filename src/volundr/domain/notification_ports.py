@@ -117,6 +117,18 @@ class NotificationRepository(ABC):
         """
 
     @abstractmethod
+    async def supersede(
+        self,
+        owner_id: str,
+        correlation_id: str,
+        *,
+        before_seq: int,
+        superseded_by: UUID,
+    ) -> list[Notification]:
+        """Mark the owner's earlier notifications of ``correlation_id`` superseded by
+        ``superseded_by`` (LEX-3057); return the rows changed, in feed order."""
+
+    @abstractmethod
     async def latest_milestone_seqs(self, session_ids: list[UUID]) -> dict[UUID, int]:
         """The seq of each session's newest milestone (sessions without one are absent)."""
 
@@ -321,6 +333,19 @@ class NotificationImageProcessor(ABC):
     @abstractmethod
     def process(self, fetched: FetchedImage) -> ProcessedNotificationImage:
         """Return the image to store."""
+
+
+class NotificationAttachmentUrlFetcher(ABC):
+    """Copies an https attachment once, at send time (LEX-3057).
+
+    Raises :class:`volundr.domain.notifications.NotificationImageError` with a
+    reader-facing reason when the URL is refused, unreachable or larger than
+    ``max_bytes``.
+    """
+
+    @abstractmethod
+    async def fetch_document(self, url: str, *, max_bytes: int) -> FetchedImage:
+        """The bytes behind ``url`` and the type its server declared."""
 
 
 class NotificationImageScheduler(ABC):

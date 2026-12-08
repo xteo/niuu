@@ -36,6 +36,9 @@ from niuu.domain.notifications import (
     MAX_ASK_OPTION_LABEL_CHARS,
     MAX_ASK_OPTIONS,
     MAX_ASK_TEXT_CHARS,
+    MAX_ATTACHMENT_ALT_CHARS,
+    MAX_ATTACHMENT_LABEL_CHARS,
+    MAX_ATTACHMENTS,
     MAX_BODY_CHARS,
     MAX_CORRELATION_ID_CHARS,
     MAX_IMAGE_ALT_CHARS,
@@ -48,9 +51,13 @@ from niuu.domain.notifications import (
     MAX_TITLE_CHARS,
     PRESENTED_FILE_ID_PATTERN,
     QUESTION_REF_PATTERN,
+    STREAM_PATTERN,
+    AttachmentRole,
+    NotificationDeliveryLevel,
     NotificationDraft,
     NotificationKind,
     NotificationLinkKind,
+    NotificationSensitivity,
     NotificationSeverity,
     NotificationSource,
     QuestionAction,
@@ -69,6 +76,7 @@ from niuu.domain.session_icon import (
 )
 from niuu.forge_mcp.guidance import (
     COMPACT_NOTIFICATION_GUIDANCE,
+    NOTIFICATION_ATTACHMENT_GUIDANCE,
     NOTIFICATION_IMAGE_GUIDANCE,
     NOTIFICATION_TRIGGER_GUIDANCE,
     QUESTION_GUIDANCE,
@@ -487,6 +495,82 @@ _NOTIFY_SCHEMA = _object(
                 "records the intent; the user's phone decides whether and when to speak it."
             ),
         },
+        "attachments": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_ATTACHMENTS,
+            "description": (
+                "Documents the notification carries (the document is the notification): "
+                "files you presented with present-file, or https URLs Forge copies now. "
+                "Exactly one is primary, the tap target: the one you mark, else the first."
+            ),
+            "items": _object(
+                {
+                    "file_id": {
+                        "type": "string",
+                        "pattern": PRESENTED_FILE_ID_PATTERN,
+                        "description": "The file_id present-file returned.",
+                    },
+                    "url": {
+                        "type": "string",
+                        "pattern": "^https://",
+                        "maxLength": MAX_LINK_URL_CHARS,
+                        "description": "An https:// URL of a file already online.",
+                    },
+                    "role": {
+                        "type": "string",
+                        "enum": [role.value for role in AttachmentRole],
+                        "description": "primary (opened on tap) or supporting.",
+                    },
+                    "label": {
+                        "type": "string",
+                        "maxLength": MAX_ATTACHMENT_LABEL_CHARS,
+                        "description": "Short name shown on the chip, e.g. 'Digest 14:00'.",
+                    },
+                    "alt": {
+                        "type": "string",
+                        "maxLength": MAX_ATTACHMENT_ALT_CHARS,
+                        "description": "What the file shows, for an image.",
+                    },
+                }
+            ),
+        },
+        "details": {
+            "type": "string",
+            "description": (
+                "Longer Markdown (at most 32 KiB) shown when the notification is opened; "
+                "never on the lock screen."
+            ),
+        },
+        "sensitivity": {
+            "type": "string",
+            "enum": [value.value for value in NotificationSensitivity],
+            "description": (
+                "normal (default) or private: only when the content itself is sensitive; "
+                "the lock screen then hides the title."
+            ),
+        },
+        "delivery": {
+            "type": "string",
+            "enum": [value.value for value in NotificationDeliveryLevel],
+            "description": (
+                "auto (default, from kind), alert, passive (quiet: routine reports, "
+                "digests) or silent (feed only)."
+            ),
+        },
+        "stream": {
+            "type": "string",
+            "pattern": STREAM_PATTERN,
+            "description": "Grouping key, e.g. 'digest'; this session when omitted.",
+        },
+        "supersedes": {
+            "type": "string",
+            "maxLength": MAX_CORRELATION_ID_CHARS,
+            "description": (
+                "The correlation_id of an earlier notification this one replaces "
+                "(the newer digest replaces the older)."
+            ),
+        },
         "question": {
             "type": "boolean",
             "description": (
@@ -540,13 +624,15 @@ Notify the user about THIS session. The notification appears inline in the \
 conversation, in the Forge Notifications feed across every session and host, and \
 may reach the user's phone or chat through their delivery rules.
 
-Link artifacts (PR URLs, files you presented with present-file via kind=file and \
-file_id, other sessions) in `links`. Attach an image with `image: {file_id}` from \
-present-file, or `image: {url}`, and add `alt` text.
+Link artifacts (PR URLs, other sessions) in `links`. Attach documents (a report, \
+digest, PDF, Markdown, HTML page, image) with `attachments` (see below); a single \
+picture may still go in `image: {file_id}` or `image: {url}` with `alt` text.
 
-Returns {notification_id, turn_id, session_seq, state}. state=committed means \
-Forge recorded it; state=pending means it is saved in this session's durable log \
-and will reach Forge automatically when Forge is reachable — do not resend it."""
+Returns {notification_id, turn_id, session_seq, state, attachments}. state=committed \
+means Forge recorded it; state=pending means it is saved in this session's durable \
+log and will reach Forge automatically when Forge is reachable — do not resend it. \
+attachments lists each attached file as Forge keeps it: {index, file_id, kind, mime, \
+size, sha256, state}."""
 _NOTIFY_DESCRIPTION += (
     "\n\n"
     + NOTIFICATION_TRIGGER_GUIDANCE
@@ -556,6 +642,8 @@ _NOTIFY_DESCRIPTION += (
     + QUESTION_GUIDANCE
     + "\n\n"
     + COMPACT_NOTIFICATION_GUIDANCE
+    + "\n\n"
+    + NOTIFICATION_ATTACHMENT_GUIDANCE
     + "\n\n"
     + NOTIFICATION_IMAGE_GUIDANCE
 )
@@ -602,11 +690,11 @@ Record a notification in the Forge Notifications feed for a session you own \
 is not added to the session's transcript. It appears in the feed across every \
 host and may reach the owner's phone or chat through their delivery rules.
 
-Link artifacts in `links`. Attach an image with `image: {file_id}` from \
-present-file, or `image: {url}`, and add `alt` text.
+Link artifacts in `links`. Attach documents with `attachments` (see below); a single \
+picture may still go in `image: {file_id}` or `image: {url}` with `alt` text.
 
 idempotency_key is required: retrying with the same key returns the notification \
-already recorded. Returns {notification_id, seq, session_id, state}."""
+already recorded. Returns {notification_id, seq, session_id, state, attachments}."""
 _FEED_NOTIFY_DESCRIPTION += (
     "\n\n"
     + NOTIFICATION_TRIGGER_GUIDANCE
@@ -616,6 +704,8 @@ _FEED_NOTIFY_DESCRIPTION += (
     + QUESTION_GUIDANCE
     + "\n\n"
     + COMPACT_NOTIFICATION_GUIDANCE
+    + "\n\n"
+    + NOTIFICATION_ATTACHMENT_GUIDANCE
     + "\n\n"
     + NOTIFICATION_IMAGE_GUIDANCE
 )
@@ -1235,6 +1325,7 @@ class ForgeMcpToolbox:
                     "session_id": recorded.get("session_id"),
                     "source": recorded.get("source"),
                     "state": "committed",
+                    "attachments": recorded.get("attachment_receipts") or [],
                 },
                 linted,
             )

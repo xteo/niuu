@@ -16,6 +16,7 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -25,6 +26,7 @@ from niuu.domain.notifications import (
     AGENT_KINDS,
     MAX_BODY_CHARS,
     MAX_TITLE_CHARS,
+    NotificationAttachmentRef,
     NotificationDraft,
     NotificationKind,
     NotificationSeverity,
@@ -55,6 +57,8 @@ from volundr.domain.notifications import (
     RESIDENT_ID_KEY,
     RESIDENT_SESSION_ID_KEY,
     Notification,
+    NotificationAttachment,
+    NotificationAttachmentError,
     NotificationCandidate,
     NotificationDelivery,
     NotificationFeed,
@@ -84,6 +88,11 @@ from volundr.domain.questions import (
     QuestionClosedError,
     QuestionRecord,
     QuestionState,
+)
+from volundr.domain.services.notification_attachments import (
+    CODE_UNAVAILABLE,
+    NotificationAttachmentResolver,
+    legacy_attachment_refs,
 )
 from volundr.domain.services.notification_images import notification_event
 from volundr.domain.session_read_state import is_final_output
@@ -243,6 +252,8 @@ class NotificationService(NotificationRecorder):
         guild_instance: GuildInstance | None = None,
         questions: QuestionRepository | None = None,
         question_host: str = "",
+        attachments_enabled: bool = True,
+        attachments: NotificationAttachmentResolver | None = None,
     ) -> None:
         if attention_retire_page_size < 1:
             raise ValueError("attention_retire_page_size must be positive")
@@ -274,6 +285,11 @@ class NotificationService(NotificationRecorder):
                 "projects.instance_id) to name questions question:<host>:<id>"
             )
         self._question_host = question_host
+        # LEX-3057. Off: the rich fields are accepted and ignored (an operator's
+        # decision). On without a resolver (no presented-file store): a send with
+        # attachments is refused with the remedy; old-shape sends are unchanged.
+        self._attachments_enabled = attachments_enabled
+        self._attachments = attachments if attachments_enabled else None
         longest = question_ref(question_host, UUID(int=0))
         if questions is not None and len(longest.encode("utf-8")) > APNS_MAX_COLLAPSE_ID_BYTES:
             raise ValueError(
@@ -568,14 +584,23 @@ class NotificationService(NotificationRecorder):
             else f"{source.value}:{principal.user_id}"
         )
         context = self._context(session)
+        dedupe_key = submit_dedupe_key(session.id, submitter, idempotency_key)
+        existing = await self._repository.get(notification_id(dedupe_key))
+        if existing is not None:
+            return existing, False
+        staged: list[NotificationAttachment] = []
+        if self._attachments_enabled and draft.attachments:
+            staged = await self.stage_attachments(session, draft.attachments)
         candidate = self._candidate(
             context,
-            dedupe_key=submit_dedupe_key(session.id, submitter, idempotency_key),
+            dedupe_key=dedupe_key,
             draft=draft,
             source=source,
             session_seq=None,
             metadata={"submitted_by": principal.user_id},
         )
+        if staged:
+            candidate = candidate.model_copy(update={"attachments": staged, "attachment_refs": []})
         created = await self._record([candidate])
         if created:
             return created[0], True
@@ -583,6 +608,61 @@ class NotificationService(NotificationRecorder):
         if existing is None:
             raise RuntimeError(f"Deduplicated notification {candidate.id} is not readable")
         return existing, False
+
+    @property
+    def attachments_enabled(self) -> bool:
+        return self._attachments_enabled
+
+    async def stage_attachments(
+        self, session: Session, refs: list[NotificationAttachmentRef]
+    ) -> list[NotificationAttachment]:
+        """Check, copy and pin a draft's attachments at send time (LEX-3057).
+
+        Raises :class:`NotificationAttachmentError` (with its HTTP status and code)
+        and keeps nothing new when any attachment is refused.
+        """
+        if not refs:
+            return []
+        if self._attachments is None:
+            raise NotificationAttachmentError(
+                "this Forge keeps no attachments: notification attachments need the "
+                "durable presented-file store (presented_files.enabled with "
+                "presented_files.max_total_bytes); send the notification without them",
+                status=503,
+                code=CODE_UNAVAILABLE,
+            )
+        return await self._attachments.stage(session.id, list(refs))
+
+    async def attachment_content(
+        self, principal: Principal, notification_id: UUID, index: int
+    ) -> tuple[NotificationAttachment, Path]:
+        """One attachment and where its bytes are, for whoever may read the item."""
+        notification = await self._repository.get(notification_id)
+        scope = NotificationScope.for_principal(principal)
+        if notification is None or not scope.allows(notification.owner_id, notification.tenant_id):
+            raise NotificationNotFoundError(f"Notification not found: {notification_id}")
+        attachment = next((a for a in notification.attachments if a.index == index), None)
+        if attachment is None:
+            raise NotificationNotFoundError(
+                f"Notification {notification_id} has no attachment {index}"
+            )
+        if self._attachments is None or not attachment.sha256:
+            raise NotificationNotFoundError(
+                f"The bytes of attachment {index} of {notification_id} are not kept here"
+            )
+        path = await self._attachments.pinned_path(attachment)
+        if path is None:
+            logger.error(
+                "attachment %d of notification %s (sha256 %s) is recorded but its bytes "
+                "are gone from the presented-file store",
+                index,
+                notification_id,
+                attachment.sha256,
+            )
+            raise NotificationNotFoundError(
+                f"The bytes of attachment {index} of {notification_id} are no longer on this Forge"
+            )
+        return attachment, path
 
     def burst_candidate(
         self,
@@ -622,8 +702,8 @@ class NotificationService(NotificationRecorder):
             model=session.effective_model or None,
         )
 
-    @staticmethod
     def _candidate(
+        self,
         context: _SessionContext,
         *,
         dedupe_key: str,
@@ -632,6 +712,11 @@ class NotificationService(NotificationRecorder):
         session_seq: int | None,
         metadata: dict,
     ) -> NotificationCandidate:
+        refs: list = []
+        if not self._attachments_enabled:
+            draft = draft.without_rich_fields()
+        elif self._attachments is not None:
+            refs = list(draft.attachments or []) or legacy_attachment_refs(draft)
         return NotificationCandidate(
             dedupe_key=dedupe_key,
             session_id=context.session_id,
@@ -654,14 +739,26 @@ class NotificationService(NotificationRecorder):
                 **context.anchor,
                 **draft.question_metadata(),
                 **draft.resolution_metadata(),
+                **draft.rich_metadata(),
             },
             image=draft.image,
             speak=draft.speak,
+            attachment_refs=refs,
         )
+
+    async def _resolve_refs(self, candidate: NotificationCandidate) -> NotificationCandidate:
+        """Resolve the references a candidate still carries (missing ones reported)."""
+        if not candidate.attachment_refs or self._attachments is None:
+            return candidate
+        resolved = await self._attachments.resolve_recorded(
+            candidate.session_id, candidate.attachment_refs
+        )
+        return candidate.model_copy(update={"attachments": resolved, "attachment_refs": []})
 
     async def _record(self, candidates: list[NotificationCandidate]) -> list[Notification]:
         if not candidates:
             return []
+        candidates = [await self._resolve_refs(candidate) for candidate in candidates]
         created = await self._repository.project(candidates)
         images_pending = False
         for notification in created:
@@ -678,7 +775,27 @@ class NotificationService(NotificationRecorder):
             self._image_scheduler.wake()
         for notification in created:
             await self._apply_resolutions(notification)
+            await self._apply_supersedes(notification)
         return created
+
+    async def _apply_supersedes(self, notification: Notification) -> None:
+        """Mark the earlier notifications this one replaces (``supersedes``, LEX-3057).
+
+        Every earlier notification of the same owner whose ``correlation_id`` is the
+        ``supersedes`` value gets ``superseded_by`` = this one, and is sent again on
+        the live stream so clients grey it out in place.
+        """
+        ref = notification.supersedes
+        if not ref:
+            return
+        replaced = await self._repository.supersede(
+            notification.owner_id,
+            ref,
+            before_seq=notification.seq,
+            superseded_by=notification.id,
+        )
+        for row in replaced:
+            await self._broadcast(row)
 
     async def _apply_resolutions(self, notification: Notification) -> None:
         """Resolve what a new notification closes (LEX-1442).

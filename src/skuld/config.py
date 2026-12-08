@@ -875,6 +875,15 @@ class ForgeMcpConfig(BaseModel):
     forge_request_timeout_s: float = Field(
         default=20.0, gt=0, description="Timeout for one Forge REST call made by a tool."
     )
+    attachments_timeout_s: float = Field(
+        default=120.0,
+        gt=0,
+        description=(
+            "Timeout for notify's attachment check (LEX-3057): Forge may copy up to "
+            "100 MiB of url attachments and pin every file before it answers. It "
+            "must exceed Forge's notifications.attachments.fetch_timeout_seconds."
+        ),
+    )
     broker_request_timeout_s: float = Field(
         default=60.0,
         gt=0,

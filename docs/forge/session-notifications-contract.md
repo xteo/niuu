@@ -486,3 +486,84 @@ that repeats the rules above.
 `GET /sessions/{id}/notifications`, the submit response, and the
 `session_notification` live event (§5); `null` when the notification has none. The
 MCP `list_notifications` summary includes it when set.
+
+## 14. Documents: attachments and the rich fields (shared, LEX-3057)
+
+The document is the notification: an agent attaches the file it made and one tap opens
+it. Every field below is optional, so every older call stays valid. The MCP `notify`
+tool (transcript and feed modes) and `POST /sessions/{id}/notifications` accept them.
+The fixture shared with the app is `tests/fixtures/notify-attachments-golden.json`.
+
+**Input.**
+
+| Field | Rule |
+|---|---|
+| `attachments` | 1-6 items, each `{"file_id": "pf_…"}` (a file **this session** presented) **or** `{"url": "https://…"}` (no credentials), plus optional `role` (`primary`/`supporting`), `label` (≤200) and `alt` (≤300). Exactly one is primary: the one marked, else the first; two marked is an error. Extra keys (a host `path`) are refused. |
+| `details` | Markdown, ≤32 KiB UTF-8. Shown in the app and the expanded notification; never sent to APNs. |
+| `sensitivity` | `normal` (default) or `private`: the agent marks content sensitive; the lock screen then shows only "New document from <agent>" (S3/S7). |
+| `delivery` | `auto` (default), `alert`, `passive` or `silent`. Stored and served; the push side acts on it (S3). |
+| `stream` | `[a-z0-9-]{1,40}`, a grouping key. Served as the session id when omitted. |
+| `supersedes` | A `correlation_id`. Every earlier notification of the same owner with that correlation id gets `superseded_by` = this one (and is re-sent on the live stream). |
+
+**Limits, checked when the notification is sent.** One file ≤50 MiB, all files ≤100
+MiB. A refusal fails the whole send and nothing is kept: `404 attachment_not_found`
+(a `file_id` this session never presented, or one Forge holds no durable copy of),
+`413 attachment_too_large` / `attachments_too_large`, `422 attachment_url_refused`
+(the URL could not be copied; the reason is in the message), `503
+attachments_unavailable` (this Forge has no presented-file store), `507 storage_full`
+(the presented-file store's `presented_files.max_total_bytes` is reached). HTTP answers
+carry `detail: {code, message}`; the MCP tool returns the message as its error.
+
+**Kind.** Detected from the bytes, never the name: `image` (png/jpeg/gif/webp/heic),
+`pdf`, `html`, `markdown` (text named `.md`), `text`, `media` (mp4/m4a/mov/mp3),
+`office` (docx/xlsx/pptx/key/pages/numbers), `other`. A `report.pdf` whose bytes are
+HTML is `html` and is served as `text/html` under `Content-Security-Policy: sandbox`.
+
+**Storage.** The bytes live in Forge's durable presented-file store (§F2), the same
+store `present-file` writes. A `url` is fetched once at send time (https on every hop;
+public hosts unless `notifications.attachments.allow_private_networks`) and stored as a
+new presented file of the session. Each attached file is **pinned**: a hard link at
+`{store}/_pinned/{sha256}`, so deleting the session removes only its own copy and the
+attachment stays. Attachments are kept forever (no expiry, no sweeper); identical
+bytes are kept once; the quota counts pinned bytes too. Rows live in
+`forge_notification_attachments` (migration `000099`, which also adds
+`forge_notifications.superseded_by_notification_id`).
+
+**Transcript notify.** The broker first makes sure Forge holds a durable copy of each
+`file_id` (uploading it now if the present-file upload has not landed), then calls
+`POST /sessions/{id}/notifications/attachments` (`forge:notify`, own session only).
+Forge checks, copies and pins, and answers `{enabled, attachments: [{index, file_id,
+role, kind, name, mime, size, sha256, label, alt, state}]}`. The turn then names only
+`file_id`s. With `enabled: false` the broker sends without them and says so in
+`attachments_warning`.
+
+**Legacy mapping (new rows).** A notification without `attachments` whose `image` is a
+`file_id` gets it as its primary attachment, and every `links[kind=file]` with a
+present-file id as a supporting one. `image` and `links` are served exactly as before.
+A legacy file Forge does not hold is recorded `state: missing` (and logged), never
+dropped; old rows are backfilled later (S9).
+
+**Returned.** MCP `notify`: `{notification_id, …, state, attachments: [{index, file_id,
+kind, mime, size, sha256, state}]}`. The submit response is the item plus
+`attachment_receipts` in that shape.
+
+**Read.** Every item (feed, session list, submit, live event) carries `details`,
+`sensitivity`, `delivery`, `stream`, `supersedes`, `superseded_by` and
+`attachments: [{index, role, kind, name, mime, size, label, alt, content_url,
+thumb_url, poster, state, expires_at}]`. `thumb_url` and `poster` are null until
+thumbnails exist (S6); `expires_at` is always null. `state` is `ready` or `missing`.
+
+**Route.** `GET /api/v1/forge/notifications/{id}/attachments/{i}` serves the pinned
+bytes with the detected type (`; charset=utf-8` for text), `X-Content-Type-Options:
+nosniff`, `Content-Security-Policy: sandbox` (not for PDF), `Cache-Control: private,
+max-age=86400, immutable`, `ETag: "<sha256>"` and range requests. It works after the
+session is deleted and without its broker, for exactly those who may read the item;
+404 otherwise. `…/attachments/{i}/thumb` answers 404 until S6. Through the Guild
+facade every `content_url` carries `instance_id=<owning node>` and the facade proxies
+the bytes with the node's safety headers (whole files: range requests go to the node
+directly).
+
+**Flag.** `notifications.attachments.enabled` (default `true`). Off: the fields above
+are accepted and ignored; items carry `attachments: []`, `details: null`, the default
+`sensitivity`/`delivery`, the session as `stream`, and nothing is pinned. On without
+`presented_files.enabled`: sends with `attachments` are refused (503) with that remedy.

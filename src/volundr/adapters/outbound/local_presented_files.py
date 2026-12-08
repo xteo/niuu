@@ -3,6 +3,11 @@
 Layout: ``{root}/{session_id}/{file_id}/content`` plus ``meta.json`` beside it. The
 content is written to a temporary file and renamed into place, so a reader never sees
 a partial file. Directories are private to the Forge user.
+
+Pinned files (LEX-3057): a notification attachment holds its file in
+``{root}/_pinned/{sha256}``, a hard link to the session's copy. The bytes are stored
+once, and deleting the session removes only its own name for them, so the pinned
+copy stays (D2: kept forever).
 """
 
 from __future__ import annotations
@@ -11,6 +16,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 from datetime import UTC, datetime
@@ -27,6 +33,8 @@ from volundr.domain.presented_files import (
 _DIR_MODE = 0o700
 _CONTENT = "content"
 _META = "meta.json"
+_PINNED = "_pinned"
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class LocalPresentedFileStore(PresentedFileStore):
@@ -54,18 +62,66 @@ class LocalPresentedFileStore(PresentedFileStore):
     async def total_bytes(self) -> int:
         return await asyncio.to_thread(self._total_bytes)
 
+    async def pin(self, session_id: UUID, file_id: str) -> PresentedFile:
+        return await asyncio.to_thread(self._pin, session_id, file_id)
+
+    async def get_pinned(self, sha256: str) -> Path | None:
+        return await asyncio.to_thread(self._get_pinned, sha256)
+
+    def _pinned_path(self, sha256: str) -> Path:
+        if not _SHA256.fullmatch(sha256):
+            raise ValueError("invalid sha256")
+        return self._root / _PINNED / sha256
+
+    def _pin(self, session_id: UUID, file_id: str) -> PresentedFile:
+        stored = self._get(session_id, file_id)
+        if stored is None:
+            raise LookupError(f"presented file {file_id} is not stored for session {session_id}")
+        record, content = stored
+        target = self._pinned_path(record.sha256)
+        if self._get_pinned(record.sha256) is not None:
+            return record
+        target.parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
+        try:
+            os.link(content, target)
+        except FileExistsError:
+            pass  # a concurrent pin of the same bytes won; same digest, same content
+        return record
+
+    def _get_pinned(self, sha256: str) -> Path | None:
+        try:
+            path = self._pinned_path(sha256)
+        except ValueError:
+            return None
+        if path.is_symlink() or not path.is_file():
+            return None
+        return path
+
     def _total_bytes(self) -> int:
-        """Sum of stored content files (``{root}/{session}/{file}/content``)."""
+        """Sum of stored bytes: session copies and pinned copies, each inode once."""
         if not self._root.is_dir():
             return 0
+        seen: set[tuple[int, int]] = set()
         total = 0
-        for content in self._root.glob(f"*/*/{_CONTENT}"):
-            if content.is_symlink() or not is_presented_file_id(content.parent.name):
+        paths = [
+            content
+            for content in self._root.glob(f"*/*/{_CONTENT}")
+            if is_presented_file_id(content.parent.name)
+        ]
+        paths.extend(
+            pinned for pinned in (self._root / _PINNED).glob("*") if _SHA256.fullmatch(pinned.name)
+        )
+        for path in paths:
+            if path.is_symlink():
                 continue
             try:
-                total += content.stat().st_size
+                stat = path.stat()
             except OSError:
                 continue  # removed by a concurrent session delete
+            if (stat.st_dev, stat.st_ino) in seen:
+                continue
+            seen.add((stat.st_dev, stat.st_ino))
+            total += stat.st_size
         return total
 
     def _delete_session(self, session_id: UUID) -> int:

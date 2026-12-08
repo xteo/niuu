@@ -1457,6 +1457,42 @@ class NotificationImagesConfig(BaseModel):
         return self
 
 
+class NotificationAttachmentsConfig(BaseModel):
+    """Documents attached to notifications (``attachments`` on notify / submit, LEX-3057).
+
+    Forge keeps every attached file in the durable presented-file store, pinned so it
+    outlives its session, and serves it at ``/notifications/{id}/attachments/{i}``.
+    Needs ``presented_files.enabled``: without the store a send that carries
+    attachments is refused with that remedy (old-shape sends are unaffected).
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description=(
+            "Accept attachments, details, sensitivity, delivery, stream and supersedes. "
+            "Off: those fields are accepted and ignored, and the feed carries none of them."
+        ),
+    )
+    fetch_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description=(
+            "Upper bound for copying one url attachment at send time (bounded by a "
+            "50 MiB file over the slowest link expected); a timeout fails the send."
+        ),
+    )
+    max_redirects: int = Field(
+        default=3, ge=0, description="Redirects followed for a url attachment (each checked)."
+    )
+    allow_private_networks: bool = Field(
+        default=False,
+        description=(
+            "Let url attachments resolve to private, loopback, link-local or shared "
+            "addresses. Off: only public https hosts are fetched."
+        ),
+    )
+
+
 class PresentedFilesConfig(BaseModel):
     """Durable presented files (control-plane F2).
 
@@ -1575,6 +1611,9 @@ class NotificationsConfig(BaseModel):
     )
     dispatcher: NotificationDispatcherConfig = Field(default_factory=NotificationDispatcherConfig)
     images: NotificationImagesConfig = Field(default_factory=NotificationImagesConfig)
+    attachments: NotificationAttachmentsConfig = Field(
+        default_factory=NotificationAttachmentsConfig
+    )
     sinks: list[dict[str, Any]] = Field(
         default_factory=list,
         description=(

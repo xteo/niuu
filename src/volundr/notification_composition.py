@@ -36,6 +36,8 @@ from volundr.domain.notification_ports import (
     NotificationRepository,
 )
 from volundr.domain.ports import DeviceTokenRepository, EventBroadcaster, NotificationChannel
+from volundr.domain.presented_files import PresentedFileQuota, PresentedFileStore
+from volundr.domain.services.notification_attachments import NotificationAttachmentResolver
 from volundr.domain.services.notification_dispatcher import (
     DispatcherSettings,
     NotificationDispatcher,
@@ -199,4 +201,40 @@ def create_notification_image_worker(
         image_worker_settings(config),
         broadcaster=broadcaster,
         guild_instance=guild_instance,
+    )
+
+
+def create_notification_attachment_resolver(
+    settings: Settings,
+    *,
+    store: PresentedFileStore | None,
+    quota: PresentedFileQuota | None,
+    session_lookup: SessionLookup,
+) -> NotificationAttachmentResolver | None:
+    """The attachment resolver (``notifications.attachments``, LEX-3057).
+
+    ``None`` when attachments are off, or when there is no durable presented-file
+    store to keep them in (``presented_files.enabled=false``); a send that carries
+    attachments is then refused with that remedy.
+    """
+    config = settings.notifications.attachments
+    if not config.enabled:
+        logger.info("Notification attachments disabled (notifications.attachments.enabled=false)")
+        return None
+    if store is None or quota is None:
+        logger.warning(
+            "Notification attachments are on but presented_files.enabled=false: sends "
+            "that carry attachments will be refused until the presented-file store is on"
+        )
+        return None
+    return NotificationAttachmentResolver(
+        store,
+        quota,
+        HttpNotificationImageFetcher(
+            session_lookup=session_lookup,
+            gateway_url=settings.openshell_internal_gateway_url,
+            timeout_seconds=config.fetch_timeout_seconds,
+            max_redirects=config.max_redirects,
+            allow_private_networks=config.allow_private_networks,
+        ),
     )

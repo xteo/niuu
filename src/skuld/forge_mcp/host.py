@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING, Any
 
 from niuu.build_identity import build_identity
 from niuu.domain.artifact_reports import ArtifactReport, build_report_turn
-from niuu.domain.notifications import NotificationDraft, build_notification_turn
+from niuu.domain.notifications import (
+    NotificationAttachmentRef,
+    NotificationDraft,
+    build_notification_turn,
+)
 from niuu.domain.presented_files import PRESENTED_FILE_ID_PATTERN
 from niuu.domain.services.forge_session_token import SESSION_ID_CLAIM
 from niuu.domain.session_icon import ICON_MAX_INPUT_BYTES
@@ -22,6 +26,13 @@ from niuu.forge_mcp.models import ForgeApiError
 from niuu.forge_mcp.ports import ForgeClient, ForgeMcpHost
 from skuld.conversation_models import ConversationTurn, turn_record
 from skuld.path_security import UnsafePathError, resolve_contained_path
+from skuld.presented_durable import (
+    PresentedFileQuotaRefusedError,
+    durable_record,
+    is_refused,
+    pending_record,
+    upload_presented_file,
+)
 
 if TYPE_CHECKING:
     from skuld.broker import Broker
@@ -31,6 +42,12 @@ NOTIFICATION_TURN_PREFIX = "nt_"
 REPORT_TURN_PREFIX = "ar_"
 STATE_COMMITTED = "committed"
 STATE_PENDING = "pending"
+#: What the sender gets back per attachment (LEX-3057).
+_RECEIPT_KEYS = ("index", "file_id", "kind", "mime", "size", "sha256", "state")
+ATTACHMENTS_OFF_WARNING = (
+    "attachments were not kept: this Forge has them turned off "
+    "(notifications.attachments.enabled=false); the notification was sent without them"
+)
 
 # Transport adapter module → engine name reported to the model.
 _ENGINE_BY_MODULE = {
@@ -143,6 +160,7 @@ class BrokerForgeMcpHost(ForgeMcpHost):
                 "event_log_enabled=false), so a notification could never reach Forge",
                 status=503,
             )
+        draft, receipts, warning = await self._stage_attachments(draft)
         turn_id = new_notification_turn_id()
         created_at = datetime.now(UTC).isoformat()
         turn = ConversationTurn(
@@ -169,12 +187,91 @@ class BrokerForgeMcpHost(ForgeMcpHost):
                 status=409,
             )
         notification = turn.parts[0]["input"]
-        return {
+        result: dict[str, Any] = {
             "notification_id": notification["notification_id"],
             "turn_id": turn_id,
             "session_seq": entry["seq"],
             "state": STATE_COMMITTED if stored else STATE_PENDING,
+            "attachments": receipts,
         }
+        if warning:
+            result["attachments_warning"] = warning
+        return result
+
+    async def _stage_attachments(
+        self, draft: NotificationDraft
+    ) -> tuple[NotificationDraft, list[dict[str, Any]], str | None]:
+        """Hand the attachments to Forge before the turn is written (LEX-3057).
+
+        Every ``file_id`` must be durable on Forge first; Forge then checks sizes,
+        copies ``url``s and pins everything. A refusal raises here, so nothing is
+        written. The turn names only the ``file_id``s Forge now keeps.
+        """
+        if not draft.attachments:
+            return draft, [], None
+        for ref in draft.attachments:
+            if ref.file_id is not None:
+                await self._ensure_durable(ref.file_id)
+        staged = await self._client.stage_notification_attachments(
+            str(self._broker.session_id),
+            [ref.wire() for ref in draft.attachments],
+            timeout_s=self._broker._settings.forge_mcp.attachments_timeout_s,
+        )
+        if not staged.get("enabled"):
+            return draft.model_copy(update={"attachments": None}), [], ATTACHMENTS_OFF_WARNING
+        items = staged.get("attachments")
+        if not isinstance(items, list) or len(items) != len(draft.attachments):
+            raise ForgeApiError("Forge answered the attachment check in an unexpected shape")
+        refs = [
+            NotificationAttachmentRef(
+                file_id=item["file_id"],
+                role=item["role"],
+                label=item.get("label"),
+                alt=item.get("alt"),
+            )
+            for item in items
+        ]
+        receipts = [{key: item.get(key) for key in _RECEIPT_KEYS} for item in items]
+        return draft.model_copy(update={"attachments": refs}), receipts, None
+
+    async def _ensure_durable(self, file_id: str) -> None:
+        """Make sure Forge holds its durable copy of a presented file (F2) now."""
+        root = Path(self._broker._settings.presented_files_path).expanduser()
+        try:
+            staged = resolve_contained_path(root, f"{file_id}/content", strict=True)
+        except (OSError, UnsafePathError):
+            raise ForgeApiError(
+                f"no presented file {file_id} in this session; present the file with "
+                "present-file first and attach the file_id it returned",
+                status=404,
+            ) from None
+        if durable_record(staged) is not None:
+            return
+        if is_refused(staged):
+            raise ForgeApiError(
+                f"Forge refused to keep presented file {file_id} (see present-file's "
+                "error); it cannot be attached",
+                status=409,
+            )
+        record = pending_record(staged)
+        if record is None:
+            raise ForgeApiError(
+                f"presented file {file_id} was staged without its upload record, so Forge "
+                "never got a durable copy; present the file again and attach the new file_id",
+                status=409,
+            )
+        try:
+            receipt = await upload_presented_file(
+                self._broker, file_id, staged, name=record["name"], mime=record["mime"]
+            )
+        except PresentedFileQuotaRefusedError as exc:
+            raise ForgeApiError(f"storage_full: {exc}", status=507) from exc
+        if receipt is None:
+            raise ForgeApiError(
+                f"could not hand presented file {file_id} to Forge yet; send the "
+                "notification again shortly",
+                status=503,
+            )
 
     async def read_icon_file(self, path: str) -> bytes:
         """Read an icon image from this session's workspace or home (like present-file)."""

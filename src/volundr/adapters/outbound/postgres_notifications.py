@@ -32,6 +32,8 @@ from volundr.domain.notifications import (
     ClaimedDelivery,
     DeliveryStatus,
     Notification,
+    NotificationAttachment,
+    NotificationAttachmentState,
     NotificationCandidate,
     NotificationDelivery,
     NotificationImage,
@@ -90,6 +92,25 @@ ON CONFLICT (notification_id) DO NOTHING"""
 SELECT_IMAGE_STATES_SQL = """SELECT notification_id, state, alt, mime, width, height, error
 FROM forge_notification_images
 WHERE notification_id = ANY($1::uuid[])"""
+
+# Attachments (LEX-3057), recorded in the notification's own transaction.
+INSERT_ATTACHMENT_SQL = """INSERT INTO forge_notification_attachments
+    (notification_id, idx, file_id, source_session_id, role, kind, name, mime, size,
+     sha256, label, alt, state, error)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+ON CONFLICT (notification_id, idx) DO NOTHING"""
+
+# A page's attachments; never the thumbnail bytes.
+SELECT_ATTACHMENTS_SQL = """SELECT notification_id, idx, file_id, source_session_id, role,
+    kind, name, mime, size, sha256, label, alt, state, error
+FROM forge_notification_attachments
+WHERE notification_id = ANY($1::uuid[])
+ORDER BY notification_id, idx"""
+
+SUPERSEDE_SQL = """UPDATE forge_notifications SET superseded_by_notification_id = $4
+WHERE owner_id = $1 AND correlation_id = $2 AND seq < $3
+  AND superseded_by_notification_id IS NULL AND id <> $4
+RETURNING id"""
 
 INSERT_DELIVERY_SQL = """INSERT INTO forge_notification_deliveries
     (id, notification_id, rule_id, sink)
@@ -151,6 +172,45 @@ def row_to_notification(row: asyncpg.Record | dict) -> Notification:
         resolved_at=row.get("resolved_at"),
         resolved_by_notification_id=row.get("resolved_by_notification_id"),
         resolution=row.get("resolution"),
+        # .get: rows from the migrated table always carry it (000099).
+        superseded_by=row.get("superseded_by_notification_id"),
+    )
+
+
+def row_to_attachment(row: asyncpg.Record | dict) -> NotificationAttachment:
+    return NotificationAttachment(
+        index=row["idx"],
+        role=row["role"],
+        file_id=row["file_id"],
+        kind=row["kind"],
+        name=row["name"],
+        mime=row["mime"],
+        size=row["size"],
+        sha256=row["sha256"],
+        label=row["label"],
+        alt=row["alt"],
+        source_session_id=row["source_session_id"],
+        state=NotificationAttachmentState(row["state"]),
+        error=row["error"],
+    )
+
+
+def _attachment_args(notification_id: UUID, attachment: NotificationAttachment) -> tuple:
+    return (
+        notification_id,
+        attachment.index,
+        scrub_text(attachment.file_id),
+        attachment.source_session_id,
+        attachment.role.value,
+        attachment.kind.value,
+        scrub_text(attachment.name),
+        scrub_text(attachment.mime),
+        attachment.size,
+        attachment.sha256,
+        scrub_text(attachment.label),
+        scrub_text(attachment.alt),
+        attachment.state.value,
+        scrub_text(attachment.error),
     )
 
 
@@ -174,19 +234,29 @@ def row_to_image(row: asyncpg.Record | dict) -> NotificationImage:
 async def attach_images(
     executor: asyncpg.Pool | asyncpg.Connection, notifications: list[Notification]
 ) -> list[Notification]:
-    """Return ``notifications`` with their image state (one query for the whole page)."""
+    """Return ``notifications`` with their image state and attachments (one query each
+    for the whole page)."""
     if not notifications:
         return notifications
     rows = await executor.fetch(
         SELECT_IMAGE_STATES_SQL, [notification.id for notification in notifications]
     )
     images = {row["notification_id"]: row_to_image(row) for row in rows}
-    return [
-        notification.model_copy(update={"image": images[notification.id]})
-        if notification.id in images
-        else notification
-        for notification in notifications
-    ]
+    attachment_rows = await executor.fetch(
+        SELECT_ATTACHMENTS_SQL, [notification.id for notification in notifications]
+    )
+    attachments: dict[UUID, list[NotificationAttachment]] = {}
+    for row in attachment_rows or []:
+        attachments.setdefault(row["notification_id"], []).append(row_to_attachment(row))
+    out = []
+    for notification in notifications:
+        update: dict[str, Any] = {}
+        if notification.id in images:
+            update["image"] = images[notification.id]
+        if notification.id in attachments:
+            update["attachments"] = attachments[notification.id]
+        out.append(notification.model_copy(update=update) if update else notification)
+    return out
 
 
 def row_to_rule(row: asyncpg.Record | dict) -> NotificationRule:
@@ -337,6 +407,14 @@ class PostgresNotificationRepository(NotificationRepository):
                     if candidate.image is not None:
                         notification = await self._schedule_image(
                             conn, notification, candidate.image
+                        )
+                    if candidate.attachments:
+                        await conn.executemany(
+                            INSERT_ATTACHMENT_SQL,
+                            [_attachment_args(notification.id, a) for a in candidate.attachments],
+                        )
+                        notification = notification.model_copy(
+                            update={"attachments": list(candidate.attachments)}
                         )
                     created.append(notification)
                 if created:
@@ -541,6 +619,19 @@ class PostgresNotificationRepository(NotificationRepository):
             before_seq,
             resolved_at,
             resolved_by,
+        )
+        return await self._reread([row["id"] for row in rows])
+
+    async def supersede(
+        self,
+        owner_id: str,
+        correlation_id: str,
+        *,
+        before_seq: int,
+        superseded_by: UUID,
+    ) -> list[Notification]:
+        rows = await self._pool.fetch(
+            SUPERSEDE_SQL, owner_id, correlation_id, before_seq, superseded_by
         )
         return await self._reread([row["id"] for row in rows])
 

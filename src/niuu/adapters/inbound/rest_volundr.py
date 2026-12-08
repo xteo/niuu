@@ -72,7 +72,11 @@ from niuu.adapters.outbound.guild_transport import (
 from niuu.domain.guild_membership import GuildInstance, GuildMembership
 from niuu.domain.message_sender import SENDER_NODE_HEADER
 from niuu.domain.models import InstanceKind, Principal, RegisteredInstance
-from niuu.domain.notifications import notification_image_url, notification_visible_to
+from niuu.domain.notifications import (
+    notification_attachment_url,
+    notification_image_url,
+    notification_visible_to,
+)
 from niuu.domain.open_url import OPEN_URL_REQUEST_ID_PATTERN
 from niuu.domain.presented_files import (
     PRESENTED_FILE_CACHE_POLICIES,
@@ -474,7 +478,7 @@ def _tag_items(payload: Any, instance: RegisteredInstance) -> Any:
 
 
 def _tag_notification(item: Any, instance: RegisteredInstance) -> Any:
-    """Tag a notification with its node and route its image URLs to that node.
+    """Tag a notification with its node and route its image and attachment URLs there.
 
     A node serves ``/api/v1/forge/notifications/{id}/image``; through this facade the
     same path needs ``instance_id`` so the request reaches the node holding the image.
@@ -484,6 +488,19 @@ def _tag_notification(item: Any, instance: RegisteredInstance) -> Any:
         return tagged
     image = tagged.get("image")
     notification_id = tagged.get("id")
+    if isinstance(notification_id, str) and isinstance(tagged.get("attachments"), list):
+        # Attachments (LEX-3057) are served by the node that holds them, like images.
+        tagged["attachments"] = [
+            {
+                **attachment,
+                "content_url": notification_attachment_url(
+                    notification_id, attachment["index"], instance_id=instance.id
+                ),
+            }
+            if isinstance(attachment, dict) and isinstance(attachment.get("index"), int)
+            else attachment
+            for attachment in tagged["attachments"]
+        ]
     if not isinstance(image, dict) or not isinstance(notification_id, str):
         return tagged
     tagged["image"] = {
@@ -3146,6 +3163,40 @@ def create_volundr_router(
         headers = {
             name: value
             for name in ("cache-control", "x-content-type-options")
+            if (value := remote.headers.get(name))
+        }
+        return Response(
+            content=remote.content,
+            media_type=remote.headers.get("content-type"),
+            headers=headers,
+        )
+
+    @router.get("/notifications/{notification_id}/attachments/{index}")
+    async def get_notification_attachment(
+        request: Request,
+        notification_id: UUID,
+        index: int = Path(ge=0),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """One attached document from the node that holds it (LEX-3057; ``instance_id``
+        selects it, as for reads). The node applies the notification's read access and
+        its safety headers, which are passed through."""
+        instance = await _notification_target(request, principal)
+        remote = await _proxy_to(
+            instance,
+            request,
+            method="GET",
+            path=f"/notifications/{notification_id}/attachments/{index}",
+        )
+        headers = {
+            name: value
+            for name in (
+                "cache-control",
+                "x-content-type-options",
+                "content-security-policy",
+                "content-disposition",
+                "etag",
+            )
             if (value := remote.headers.get(name))
         }
         return Response(

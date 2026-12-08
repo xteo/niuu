@@ -271,6 +271,47 @@ or tailnet hosts. Types: PNG, JPEG, GIF, WebP; at most 10 MiB and 40 megapixels.
 Pending copies left by a restart are claimed again after their lease. The worker logs
 under `volundr.domain.services.notification_images`.
 
+## Documents (attachments, LEX-3057)
+
+An agent attaches the document it made (a digest in Markdown, a PDF, an HTML page, an
+image) with `notify`'s `attachments`, up to 6 per notification, each a `file_id` from
+`present-file` or an https `url`. Forge checks them when the notification is sent: an
+unknown file, a file over 50 MiB, more than 100 MiB in all, a URL it cannot copy, or a
+full presented-file store fails the send with a clear error, and nothing is kept.
+
+Forge keeps attached files in the durable presented-file store, pinned so they outlive
+the session (deleting the session does not delete them), forever. The app opens one
+at `GET /api/v1/forge/notifications/{id}/attachments/{i}`. The pinned bytes are under
+`{presented_files.store.root}/_pinned/<sha256>` and count against
+`presented_files.max_total_bytes`.
+
+`notify` also takes `details` (longer Markdown for the app), `sensitivity`
+(`private` hides the title on the lock screen), `delivery` (`passive` for routine
+reports), `stream` (grouping, e.g. `digest`) and `supersedes` (a newer digest replaces
+the older). Configuration:
+
+```yaml
+notifications:
+  attachments:
+    enabled: true                 # off: the new fields are accepted and ignored
+    fetch_timeout_seconds: 60     # copying one url attachment
+    max_redirects: 3
+    allow_private_networks: false # url attachments only from public https hosts
+presented_files:
+  enabled: true                   # required for attachments
+  max_total_bytes: 5368709120
+```
+
+| Error code | Meaning |
+|---|---|
+| `attachment_not_found` (404) | The session never presented that file, or Forge has no durable copy of it. |
+| `attachment_too_large` / `attachments_too_large` (413) | Over 50 MiB for one file / 100 MiB in all. |
+| `attachment_url_refused` (422) | The URL could not be copied (reason in the message). |
+| `attachments_unavailable` (503) | `presented_files.enabled` is false on this Forge. |
+| `storage_full` (507) | `presented_files.max_total_bytes` reached: raise it or free space. Nothing is evicted. |
+
+Field rules and the wire shape: `docs/forge/session-notifications-contract.md` §14.
+
 ## Speak intent
 
 An agent may ask for a notification to be spoken aloud on the owner's phone with

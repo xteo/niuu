@@ -8,8 +8,13 @@
 * ``GET  /notifications/{id}/deliveries``    outbox rows for one notification
 * ``GET  /notifications/{id}/image``         the stored image (``?variant=thumb`` for the
   thumbnail); readable by exactly those who may read the notification
+* ``GET  /notifications/{id}/attachments/{i}``  one attached document (LEX-3057); works
+  after the session is deleted and without its broker. ``…/thumb`` answers 404 until
+  thumbnails exist (S6)
 * ``GET  /sessions/{id}/notifications``      one session's notifications, ascending
 * ``POST /sessions/{id}/notifications``      direct submit with an idempotency key
+* ``POST /sessions/{id}/notifications/attachments``  check, copy and pin attachments at
+  send time, before the session's broker writes its notification turn (LEX-3057)
 """
 
 from __future__ import annotations
@@ -21,17 +26,24 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from niuu.domain.notifications import (
+    MAX_ATTACHMENTS,
     NOTIFICATION_IMAGE_MIME_TYPES,
     NotificationAsk,
+    NotificationAttachmentRef,
     NotificationDraft,
     NotificationKind,
     NotificationLink,
     NotificationSeverity,
     NotificationSource,
     NotificationSpeak,
+)
+from niuu.domain.presented_files import (
+    PRESENTED_FILE_DURABLE_CACHE,
+    presented_file_safety_headers,
 )
 from niuu.domain.services.token_scope import (
     FORGE_NOTIFY_SCOPE,
@@ -44,6 +56,7 @@ from volundr.domain.models import Principal, Session
 from volundr.domain.notifications import (
     DeliveryStatus,
     Notification,
+    NotificationAttachmentError,
     NotificationDelivery,
     NotificationImageState,
     NotificationImageVariant,
@@ -98,6 +111,33 @@ class NotificationResolveRequest(BaseModel):
 
     resolution: str | None = Field(
         default=None, max_length=500, description="Why it is resolved, in a few words."
+    )
+
+
+class NotificationAttachmentPoster(BaseModel):
+    w: int
+    h: int
+
+
+class NotificationAttachmentResponse(BaseModel):
+    """One attached document (LEX-3057). Keys are shared with the app (golden fixture)."""
+
+    index: int
+    role: str = Field(description="primary (the tap target) or supporting")
+    kind: str = Field(description="image, pdf, markdown, html, text, media, office or other")
+    name: str
+    mime: str = Field(description="Detected from the bytes, not the file name")
+    size: int
+    label: str | None = None
+    alt: str | None = None
+    content_url: str = Field(
+        description="Forge-relative URL of the bytes; works after the session is deleted"
+    )
+    thumb_url: str | None = Field(default=None, description="Null until thumbnails exist (S6)")
+    poster: NotificationAttachmentPoster | None = None
+    state: str = Field(description="ready (kept and served) or missing (Forge never held the file)")
+    expires_at: datetime | None = Field(
+        default=None, description="Always null: attachments are kept forever"
     )
 
 
@@ -216,6 +256,21 @@ class NotificationResponse(BaseModel):
         default=None,
         description="Notification or correlation ids this notification resolved, as sent.",
     )
+    details: str | None = Field(
+        default=None, description="Long Markdown for the app; never sent to APNs."
+    )
+    sensitivity: str = Field(default="normal", description="normal or private")
+    delivery: str = Field(default="auto", description="auto, alert, passive or silent")
+    stream: str | None = Field(
+        default=None, description="Grouping key: the one sent, else the session id."
+    )
+    supersedes: str | None = Field(
+        default=None, description="The correlation id this notification replaces."
+    )
+    superseded_by: UUID | None = Field(
+        default=None, description="The later notification that replaced this one."
+    )
+    attachments: list[NotificationAttachmentResponse] = Field(default_factory=list)
     read: bool
     instance_id: str | None = Field(
         default=None,
@@ -242,6 +297,24 @@ class NotificationResponse(BaseModel):
             question_ref=notification.question_ref(question_host) if question_host else None,
             read=notification.seq <= read_through_seq or notification.id in read_ids,
         )
+
+
+class AttachmentReceiptResponse(BaseModel):
+    """What the sender gets back for one attachment (LEX-3057)."""
+
+    index: int
+    file_id: str
+    kind: str
+    mime: str
+    size: int
+    sha256: str
+    state: str
+
+
+class NotificationSubmitResponse(NotificationResponse):
+    """The recorded notification, plus a receipt per attachment for the sender."""
+
+    attachment_receipts: list[AttachmentReceiptResponse] = Field(default_factory=list)
 
 
 class NotificationFeedResponse(BaseModel):
@@ -282,6 +355,42 @@ class NotificationSubmitRequest(NotificationDraft):
     """A ``NotificationDraft`` plus the caller's idempotency key (required)."""
 
     idempotency_key: str = Field(min_length=1, max_length=MAX_IDEMPOTENCY_KEY_CHARS)
+
+
+class NotificationAttachmentsStageRequest(BaseModel):
+    """Body of ``POST /sessions/{id}/notifications/attachments``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    attachments: list[NotificationAttachmentRef] = Field(min_length=1, max_length=MAX_ATTACHMENTS)
+
+
+class StagedAttachmentResponse(BaseModel):
+    index: int
+    file_id: str
+    role: str
+    kind: str
+    name: str
+    mime: str
+    size: int
+    sha256: str
+    label: str | None = None
+    alt: str | None = None
+    state: str
+
+
+class NotificationAttachmentsStageResponse(BaseModel):
+    enabled: bool = Field(
+        description=(
+            "false: this Forge has attachments turned off (notifications.attachments."
+            "enabled=false); the notification is recorded without them"
+        )
+    )
+    attachments: list[StagedAttachmentResponse]
+
+
+def _attachment_http_error(exc: NotificationAttachmentError) -> HTTPException:
+    return HTTPException(exc.status, {"code": exc.code, "message": str(exc)})
 
 
 class NotificationRuleResponse(BaseModel):
@@ -706,9 +815,16 @@ def create_notifications_router(
 
     @router.post(
         "/sessions/{session_id}/notifications",
-        response_model=NotificationResponse,
+        response_model=NotificationSubmitResponse,
         status_code=status.HTTP_201_CREATED,
-        responses={200: {"model": NotificationResponse, "description": "Deduplicated submit"}},
+        responses={
+            200: {"model": NotificationSubmitResponse, "description": "Deduplicated submit"},
+            404: {"description": "No such session, or an attached file_id it never presented"},
+            413: {"description": "An attachment over 50 MiB, or more than 100 MiB in all"},
+            422: {"description": "Invalid fields, or a url attachment Forge could not copy"},
+            503: {"description": "Attachments sent to a Forge with no presented-file store"},
+            507: {"description": "storage_full: the presented-file store is full"},
+        },
         tags=["Sessions"],
         dependencies=[Depends(require_scope(FORGE_NOTIFY_SCOPE))],
     )
@@ -717,9 +833,13 @@ def create_notifications_router(
         response: Response,
         session_id: UUID = Path(description="Session id"),
         principal: Principal = Depends(extract_principal),
-    ) -> NotificationResponse:
+    ) -> NotificationSubmitResponse:
         """Record a notification for a session (201), or return the one already
         recorded for this idempotency key (200). Feed-only: ``session_seq`` is null.
+
+        ``attachments`` are checked, copied and pinned before anything is recorded: a
+        refused attachment fails the whole submit (404/413/422/503/507, ``detail.code``
+        names the reason) and nothing is kept.
 
         ``source`` is ``agent`` when the session submits for itself with its own
         session credential, ``operator`` otherwise."""
@@ -740,15 +860,134 @@ def create_notifications_router(
             )
         except NotificationValidationError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc))
+        except NotificationAttachmentError as exc:
+            raise _attachment_http_error(exc) from exc
         if not created:
             response.status_code = status.HTTP_200_OK
         read_through = await notification_service.read_through_seq(principal)
-        return NotificationResponse.build(
+        built = NotificationResponse.build(
             notification,
             read_through,
             await notification_service.read_ids(principal, [notification]),
             instance_fields,
             question_host,
+        )
+        return NotificationSubmitResponse(
+            **built.model_dump(),
+            attachment_receipts=[a.receipt() for a in notification.attachments],
+        )
+
+    @router.post(
+        "/sessions/{session_id}/notifications/attachments",
+        response_model=NotificationAttachmentsStageResponse,
+        tags=["Sessions"],
+        dependencies=[Depends(require_scope(FORGE_NOTIFY_SCOPE))],
+        responses={
+            404: {"description": "No such session, or a file_id it never presented"},
+            413: {"description": "A file over 50 MiB, or more than 100 MiB in all"},
+            422: {"description": "A url Forge could not copy, or an invalid reference"},
+            503: {"description": "This Forge keeps no attachments (no presented-file store)"},
+            507: {"description": "storage_full: the presented-file store is full"},
+        },
+    )
+    async def stage_notification_attachments(
+        body: NotificationAttachmentsStageRequest,
+        session_id: UUID = Path(description="Session id"),
+        principal: Principal = Depends(extract_principal),
+    ) -> NotificationAttachmentsStageResponse:
+        """Check, copy and pin a notification's attachments before it is sent.
+
+        The session's broker calls this before it writes the notification turn, so a
+        refused attachment fails the send at once. ``url`` attachments come back as
+        ``file_id``s of copies Forge now keeps; the turn names only those.
+        """
+        session = await _session_for(session_id, principal, "emit_event")
+        if not notification_service.attachments_enabled:
+            return NotificationAttachmentsStageResponse(enabled=False, attachments=[])
+        try:
+            staged = await notification_service.stage_attachments(session, body.attachments)
+        except NotificationAttachmentError as exc:
+            raise _attachment_http_error(exc) from exc
+        return NotificationAttachmentsStageResponse(
+            enabled=True,
+            attachments=[
+                StagedAttachmentResponse(
+                    index=a.index,
+                    file_id=a.file_id,
+                    role=a.role.value,
+                    kind=a.kind.value,
+                    name=a.name,
+                    mime=a.mime,
+                    size=a.size,
+                    sha256=a.sha256,
+                    label=a.label,
+                    alt=a.alt,
+                    state=a.state.value,
+                )
+                for a in staged
+            ],
+        )
+
+    @router.get(
+        "/notifications/{notification_id}/attachments/{index}",
+        response_class=FileResponse,
+        dependencies=[Depends(require_scope(FORGE_SESSION_READ_SCOPE))],
+        responses={
+            200: {"description": "The attached file (range requests supported)"},
+            404: {"description": "No such notification for this reader, or no such attachment"},
+        },
+    )
+    async def get_notification_attachment(
+        notification_id: UUID = Path(description="Notification id"),
+        index: int = Path(ge=0, description="Attachment index"),
+        principal: Principal = Depends(extract_principal),
+    ) -> FileResponse:
+        """One attached document, for whoever may read the notification.
+
+        Served from Forge's pinned copy, so it works after the session is deleted
+        and without the session's broker. The type is the one detected from the
+        bytes; everything but PDF is sandboxed. The bytes never change (``ETag`` is
+        their sha256).
+        """
+        try:
+            attachment, path = await notification_service.attachment_content(
+                principal, notification_id, index
+            )
+        except NotificationNotFoundError as exc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        media_type = attachment.mime
+        if media_type.startswith("text/"):
+            media_type += "; charset=utf-8"
+        return FileResponse(
+            path=path,
+            media_type=media_type,
+            filename=attachment.name,
+            content_disposition_type="inline",
+            headers={
+                "cache-control": PRESENTED_FILE_DURABLE_CACHE,
+                "etag": f'"{attachment.sha256}"',
+                **presented_file_safety_headers(attachment.mime),
+            },
+        )
+
+    @router.get(
+        "/notifications/{notification_id}/attachments/{index}/thumb",
+        dependencies=[Depends(require_scope(FORGE_SESSION_READ_SCOPE))],
+        responses={404: {"description": "No thumbnail (thumbnails arrive with S6)"}},
+    )
+    async def get_notification_attachment_thumb(
+        notification_id: UUID = Path(description="Notification id"),
+        index: int = Path(ge=0, description="Attachment index"),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """Reserved for attachment thumbnails; there are none yet, so always 404."""
+        try:
+            await notification_service.attachment_content(principal, notification_id, index)
+        except NotificationNotFoundError as exc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            f"Attachment {index} of notification {notification_id} has no thumbnail",
         )
 
     return router

@@ -80,6 +80,8 @@ ROUTE_POLICIES: tuple[RoutePolicy, ...] = (
     RoutePolicy("GET", f"{_S}/notifications", _READ, Binding.OWNED),
     # Direct submit only for the token's own session (recorded as source=agent).
     RoutePolicy("POST", f"{_S}/notifications", FORGE_NOTIFY_SCOPE, Binding.OWN),
+    # The broker checks, copies and pins its notify's attachments first (LEX-3057).
+    RoutePolicy("POST", f"{_S}/notifications/attachments", FORGE_NOTIFY_SCOPE, Binding.OWN),
     # Session reads, owner-scoped.
     RoutePolicy("GET", f"{FORGE_PREFIX}/sessions", _READ, Binding.NONE),
     RoutePolicy("GET", _S, _READ, Binding.OWNED),

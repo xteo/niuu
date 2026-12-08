@@ -270,6 +270,23 @@ class InMemoryNotificationRepository(NotificationRepository):
             rows, resolved_at=resolved_at, resolved_by=resolved_by, resolution=resolution
         )
 
+    async def supersede(
+        self, owner_id, correlation_id, *, before_seq, superseded_by
+    ) -> list[Notification]:
+        changed = []
+        for row in list(self.store.notifications.values()):
+            if (
+                row.owner_id == owner_id
+                and row.correlation_id == correlation_id
+                and row.seq < before_seq
+                and row.superseded_by is None
+                and row.id != superseded_by
+            ):
+                updated = row.model_copy(update={"superseded_by": superseded_by})
+                self.store.notifications[row.dedupe_key] = updated
+                changed.append(self.store.with_image(updated))
+        return sorted(changed, key=lambda n: n.seq)
+
     async def latest_milestone_seqs(self, session_ids) -> dict:
         latest: dict = {}
         for n in self.store.notifications.values():

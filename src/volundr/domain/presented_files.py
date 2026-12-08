@@ -126,7 +126,21 @@ class PresentedFileStore(ABC):
 
     @abstractmethod
     async def total_bytes(self) -> int:
-        """Bytes of every copy currently stored (the quota's usage)."""
+        """Bytes of every copy currently stored (the quota's usage), pinned copies
+        included and identical stored bytes counted once."""
+
+    @abstractmethod
+    async def pin(self, session_id: UUID, file_id: str) -> PresentedFile:
+        """Keep this file's bytes past its session (LEX-3057): a notification holds it.
+
+        The bytes are kept once per ``sha256``, forever (D2), and survive
+        :meth:`delete_session`. Raises ``LookupError`` when the file is not stored.
+        Pinning a file already pinned changes nothing.
+        """
+
+    @abstractmethod
+    async def get_pinned(self, sha256: str) -> Path | None:
+        """The path of the pinned bytes with this digest, or ``None`` when absent."""
 
 
 def is_tailnet_host(host: str) -> bool:
