@@ -525,6 +525,9 @@ class TmuxInteractiveTransport(CLITransport):
         self._native_control_counts: Counter[str] = Counter()
         #: The signature of a live menu with no card, seen on the last check (LEX-3081).
         self._untracked_menu: list[str] | None = None
+        #: When the last CLI hook arrived: a menu's own card follows its hook within the
+        #: render window, so no card is built from the screen inside it.
+        self._last_hook_monotonic: float | None = None
         # Initial-prompt fix: the REPL isn't ready to accept input the instant the
         # CLI is spawned — pasting the seed prompt into a still-booting Claude makes
         # it land mid-startup (it was being parsed as a slash command). Wait for a
@@ -1785,6 +1788,7 @@ class TmuxInteractiveTransport(CLITransport):
         the final assistant message for a turn.
         """
         event_name = self._hook_event_name(payload)
+        self._last_hook_monotonic = time.monotonic()
         reported_turn = self._coerce_str(payload.get("turn_id"))
         if (
             reported_turn
@@ -5219,6 +5223,9 @@ class TmuxInteractiveTransport(CLITransport):
             # A menu draws a beat before its hook card: wait one check for the hook.
             self._untracked_menu = menu["signature"]
             return
+        last_hook = self._last_hook_monotonic
+        if last_hook is not None and time.monotonic() - last_hook < self._menu_render_wait_s:
+            return  # A hook just arrived: its own card may still be opening.
         self._untracked_menu = None
         await self._open_generic_card(menu, trigger="sweep")
 

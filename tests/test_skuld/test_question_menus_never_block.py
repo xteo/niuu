@@ -14,6 +14,7 @@ answer); each derivation says so.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -510,6 +511,20 @@ async def test_a_menu_with_no_card_gets_a_generic_card_answered_from_the_app(tmp
         assert s.keys() == ["2"]
         [receipt] = s.resolved()
         assert receipt["accepted"] is True and receipt["decision"] == "Blue"
+
+
+async def test_no_generic_card_while_a_hook_card_may_still_be_opening(tmp_path):
+    """Between a PreToolUse hook and the card it leads to, the menu may already be up."""
+    async with Session(tmp_path) as s:
+        s.transport._menu_render_wait_s = 60.0
+        s.transport._last_hook_monotonic = time.monotonic()
+        s.transport.capture_stdout = screen("s00-initial")
+        await s.transport.sweep_native_controls()
+        await s.transport.sweep_native_controls()
+        assert not s.transport._pending_tty_prompts
+        s.transport._last_hook_monotonic -= 120.0
+        await s.transport.sweep_native_controls()
+        assert [p.get("generic") for p in s.transport._pending_tty_prompts.values()] == [True]
 
 
 async def test_a_message_refused_by_an_untracked_menu_names_its_new_card(tmp_path):
