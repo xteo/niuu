@@ -258,7 +258,21 @@ class SubprocessThumbnailRenderer(AttachmentThumbnailRenderer):
         try:
             return await self._run_in(kind, source, startup_timeout, timeout, render_dir)
         finally:
+            self._remove(render_dir)
+
+    @staticmethod
+    def _remove(render_dir: Path) -> None:
+        """Remove a render's directory. A failure (a killed child still writing into
+        it) is logged at error and leaves the directory behind; it never replaces the
+        render's own result."""
+        try:
             shutil.rmtree(render_dir)
+        except OSError as exc:
+            logger.error(
+                "Could not remove thumbnail render directory %s (%s); it is left behind",
+                render_dir,
+                exc,
+            )
 
     async def _run_in(
         self,
@@ -309,6 +323,8 @@ class SubprocessThumbnailRenderer(AttachmentThumbnailRenderer):
         """Wait for the program's ready line: start-up has its own allowance, so the
         render deadline measures the render alone."""
         assert process.stdout is not None and process.stderr is not None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + startup_timeout
         try:
             line = await asyncio.wait_for(process.stdout.readline(), timeout=startup_timeout)
         except TimeoutError:
@@ -322,9 +338,17 @@ class SubprocessThumbnailRenderer(AttachmentThumbnailRenderer):
         if line == READY_LINE:
             return
         # It died before it was ready (an import error): its last stderr line says why.
+        # Waiting for that stays within the start-up deadline, so a render's whole
+        # budget (and so its lease) holds even if a stray process keeps stderr open.
+        stderr_reader = process.stderr
+
+        async def last_words() -> bytes:
+            await process.wait()
+            return await stderr_reader.read()
+
+        stderr = b""
         with suppress(TimeoutError):
-            await asyncio.wait_for(process.wait(), timeout=startup_timeout)
-        stderr = await process.stderr.read() if process.returncode is not None else b""
+            stderr = await asyncio.wait_for(last_words(), timeout=max(deadline - loop.time(), 0.0))
         tail = stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or [
             line.decode("utf-8", "replace").strip() or "no output"
         ]

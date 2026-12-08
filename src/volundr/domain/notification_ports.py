@@ -30,6 +30,7 @@ from volundr.domain.notifications import (
     ReadWatermark,
     RenderedThumbnail,
     ThumbnailOutcome,
+    ThumbSettle,
 )
 
 
@@ -397,14 +398,17 @@ class NotificationThumbnailRepository(ABC):
         """Lease up to ``limit`` pending renders (unclaimed, or whose lease expired)."""
 
     @abstractmethod
-    async def mark_ready(self, pending: PendingAttachmentThumb, thumb: RenderedThumbnail) -> bool:
-        """Store the thumbnail bytes and settle the claim as ``ready``."""
+    async def mark_ready(
+        self, pending: PendingAttachmentThumb, thumb: RenderedThumbnail
+    ) -> ThumbSettle:
+        """Store the thumbnail bytes and settle the claim as ``ready``; says whether it
+        applied and whether it was the notification's last pending thumbnail."""
 
     @abstractmethod
     async def mark_settled(
         self, pending: PendingAttachmentThumb, *, outcome: ThumbnailOutcome, error: str
-    ) -> bool:
-        """Settle the claim as ``failed`` or ``none`` with the reason."""
+    ) -> ThumbSettle:
+        """Settle the claim as ``failed`` or ``none`` with the reason (see :meth:`mark_ready`)."""
 
     @abstractmethod
     async def release_for_retry(self, pending: PendingAttachmentThumb, *, error: str) -> bool:
@@ -415,9 +419,11 @@ class NotificationThumbnailRepository(ABC):
 
     @abstractmethod
     async def settle_all_pending(self, *, outcome: ThumbnailOutcome, error: str) -> int:
-        """Settle every pending render (claimed or not) with ``outcome``; returns how many.
+        """Settle every pending render that no worker holds (no lease, or an expired
+        one) with ``outcome``; returns how many.
 
-        Used when this Forge renders no thumbnails, so none is left pending for ever.
+        Used when the operator turned rendering off, so none is left pending for ever;
+        a render another replica is working on keeps its claim.
         """
 
     @abstractmethod

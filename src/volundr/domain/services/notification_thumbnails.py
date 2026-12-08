@@ -48,10 +48,10 @@ from volundr.domain.notification_ports import (
 )
 from volundr.domain.notifications import (
     NotificationImageState,
-    NotificationThumbState,
     PendingAttachmentThumb,
     ThumbnailOutcome,
     ThumbnailRenderError,
+    ThumbSettle,
 )
 from volundr.domain.ports import EventBroadcaster
 from volundr.domain.services.notification_images import notification_event
@@ -243,7 +243,9 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
                 settled = await self._give_up(pending)
             else:
                 settled = await self._render(pending)
-            if settled:
+            # Only the settle that left nothing pending announces (decided atomically
+            # by the repository), so two thumbnails settling together announce once.
+            if settled.completed:
                 await self._announce(pending.notification_id)
         except asyncio.CancelledError:
             raise
@@ -260,7 +262,7 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
                 self._settings.max_attempts,
             )
 
-    async def _give_up(self, pending: PendingAttachmentThumb) -> bool:
+    async def _give_up(self, pending: PendingAttachmentThumb) -> ThumbSettle:
         self.stats.attempts_exhausted += 1
         return await self._settle(
             pending,
@@ -273,9 +275,8 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
             ),
         )
 
-    async def _render(self, pending: PendingAttachmentThumb) -> bool:
-        """Render one claim; returns whether it settled (a retry or a fenced-out
-        claim did not)."""
+    async def _render(self, pending: PendingAttachmentThumb) -> ThumbSettle:
+        """Render and settle one claim (a retry or a fenced-out claim does not apply)."""
         source = await self._pinned_path(pending.sha256)
         if source is None:
             self.stats.missing_bytes += 1
@@ -315,7 +316,9 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
             )
         return settled
 
-    async def _retry(self, pending: PendingAttachmentThumb, exc: ThumbnailRenderError) -> bool:
+    async def _retry(
+        self, pending: PendingAttachmentThumb, exc: ThumbnailRenderError
+    ) -> ThumbSettle:
         """A timed-out render with attempts left: release it to be claimed again now."""
         self.stats.timed_out += 1
         if await self._thumbnails.release_for_retry(pending, error=str(exc)):
@@ -330,12 +333,14 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
                 exc,
             )
             self.wake()
-        return False
+        return ThumbSettle(applied=False)
 
-    async def _settle(self, pending: PendingAttachmentThumb, exc: ThumbnailRenderError) -> bool:
+    async def _settle(
+        self, pending: PendingAttachmentThumb, exc: ThumbnailRenderError
+    ) -> ThumbSettle:
         settled = await self._thumbnails.mark_settled(pending, outcome=exc.outcome, error=str(exc))
         if not settled:
-            return False
+            return settled
         if exc.outcome is ThumbnailOutcome.NONE:
             self.stats.none += 1
         else:
@@ -358,15 +363,14 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
             exc.reason_code,
             exc,
         )
-        return True
+        return settled
 
     async def _announce(self, notification_id: UUID) -> None:
-        """Announce the notification again once its thumbnails are all settled and at
-        least one is ready.
+        """Announce the notification again: its last pending thumbnail just settled.
 
-        Nothing is announced while another of its thumbnails is pending (the last
-        one announces) or while its image is pending (the image worker announces it
-        once the image settles, and reads the thumbnails stored by then).
+        Nothing is announced when none of its thumbnails is ready, or while its image
+        is pending (the image worker announces it once the image settles, and reads
+        the thumbnails stored by then).
         """
         if self._broadcaster is None:
             return
@@ -377,10 +381,7 @@ class NotificationThumbnailWorker(NotificationThumbnailScheduler):
             notification.image.state is NotificationImageState.PENDING
         ):
             return
-        attachments = notification.attachments
-        if any(a.thumb_state is NotificationThumbState.PENDING for a in attachments):
-            return
-        if not any(a.thumb_ready for a in attachments):
+        if not any(a.thumb_ready for a in notification.attachments):
             return
         await self._broadcaster.publish(notification_event(notification, self._instance_fields))
         self.stats.announced += 1

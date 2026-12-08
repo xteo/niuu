@@ -46,6 +46,7 @@ from volundr.domain.notifications import (
     ReadWatermark,
     RenderedThumbnail,
     ThumbnailOutcome,
+    ThumbSettle,
     rules_matching,
 )
 from volundr.domain.question_ports import QuestionRepository
@@ -676,27 +677,39 @@ class InMemoryNotificationThumbnailRepository(NotificationThumbnailRepository):
             return None
         return row
 
-    async def mark_ready(self, pending: PendingAttachmentThumb, thumb: RenderedThumbnail) -> bool:
+    def _settled(self, pending: PendingAttachmentThumb) -> ThumbSettle:
+        """Like the Postgres settle: no await between the update and the check, so it
+        is atomic per notification."""
+        left = any(
+            row.state is NotificationThumbState.PENDING
+            for (nid, _), row in self.rows.items()
+            if nid == pending.notification_id
+        )
+        return ThumbSettle(applied=True, completed=not left)
+
+    async def mark_ready(
+        self, pending: PendingAttachmentThumb, thumb: RenderedThumbnail
+    ) -> ThumbSettle:
         row = self._claimed(pending)
         if row is None:
-            return False
+            return ThumbSettle(applied=False)
         row.state, row.stored, row.error, row.lease_until = (
             NotificationThumbState.READY,
             thumb,
             None,
             None,
         )
-        return True
+        return self._settled(pending)
 
     async def mark_settled(
         self, pending: PendingAttachmentThumb, *, outcome: ThumbnailOutcome, error: str
-    ) -> bool:
+    ) -> ThumbSettle:
         row = self._claimed(pending)
         if row is None:
-            return False
+            return ThumbSettle(applied=False)
         row.state = NotificationThumbState(outcome.value)
         row.error, row.lease_until = error, None
-        return True
+        return self._settled(pending)
 
     async def release_for_retry(self, pending: PendingAttachmentThumb, *, error: str) -> bool:
         row = self._claimed(pending)
@@ -707,9 +720,12 @@ class InMemoryNotificationThumbnailRepository(NotificationThumbnailRepository):
 
     async def settle_all_pending(self, *, outcome: ThumbnailOutcome, error: str) -> int:
         settled = 0
+        now = self.store.clock()
         for row in self.rows.values():
             if row.state is not NotificationThumbState.PENDING:
                 continue
+            if row.lease_until is not None and row.lease_until > now:
+                continue  # another worker holds it
             row.state = NotificationThumbState(outcome.value)
             row.error, row.lease_until = error, None
             settled += 1

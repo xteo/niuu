@@ -294,6 +294,10 @@ class NotificationThumbnails:
     repository: PostgresNotificationThumbnailRepository
     worker: NotificationThumbnailWorker | None
     disabled_reason: str | None = None
+    #: The operator turned rendering off (``enabled: false``): renders left pending
+    #: are settled at start. A renderer that cannot run here is a local fault, not a
+    #: decision, and settles nothing (another replica or a fixed restart renders them).
+    opted_out: bool = False
 
     def health(self) -> dict[str, object]:
         if self.worker is not None:
@@ -301,9 +305,9 @@ class NotificationThumbnails:
         return {"enabled": False, "reason": self.disabled_reason}
 
     async def settle_left_pending(self) -> int:
-        """With rendering off, settle the renders a previous run left pending as
-        ``none``, so none stays pending for ever."""
-        if self.worker is not None:
+        """When the operator turned rendering off, settle the renders left pending
+        (and held by no worker) as ``none``, so none stays pending for ever."""
+        if self.worker is not None or not self.opted_out:
             return 0
         settled = await self.repository.settle_all_pending(
             outcome=ThumbnailOutcome.NONE,
@@ -371,7 +375,7 @@ def create_notification_thumbnail_worker(
             "stay served",
             reason,
         )
-        return NotificationThumbnails(repository, None, reason)
+        return NotificationThumbnails(repository, None, reason, opted_out=True)
     try:
         renderer = create_thumbnail_renderer(config)
     except ThumbnailRendererUnavailableError as exc:
