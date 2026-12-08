@@ -54,6 +54,21 @@ needs_chromium = pytest.mark.skipif(not CHROMIUM, reason="no Chromium on this ho
 needs_pdftoppm = pytest.mark.skipif(not PDFTOPPM, reason="no pdftoppm on this host")
 
 MAX_BYTES = 512 * 1024
+
+
+@pytest.fixture(autouse=True)
+def the_test_process_keeps_its_rlimits():
+    """LEX-3062 r2 (Codex P1): ``main()`` lowers RLIMIT_AS and RLIMIT_FSIZE for good
+    (hard limits cannot be raised again). Run in process, that crippled the pytest
+    worker and later Chromium tests died ("DevTools pipe"). In-process tests mock
+    ``limit_resources``; this guard fails any test that changes the worker's limits."""
+    import resource
+
+    limits = {r: resource.getrlimit(r) for r in (resource.RLIMIT_AS, resource.RLIMIT_FSIZE)}
+    yield
+    assert {r: resource.getrlimit(r) for r in limits} == limits
+
+
 #: The renders below run on a shared test host; the 1 s production deadline is for an
 #: idle Forge, so the tests allow more to stay deterministic under a parallel suite.
 TEST_TIMEOUT = 20.0
@@ -480,6 +495,32 @@ class TestReviewR1Renderer:
         assert caught.value.reason_code == "timed_out"
         assert "startup_timeout_seconds=0.3" in str(caught.value)
 
+    async def test_a_stray_process_holding_stderr_cannot_stretch_the_start_up(self, tmp_path):
+        # Opus L3 (r2): the not-ready path read stderr without a deadline.
+        stray = fake_python(
+            tmp_path / "stray", "echo nope\nsleep 60 >/dev/null 2>&2 &\necho broken >&2\nexit 1\n"
+        )
+        r = renderer(tmp_path, startup_timeout_seconds=0.5, python_executable=stray)
+        started = time.monotonic()
+        with pytest.raises(ThumbnailRenderError) as caught:
+            await r.render(AttachmentKind.IMAGE, png(tmp_path / "a.png", size=(10, 10)))
+        assert time.monotonic() - started < 3
+        assert caught.value.reason_code == "render_failed"
+        assert "failed to start (exit 1)" in str(caught.value)
+
+    async def test_a_clean_up_failure_does_not_hide_the_render(self, tmp_path, monkeypatch, caplog):
+        # Opus L4 (r2): rmtree failing in ``finally`` replaced the result.
+        def refuse(path):
+            raise OSError(39, "Directory not empty")
+
+        monkeypatch.setattr(subprocess_thumbnails.shutil, "rmtree", refuse)
+        with caplog.at_level("ERROR", logger=subprocess_thumbnails.__name__):
+            thumb = await renderer(tmp_path).render(
+                AttachmentKind.IMAGE, png(tmp_path / "a.png", size=(300, 200))
+            )
+        assert (thumb.width, thumb.height) == (300, 200)
+        assert any("left behind" in r.getMessage() for r in caplog.records)
+
     async def test_a_program_that_dies_before_it_is_ready_fails_with_its_last_words(self, tmp_path):
         broken = fake_python(
             tmp_path / "broken", "echo 'ModuleNotFoundError: No module named PIL' >&2\nexit 1\n"
@@ -682,6 +723,9 @@ def run_main(tmp_path: Path, monkeypatch, **overrides) -> dict:
     out = io.StringIO()
     monkeypatch.setattr("sys.stdout", out)
     monkeypatch.setattr(thumbnail_render, "_BLOCKED", [])
+    # In process: the limits would stay on the pytest worker (they are proved in a
+    # real render process by test_the_memory_limit_holds_in_the_render_process).
+    monkeypatch.setattr(thumbnail_render, "limit_resources", lambda request: None)
     assert thumbnail_render.main() == 0
     ready, answer = out.getvalue().split("\n", 1)
     assert ready + "\n" == thumbnail_render.READY_LINE
@@ -855,6 +899,7 @@ def test_the_compiled_binary_subcommand_runs_the_render_program(tmp_path, monkey
     png(tmp_path / "in")
     request = json.dumps(render_request(tmp_path))
     monkeypatch.setattr(thumbnail_render, "_BLOCKED", [])
+    monkeypatch.setattr(thumbnail_render, "limit_resources", lambda request: None)
     result = CliRunner().invoke(platform, ["thumbnail-render"], input=request)
     assert result.exit_code == 0, result.output
     ready, answer = result.stdout.split("\n", 1)

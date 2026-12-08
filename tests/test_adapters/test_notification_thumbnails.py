@@ -598,6 +598,37 @@ class TestReviewR1:
         await task
         assert env.announced(sent["id"]) == 1
 
+    async def test_two_thumbnails_settling_together_announce_once(self, env):
+        # Codex P2 (r2): each settle re-read the notification after its own commit, so
+        # two that settled together both saw nothing pending and both announced. The
+        # repository now says, atomically with the settle, which one completed it.
+        class YieldingFeed:
+            """The feed with a real database read's suspension point."""
+
+            def __init__(self, feed) -> None:
+                self._feed = feed
+
+            async def get(self, notification_id):
+                await asyncio.sleep(0)
+                return await self._feed.get(notification_id)
+
+        gate = Gate(held=(AttachmentKind.IMAGE,))
+        worker = env.make_worker(gate)
+        worker._notifications = YieldingFeed(env.store.feed)
+        session = await env.session()
+        sent = await env.send(session, [("a.png", PNG), ("b.png", PNG + b"b")])
+        env.broadcaster.events.clear()
+        task = asyncio.create_task(worker.run_once())
+        for _ in range(100):
+            if gate.running == 2:
+                break
+            await asyncio.sleep(0.005)
+        gate.release.set()  # both renders finish in the same loop turn
+        await task
+        assert worker.stats.rendered == 2
+        assert env.announced(sent["id"]) == 1
+        assert worker.stats.announced == 1
+
     async def test_a_timeout_is_tried_once_more_then_settles_failed(self, env):
         env.renderer.errors[AttachmentKind.HTML] = ThumbnailRenderError(
             "rendering the html thumbnail took longer than …render_timeout_seconds=1",

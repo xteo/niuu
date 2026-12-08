@@ -424,7 +424,8 @@ timed out; `thumb_error` says why, and it is logged at error) or `none` (no thum
 the kind, or it could not fit `max_bytes`: logged at error and counted as `too_large`).
 The feed's `thumb_url` and `poster: {w, h}` are set only when it is `ready`. When the
 last pending thumbnail of a notification settles and one is ready, the notification is
-announced again on the live stream; while the notification's own image is still pending
+announced again on the live stream, once (settles of one notification take turns on
+its row, so only the one that leaves none pending announces); while the notification's own image is still pending
 it is not (the image worker announces it once the image settles, with the thumbnails
 stored by then). A client that missed that announcement sees the thumbnail on its next
 read of the feed (a settle does not move `seq`, as for images). `GET
@@ -445,8 +446,11 @@ filesystem), Forge still starts: thumbnails are off, one error line names
 `notifications.attachments.thumbnails.kwargs.work_dir`, and `/health` shows
 `notification_thumbnails: {"enabled": false, "reason": …}`. The Helm chart puts it on
 the `/tmp` scratch volume (`notificationThumbnails.workDir`,
-`/tmp/notification-thumbnails`). Whenever rendering is off (`enabled: false` or that
-case), renders left pending by an earlier run are settled `none` at start.
+`/tmp/notification-thumbnails`). That case settles nothing: the renders stay pending
+for a replica that can render them, or for this one once it is fixed. With
+`enabled: false` (the operator's decision), renders left pending by an earlier run and
+held by no worker (no lease, or an expired one) are settled `none` at start; a render
+another replica is working on keeps its claim.
 
 `GET /health` shows `notification_thumbnails`: `enabled`, `claimed`, `rendered`,
 `failed`, `timed_out`, `retried`, `attempts_exhausted`, `none`, `too_large`,
@@ -454,9 +458,10 @@ case), renders left pending by an earlier run are settled `none` at start.
 found, sandbox, deadlines, warm-up).
 
 The renderer is a dynamic adapter: `adapter` is its class path and `kwargs` its own
-settings. It is also given `timeout_seconds` (= `render_timeout_seconds`),
-`startup_timeout_seconds`, `max_edge`, `max_bytes`, the JPEG qualities and the viewport.
-For the default renderer, keys set in `kwargs` replace its defaults one by one.
+settings (empty by default). It is also given `timeout_seconds` (=
+`render_timeout_seconds`), `startup_timeout_seconds`, `max_edge`, `max_bytes`, the JPEG
+qualities and the viewport. Only the default renderer gets the defaults shown below;
+keys set in `kwargs` replace them one by one. Another adapter gets exactly its `kwargs`.
 
 ```yaml
 notifications:

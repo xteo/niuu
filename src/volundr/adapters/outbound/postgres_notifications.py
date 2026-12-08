@@ -59,6 +59,7 @@ from volundr.domain.notifications import (
     ReadWatermark,
     RenderedThumbnail,
     ThumbnailOutcome,
+    ThumbSettle,
     rules_matching,
 )
 
@@ -1064,7 +1065,16 @@ SET thumb_error = $4, thumb_lease_until = NULL, thumb_updated_at = now()
 
 SETTLE_ALL_PENDING_THUMBS_SQL = """UPDATE forge_notification_attachments
 SET thumb_state = $1, thumb_error = $2, thumb_lease_until = NULL, thumb_updated_at = now()
-WHERE thumb_state = 'pending'"""
+WHERE thumb_state = 'pending'
+  AND (thumb_lease_until IS NULL OR thumb_lease_until <= now())"""
+
+# Settles of one notification's thumbnails take turns on its row, so the settle that
+# leaves none pending sees every other settle committed and is the only one to say so.
+# NO KEY UPDATE: it does not block attachment inserts (their FK takes KEY SHARE).
+LOCK_NOTIFICATION_THUMBS_SQL = "SELECT 1 FROM forge_notifications WHERE id = $1 FOR NO KEY UPDATE"
+
+COUNT_PENDING_THUMBS_SQL = """SELECT count(*) FROM forge_notification_attachments
+WHERE notification_id = $1 AND thumb_state = 'pending'"""
 
 SELECT_THUMB_SQL = """SELECT thumb_mime, thumb_sha256, thumb FROM forge_notification_attachments
 WHERE notification_id = $1 AND idx = $2 AND thumb_state = 'ready'"""
@@ -1101,12 +1111,28 @@ class PostgresNotificationThumbnailRepository(NotificationThumbnailRepository):
         rows = await self._pool.fetch(CLAIM_PENDING_THUMBS_SQL, limit, float(lease_seconds))
         return [row_to_pending_thumb(row) for row in rows]
 
-    async def mark_ready(self, pending: PendingAttachmentThumb, thumb: RenderedThumbnail) -> bool:
-        result = await self._pool.execute(
+    async def _settle(
+        self, pending: PendingAttachmentThumb, sql: str, *values: object
+    ) -> ThumbSettle:
+        """Run one fenced settle under the notification's lock and say whether it was
+        the notification's last pending thumbnail."""
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(LOCK_NOTIFICATION_THUMBS_SQL, pending.notification_id)
+                result = await conn.execute(
+                    sql, pending.notification_id, pending.index, pending.attempts, *values
+                )
+                if result != "UPDATE 1":
+                    return ThumbSettle(applied=False)
+                left = await conn.fetchval(COUNT_PENDING_THUMBS_SQL, pending.notification_id)
+                return ThumbSettle(applied=True, completed=left == 0)
+
+    async def mark_ready(
+        self, pending: PendingAttachmentThumb, thumb: RenderedThumbnail
+    ) -> ThumbSettle:
+        return await self._settle(
+            pending,
             MARK_THUMB_READY_SQL,
-            pending.notification_id,
-            pending.index,
-            pending.attempts,
             thumb.content,
             thumb.mime,
             len(thumb.content),
@@ -1114,20 +1140,16 @@ class PostgresNotificationThumbnailRepository(NotificationThumbnailRepository):
             thumb.width,
             thumb.height,
         )
-        return result == "UPDATE 1"
 
     async def mark_settled(
         self, pending: PendingAttachmentThumb, *, outcome: ThumbnailOutcome, error: str
-    ) -> bool:
-        result = await self._pool.execute(
+    ) -> ThumbSettle:
+        return await self._settle(
+            pending,
             MARK_THUMB_SETTLED_SQL,
-            pending.notification_id,
-            pending.index,
-            pending.attempts,
             outcome.value,
             scrub_text(error[: self._max_error_chars]),
         )
-        return result == "UPDATE 1"
 
     async def release_for_retry(self, pending: PendingAttachmentThumb, *, error: str) -> bool:
         result = await self._pool.execute(

@@ -1748,10 +1748,11 @@ class NotificationThumbnailsConfig(BaseModel):
         description="Fully-qualified AttachmentThumbnailRenderer class path.",
     )
     kwargs: dict[str, Any] = Field(
-        default_factory=lambda: dict(DEFAULT_THUMBNAIL_RENDERER_KWARGS),
+        default_factory=dict,
         description=(
-            "The renderer's own constructor kwargs. For the default renderer, keys set "
-            "here replace its defaults one by one (work_dir, warm_up_timeout_seconds, "
+            "The renderer's own constructor kwargs; another adapter gets exactly these. "
+            "For the default renderer, keys set here replace its defaults one by one "
+            "(work_dir, warm_up_timeout_seconds, "
             "chromium_path, chromium_sandbox, pdftoppm_path, memory_limit_bytes, "
             "max_image_pixels, max_reported_blocked_urls, max_reported_url_chars)."
         ),

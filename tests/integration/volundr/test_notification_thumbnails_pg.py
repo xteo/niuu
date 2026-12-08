@@ -195,7 +195,7 @@ class TestRepository:
         # The old claim is fenced out once the render was claimed again.
         assert not await thumbs.release_for_retry(first, error="late")
 
-    async def test_settle_all_pending_leaves_settled_rows_alone(self, repository, thumbs):
+    async def test_settle_all_pending_leaves_settled_rows_alone(self, repository, thumbs, txn_pool):
         created = await _sent(repository)
         [mine] = [
             c
@@ -204,9 +204,80 @@ class TestRepository:
         ]
         thumb = RenderedThumbnail(mime="image/jpeg", width=768, height=1024, content=THUMB)
         assert await thumbs.mark_ready(mine, thumb)
+        # Index 0 was claimed by the same call; its worker is gone (lease expired).
+        await txn_pool.execute(
+            "UPDATE forge_notification_attachments SET thumb_lease_until = now() - interval '1s' "
+            "WHERE notification_id = $1 AND idx = 0",
+            created.id,
+        )
         assert await thumbs.settle_all_pending(outcome=ThumbnailOutcome.NONE, error="off") >= 1
         stored = await repository.get(created.id)
         assert [(a.thumb_state, a.thumb_error) for a in stored.attachments] == [
             ("none", "off"),
             ("ready", None),
         ]
+
+    async def test_the_sweep_leaves_a_live_lease_alone(self, repository, thumbs):
+        # Codex P2 / Opus L2 (r2): a replica with rendering off must not wipe a render
+        # another replica holds.
+        created = await _sent(repository)
+        [held] = [
+            c
+            for c in await thumbs.claim_pending(limit=10, lease_seconds=60)
+            if c.notification_id == created.id and c.index == 0
+        ]
+        await thumbs.settle_all_pending(outcome=ThumbnailOutcome.NONE, error="off")
+        stored = await repository.get(created.id)
+        assert stored.attachments[0].thumb_state == "pending"
+        thumb = RenderedThumbnail(mime="image/jpeg", width=768, height=1024, content=THUMB)
+        assert await thumbs.mark_ready(held, thumb)
+        stored = await repository.get(created.id)
+        assert stored.attachments[0].thumb_state == "ready"
+
+    async def test_only_the_last_settle_completes_the_notification(self, repository, thumbs):
+        created = await _sent(repository)
+        claimed = sorted(
+            (
+                c
+                for c in await thumbs.claim_pending(limit=10, lease_seconds=60)
+                if c.notification_id == created.id
+            ),
+            key=lambda c: c.index,
+        )
+        thumb = RenderedThumbnail(mime="image/jpeg", width=768, height=1024, content=THUMB)
+        first = await thumbs.mark_ready(claimed[0], thumb)
+        assert (first.applied, first.completed) == (True, False)
+        last = await thumbs.mark_settled(claimed[1], outcome=ThumbnailOutcome.FAILED, error="x")
+        assert (last.applied, last.completed) == (True, True)
+
+
+async def test_concurrent_settles_report_completion_exactly_once(db_pool):
+    """Two settles of one notification's last thumbnails, released together from a
+    held notification lock on real connections: exactly one says it completed it."""
+    import asyncio
+
+    repository = PostgresNotificationRepository(db_pool)
+    thumbs = PostgresNotificationThumbnailRepository(db_pool, max_error_chars=200)
+    created = await _sent(repository)
+    try:
+        claimed = [
+            c
+            for c in await thumbs.claim_pending(limit=50, lease_seconds=60)
+            if c.notification_id == created.id
+        ]
+        assert len(claimed) == 2
+        thumb = RenderedThumbnail(mime="image/jpeg", width=768, height=1024, content=THUMB)
+        async with db_pool.acquire() as holder:
+            transaction = holder.transaction()
+            await transaction.start()
+            await holder.execute(
+                "SELECT 1 FROM forge_notifications WHERE id = $1 FOR NO KEY UPDATE", created.id
+            )
+            settles = asyncio.gather(*(thumbs.mark_ready(c, thumb) for c in claimed))
+            await asyncio.sleep(0.3)  # both are now waiting on the lock
+            await transaction.rollback()
+            results = await settles
+        assert [r.applied for r in results] == [True, True]
+        assert sorted(r.completed for r in results) == [False, True]
+    finally:
+        await db_pool.execute("DELETE FROM forge_notifications WHERE id = $1", created.id)

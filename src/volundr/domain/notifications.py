@@ -939,6 +939,23 @@ class ThumbnailRenderError(Exception):
         self.reason_code = reason_code
 
 
+@dataclass(frozen=True)
+class ThumbSettle:
+    """What one fenced thumbnail settle did.
+
+    ``applied``: the claim was still current and the attachment settled. ``completed``:
+    this settle left the notification with no pending thumbnail, decided under a
+    per-notification lock, so exactly one settle of a notification reports it. It is
+    truthy when it applied.
+    """
+
+    applied: bool
+    completed: bool = False
+
+    def __bool__(self) -> bool:
+        return self.applied
+
+
 class ThumbnailRendererUnavailableError(Exception):
     """The thumbnail renderer cannot run on this host (for example, its workspace
     cannot be created). The message names the setting and the remedy; Forge starts

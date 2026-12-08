@@ -24,7 +24,9 @@ from tests.test_adapters.test_postgres_notifications import (
 )
 from volundr.adapters.outbound.postgres_notifications import (
     CLAIM_PENDING_THUMBS_SQL,
+    COUNT_PENDING_THUMBS_SQL,
     INSERT_ATTACHMENT_SQL,
+    LOCK_NOTIFICATION_THUMBS_SQL,
     MARK_THUMB_READY_SQL,
     MARK_THUMB_SETTLED_SQL,
     RELEASE_THUMB_SQL,
@@ -47,6 +49,7 @@ from volundr.domain.notifications import (
     PendingAttachmentThumb,
     RenderedThumbnail,
     ThumbnailOutcome,
+    ThumbSettle,
     initial_thumb_state,
 )
 from volundr.notification_composition import (
@@ -195,13 +198,16 @@ class TestThumbnailRepository:
             PostgresNotificationThumbnailRepository(pool, max_error_chars=0)
 
     async def test_mark_ready_stores_bytes_digest_and_poster_fenced(self):
-        pool, _ = _pool()
-        pool.execute.return_value = "UPDATE 1"
+        pool, conn = _pool()
+        conn.execute.return_value = "UPDATE 1"
+        conn.fetchval.return_value = 1  # another thumbnail of it is still pending
         pending = _pending()
         repository = PostgresNotificationThumbnailRepository(pool, max_error_chars=100)
         thumb = RenderedThumbnail(mime="image/jpeg", width=768, height=1024, content=THUMB)
-        assert await repository.mark_ready(pending, thumb)
-        assert pool.execute.await_args.args == (
+        assert await repository.mark_ready(pending, thumb) == ThumbSettle(True, False)
+        lock, update = conn.execute.await_args_list
+        assert lock.args == (LOCK_NOTIFICATION_THUMBS_SQL, pending.notification_id)
+        assert update.args == (
             MARK_THUMB_READY_SQL,
             pending.notification_id,
             1,
@@ -214,18 +220,23 @@ class TestThumbnailRepository:
             1024,
         )
         assert "thumb_attempts = $3 AND thumb_state = 'pending'" in MARK_THUMB_READY_SQL
-        pool.execute.return_value = "UPDATE 0"
-        assert not await repository.mark_ready(pending, thumb)
+        assert conn.fetchval.await_args.args == (COUNT_PENDING_THUMBS_SQL, pending.notification_id)
+        conn.fetchval.return_value = 0
+        assert await repository.mark_ready(pending, thumb) == ThumbSettle(True, True)
+        conn.execute.return_value = "UPDATE 0"
+        fenced = await repository.mark_ready(pending, thumb)
+        assert not fenced and not fenced.completed
 
     async def test_mark_settled_scrubs_and_bounds_the_reason(self):
-        pool, _ = _pool()
-        pool.execute.return_value = "UPDATE 1"
+        pool, conn = _pool()
+        conn.execute.return_value = "UPDATE 1"
+        conn.fetchval.return_value = 0
         pending = _pending()
         repository = PostgresNotificationThumbnailRepository(pool, max_error_chars=8)
         assert await repository.mark_settled(
             pending, outcome=ThumbnailOutcome.NONE, error="too\x00 large by far"
-        )
-        args = pool.execute.await_args.args
+        ) == ThumbSettle(True, True)
+        args = conn.execute.await_args.args
         assert args[:5] == (MARK_THUMB_SETTLED_SQL, pending.notification_id, 1, 2, "none")
         assert args[5] == "too� lar"
 
@@ -392,6 +403,25 @@ class TestConfigAndComposition:
         }
         assert create_thumbnail_renderer(settings.notifications.attachments.thumbnails)
 
+    def test_another_adapter_without_kwargs_gets_none_of_the_subprocess_ones(self):
+        # Codex P2 / Opus L1 (r2): the subprocess defaults were the field default, so
+        # any other adapter was handed work_dir, chromium_path … it may not accept.
+        config = NotificationThumbnailsConfig(adapter=f"{__name__}.RecordingRenderer")
+        assert config.kwargs == {}
+        renderer = create_thumbnail_renderer(config)
+        assert set(renderer.kwargs) == {
+            "timeout_seconds",
+            "startup_timeout_seconds",
+            "max_edge",
+            "max_bytes",
+            "viewport_width",
+            "viewport_height",
+            "jpeg_quality",
+            "min_jpeg_quality",
+            "jpeg_quality_step",
+        }
+        assert NotificationThumbnailsConfig().kwargs == DEFAULT_THUMBNAIL_RENDERER_KWARGS
+
     def test_a_class_that_is_not_a_renderer_is_refused(self):
         config = NotificationThumbnailsConfig(adapter=f"{__name__}.NotARenderer", kwargs={})
         with pytest.raises(TypeError, match="not an AttachmentThumbnailRenderer"):
@@ -421,15 +451,40 @@ class TestConfigAndComposition:
         pool.execute.return_value = "UPDATE 3"
         repository = PostgresNotificationThumbnailRepository(pool, max_error_chars=200)
         off = NotificationThumbnails(
-            repository, None, "notifications.attachments.thumbnails.enabled is false"
+            repository,
+            None,
+            "notifications.attachments.thumbnails.enabled is false",
+            opted_out=True,
         )
         assert await off.settle_left_pending() == 3
         sql, state, error = pool.execute.await_args.args
         assert sql == SETTLE_ALL_PENDING_THUMBS_SQL and state == "none"
         assert "thumbnails are off on this Forge" in error
         assert "WHERE thumb_state = 'pending'" in SETTLE_ALL_PENDING_THUMBS_SQL
+        assert "thumb_lease_until IS NULL OR thumb_lease_until <= now()" in (
+            SETTLE_ALL_PENDING_THUMBS_SQL
+        )
         on = NotificationThumbnails(repository, MagicMock())
         assert await on.settle_left_pending() == 0
+
+    async def test_a_renderer_that_cannot_run_here_settles_nothing(self, tmp_path):
+        # Codex P2 / Opus L2 (r2): a local fault is not the operator's decision; other
+        # replicas (or this one, fixed) still render those thumbnails.
+        blocker = tmp_path / "read-only"
+        blocker.write_text("")
+        settings = Settings(
+            notifications={
+                "attachments": {"thumbnails": {"kwargs": {"work_dir": str(blocker / "w")}}}
+            }
+        )
+        built = _compose(settings)
+        assert built.worker is None and built.opted_out is False
+        built.repository = MagicMock()
+        built.repository.settle_all_pending = AsyncMock()
+        assert await built.settle_left_pending() == 0
+        built.repository.settle_all_pending.assert_not_awaited()
+        off = _compose(Settings(notifications={"attachments": {"thumbnails": {"enabled": False}}}))
+        assert off.opted_out is True
 
     async def test_release_for_retry_keeps_it_pending_without_a_lease(self):
         pool, _ = _pool()
