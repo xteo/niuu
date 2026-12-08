@@ -253,7 +253,6 @@ async def test_the_periodic_sweep_clears_the_card_without_any_delivery(tmp_path)
 
 async def test_a_failed_sweep_is_logged_counted_and_the_loop_continues(tmp_path, caplog):
     async with Session(tmp_path, native_control_sweep_interval_s=0.02) as s:
-        await s.person_only_prompt()
         calls = 0
         original = s.transport.sweep_native_controls
 
@@ -264,8 +263,13 @@ async def test_a_failed_sweep_is_logged_counted_and_the_loop_continues(tmp_path,
                 raise RuntimeError("tmux capture exploded")
             return await original()
 
-        s.transport.sweep_native_controls = flaky
+        # Installed before the card opens: an unpatched sweep already in flight when
+        # it is swapped in could otherwise settle the card first (LEX-3081: a sweep
+        # with no card now reads the screen, so one is more often in flight).
         caplog.set_level(logging.ERROR)
+        s.transport.sweep_native_controls = flaky
+        await _wait_until(lambda: calls >= 1, timeout=3.0)
+        await s.person_only_prompt()
         s.cli_times_out_and_denies()
         await _wait_until(lambda: bool(s.dismissals()), timeout=3.0)
         assert s.transport.list_native_controls()["counts"]["sweep_failures"] == 1
