@@ -191,7 +191,8 @@ class Session:
         return step
 
     def declined(self) -> None:
-        """Esc: the tool fails, the turn is interrupted and ends with no Stop hook."""
+        """Esc, as Claude Code 2.1.331 records it: the tool fails and the turn is
+        interrupted, with no Stop hook and no ``turn_duration`` record after it."""
         self.result(answers=None, content=ESC_RESULT, is_error=True)
         self.record(
             {
@@ -205,9 +206,6 @@ class Session:
                     ],
                 },
             }
-        )
-        self.record(
-            {"type": "system", "subtype": "turn_duration", "uuid": "s1", "parentUuid": "u2"}
         )
         self.transport.capture_stdout = COMPOSER
 
@@ -438,6 +436,21 @@ async def test_dismiss_sends_esc_closes_the_card_and_lets_a_message_through(tmp_
         assert not s.transport._turn_active  # Esc ended Claude's turn with no Stop hook
         await s.transport.send_message("next message")
         assert s.transport.loaded_buffers == ["next message"]
+
+
+async def test_a_message_closes_a_331_review_page_with_esc_and_is_delivered(tmp_path):
+    """LEX-2016's close for a message, on 2.1.331: its review page and its declined turn,
+    which ends at the interrupt record (no turn_duration), are both read."""
+    async with Session(tmp_path) as s:
+        await s.ask(BIKE, screen("s04-review"))
+        s.transport.react("Escape", s.declined)
+        await s.transport.send_message("never mind")
+        assert s.keys() == ["Escape", "Enter"]
+        assert s.transport.loaded_buffers == ["never mind"]
+        [receipt] = s.resolved()
+        assert receipt["dismiss_reason"] == "closed_for_message"
+        [block] = s.result_blocks()
+        assert block["metadata"]["dismiss_reason"] == "closed_for_message"
 
 
 async def test_dismiss_on_the_review_page_is_its_cancel(tmp_path):

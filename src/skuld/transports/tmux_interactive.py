@@ -3211,7 +3211,10 @@ class TmuxInteractiveTransport(CLITransport):
                     }
                     and isinstance(record.get("uuid"), str)
                 ):
-                    descendants.add(record["uuid"])
+                    # Claude Code 2.1.331 writes no turn_duration after a declined
+                    # question: this interrupt record is where its turn ends (LEX-3081).
+                    found["turn_completed"] = True
+                    return found
                 continue
             if record.get("type") != "user":
                 continue
