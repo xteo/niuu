@@ -698,6 +698,23 @@ class InMemoryNotificationThumbnailRepository(NotificationThumbnailRepository):
         row.error, row.lease_until = error, None
         return True
 
+    async def release_for_retry(self, pending: PendingAttachmentThumb, *, error: str) -> bool:
+        row = self._claimed(pending)
+        if row is None:
+            return False
+        row.error, row.lease_until = error, None
+        return True
+
+    async def settle_all_pending(self, *, outcome: ThumbnailOutcome, error: str) -> int:
+        settled = 0
+        for row in self.rows.values():
+            if row.state is not NotificationThumbState.PENDING:
+                continue
+            row.state = NotificationThumbState(outcome.value)
+            row.error, row.lease_until = error, None
+            settled += 1
+        return settled
+
     async def get_thumb(self, notification_id: UUID, index: int) -> AttachmentThumbContent | None:
         row = self.rows.get((notification_id, index))
         if row is None or row.stored is None or row.state is not NotificationThumbState.READY:

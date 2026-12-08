@@ -33,12 +33,18 @@ from volundr.adapters.outbound.postgres_notifications import (
     PostgresNotificationDeliveryRepository,
     PostgresNotificationThumbnailRepository,
 )
-from volundr.adapters.outbound.subprocess_thumbnails import SubprocessThumbnailRenderer
-from volundr.config import NotificationImagesConfig, NotificationsConfig, Settings
+from volundr.config import (
+    NotificationImagesConfig,
+    NotificationsConfig,
+    NotificationThumbnailsConfig,
+    Settings,
+)
 from volundr.domain.notification_ports import (
+    AttachmentThumbnailRenderer,
     NotificationImageRepository,
     NotificationRepository,
 )
+from volundr.domain.notifications import ThumbnailOutcome, ThumbnailRendererUnavailableError
 from volundr.domain.ports import DeviceTokenRepository, EventBroadcaster, NotificationChannel
 from volundr.domain.presented_files import PresentedFileQuota, PresentedFileStore
 from volundr.domain.services.notification_attachments import (
@@ -276,6 +282,63 @@ def create_notification_attachment_resolver(
     )
 
 
+@dataclass
+class NotificationThumbnails:
+    """What ``notifications.attachments.thumbnails`` composes to (LEX-3062).
+
+    ``repository`` serves stored thumbnails whenever attachments are on; ``worker``
+    renders new ones, and is ``None`` when rendering is off, with ``disabled_reason``
+    saying why (shown on ``/health``).
+    """
+
+    repository: PostgresNotificationThumbnailRepository
+    worker: NotificationThumbnailWorker | None
+    disabled_reason: str | None = None
+
+    def health(self) -> dict[str, object]:
+        if self.worker is not None:
+            return self.worker.health()
+        return {"enabled": False, "reason": self.disabled_reason}
+
+    async def settle_left_pending(self) -> int:
+        """With rendering off, settle the renders a previous run left pending as
+        ``none``, so none stays pending for ever."""
+        if self.worker is not None:
+            return 0
+        settled = await self.repository.settle_all_pending(
+            outcome=ThumbnailOutcome.NONE,
+            error=f"thumbnails are off on this Forge: {self.disabled_reason}",
+        )
+        if settled:
+            logger.info(
+                "Settled %d attachment thumbnail(s) left pending as none: %s",
+                settled,
+                self.disabled_reason,
+            )
+        return settled
+
+
+def create_thumbnail_renderer(config: NotificationThumbnailsConfig) -> AttachmentThumbnailRenderer:
+    """The configured renderer (``adapter`` + ``kwargs``), given the fields that shape a
+    thumbnail. Raises :class:`ThumbnailRendererUnavailableError` when it cannot run here."""
+    renderer_class = import_class(config.adapter)
+    renderer = renderer_class(
+        timeout_seconds=config.render_timeout_seconds,
+        startup_timeout_seconds=config.startup_timeout_seconds,
+        max_edge=config.max_edge,
+        max_bytes=config.max_bytes,
+        viewport_width=config.viewport_width,
+        viewport_height=config.viewport_height,
+        jpeg_quality=config.jpeg_quality,
+        min_jpeg_quality=config.min_jpeg_quality,
+        jpeg_quality_step=config.jpeg_quality_step,
+        **config.kwargs,
+    )
+    if not isinstance(renderer, AttachmentThumbnailRenderer):
+        raise TypeError(f"{config.adapter} is not an AttachmentThumbnailRenderer")
+    return renderer
+
+
 def create_notification_thumbnail_worker(
     settings: Settings,
     pool: Any,
@@ -284,13 +347,15 @@ def create_notification_thumbnail_worker(
     pinned_path: PinnedPath | None,
     broadcaster: EventBroadcaster | None,
     guild_instance: GuildInstance | None = None,
-) -> tuple[PostgresNotificationThumbnailRepository, NotificationThumbnailWorker | None] | None:
+) -> NotificationThumbnails | None:
     """The thumbnail repository and worker (``notifications.attachments.thumbnails``,
     LEX-3062).
 
     ``None`` when attachments are off or there is no presented-file store holding
-    attachment bytes (``pinned_path`` is ``None``). With ``thumbnails.enabled`` off the
-    repository still serves the thumbnails rendered before, and there is no worker.
+    attachment bytes (``pinned_path`` is ``None``). With ``thumbnails.enabled`` off, or
+    a renderer that cannot run on this host (its workspace cannot be created), the
+    repository still serves the thumbnails rendered before and there is no worker:
+    Forge starts, logs why at error, and ``/health`` says so.
     """
     attachments = settings.notifications.attachments
     config = attachments.thumbnails
@@ -300,26 +365,22 @@ def create_notification_thumbnail_worker(
         pool, max_error_chars=config.max_error_chars
     )
     if not config.enabled:
+        reason = "notifications.attachments.thumbnails.enabled is false"
         logger.info(
-            "Attachment thumbnails disabled (notifications.attachments.thumbnails.enabled="
-            "false): new attachments get none; rendered ones stay served"
+            "Attachment thumbnails disabled (%s): new attachments get none; rendered ones "
+            "stay served",
+            reason,
         )
-        return repository, None
-    renderer = SubprocessThumbnailRenderer(
-        work_dir=config.work_dir,
-        timeout_seconds=config.render_timeout_seconds,
-        warm_up_timeout_seconds=config.warm_up_timeout_seconds,
-        max_edge=config.max_edge,
-        max_bytes=config.max_bytes,
-        viewport_width=config.viewport_width,
-        viewport_height=config.viewport_height,
-        jpeg_quality=config.jpeg_quality,
-        min_jpeg_quality=config.min_jpeg_quality,
-        jpeg_quality_step=config.jpeg_quality_step,
-        chromium_path=config.chromium_path,
-        chromium_sandbox=config.chromium_sandbox,
-        pdftoppm_path=config.pdftoppm_path,
-    )
+        return NotificationThumbnails(repository, None, reason)
+    try:
+        renderer = create_thumbnail_renderer(config)
+    except ThumbnailRendererUnavailableError as exc:
+        logger.error(
+            "Attachment thumbnails are off: %s. New attachments get none; rendered ones "
+            "stay served",
+            exc,
+        )
+        return NotificationThumbnails(repository, None, str(exc))
     worker = NotificationThumbnailWorker(
         repository,
         notifications,
@@ -327,12 +388,12 @@ def create_notification_thumbnail_worker(
         pinned_path,
         ThumbnailWorkerSettings(
             poll_interval_seconds=config.poll_interval_seconds,
-            batch_size=config.batch_size,
             lease_seconds=config.lease_seconds,
-            render_timeout_seconds=config.render_timeout_seconds,
+            render_budget_seconds=config.startup_timeout_seconds + config.render_timeout_seconds,
             max_concurrent_renders=config.max_concurrent_renders,
+            max_attempts=config.max_attempts,
         ),
         broadcaster=broadcaster,
         guild_instance=guild_instance,
     )
-    return repository, worker
+    return NotificationThumbnails(repository, worker)

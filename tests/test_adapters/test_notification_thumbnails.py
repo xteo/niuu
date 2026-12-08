@@ -12,22 +12,25 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from datetime import timedelta
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from identity.adapters.identity import EnvoyHeaderAuthenticationAdapter
-from niuu.domain.notifications import AttachmentKind
+from niuu.domain.notifications import AttachmentKind, NotificationImageRef
 from tests.conftest import InMemorySessionRepository, MockPodManager
-from tests.support.notifications import InMemoryNotificationStore
+from tests.support.notifications import InMemoryImageRow, InMemoryNotificationStore
 from tests.test_adapters.test_rest_notifications import OwnerOnly, headers
 from volundr.adapters.inbound.rest_notifications import create_notifications_router
 from volundr.adapters.outbound.local_presented_files import LocalPresentedFileStore
 from volundr.domain.models import Session
 from volundr.domain.notification_ports import AttachmentThumbnailRenderer
 from volundr.domain.notifications import (
+    NotificationImageState,
     NotificationThumbState,
     RenderedThumbnail,
     ThumbnailOutcome,
@@ -96,20 +99,7 @@ class Env:
             unreferenced_grace_seconds=86400.0,
             fetch_deadline_seconds=60.0,
         )
-        self.worker = NotificationThumbnailWorker(
-            self.store.thumbs,
-            self.store.feed,
-            self.renderer,
-            self.files.get_pinned,
-            ThumbnailWorkerSettings(
-                poll_interval_seconds=30.0,
-                batch_size=8,
-                lease_seconds=60.0,
-                render_timeout_seconds=1.0,
-                max_concurrent_renders=2,
-            ),
-            broadcaster=self.broadcaster,  # type: ignore[arg-type]
-        )
+        self.worker = self.make_worker()
         self.service = NotificationService(
             self.store.feed,
             self.store.rule_repo,
@@ -140,6 +130,34 @@ class Env:
             )
         )
         self.client = TestClient(app)
+
+    def make_worker(
+        self, renderer: AttachmentThumbnailRenderer | None = None, **settings: float
+    ) -> NotificationThumbnailWorker:
+        values = {
+            "poll_interval_seconds": 30.0,
+            "lease_seconds": 60.0,
+            "render_budget_seconds": 6.0,
+            "max_concurrent_renders": 2,
+            "max_attempts": 2,
+            **settings,
+        }
+        return NotificationThumbnailWorker(
+            self.store.thumbs,
+            self.store.feed,
+            renderer or self.renderer,
+            self.files.get_pinned,
+            ThumbnailWorkerSettings(**values),  # type: ignore[arg-type]
+            broadcaster=self.broadcaster,  # type: ignore[arg-type]
+        )
+
+    def expire_leases(self) -> None:
+        for row in self.store.thumb_rows.values():
+            if row.lease_until is not None:
+                row.lease_until -= timedelta(hours=1)
+
+    def announced(self, nid: str) -> int:
+        return sum(1 for event in self.broadcaster.events if event.data["id"] == nid)
 
     async def session(self, owner: str = "owner-a") -> Session:
         session = Session(name=f"{owner}-s", owner_id=owner, tenant_id="tenant-a")
@@ -306,9 +324,9 @@ class TestWorkerAndFeed:
 
     async def test_a_failed_render_settles_failed_and_announces_nothing(self, env):
         env.renderer.errors[AttachmentKind.HTML] = ThumbnailRenderError(
-            "rendering the html thumbnail took longer than …render_timeout_seconds=1",
+            "the html renderer crashed (exit -11)",
             outcome=ThumbnailOutcome.FAILED,
-            reason_code="timed_out",
+            reason_code="render_failed",
         )
         session = await env.session()
         sent = await env.send(session, [("report.html", HTML)])
@@ -316,8 +334,9 @@ class TestWorkerAndFeed:
         await env.worker.run_once()
         [row] = env.store.thumb_rows.values()
         assert row.state is NotificationThumbState.FAILED
-        assert "render_timeout_seconds" in row.error
-        assert (env.worker.stats.failed, env.worker.stats.timed_out) == (1, 1)
+        assert "crashed" in row.error
+        assert (env.worker.stats.failed, env.worker.stats.timed_out) == (1, 0)
+        assert len(env.renderer.calls) == 1  # not retried: only a timeout is
         assert env.broadcaster.events[before:] == []
         # The send and the attachment itself are unaffected.
         item = env.item(sent["id"])
@@ -427,24 +446,235 @@ class TestWorkerAndFeed:
         await env.worker.stop()  # no task: nothing to do
         health = env.worker.health()
         assert health["rendered"] == 1 and health["renderer"] == {"fake": True}
+        assert health["enabled"] is True
 
-    def test_settings_require_a_lease_longer_than_a_render(self):
-        with pytest.raises(ValueError, match="lease"):
-            ThumbnailWorkerSettings(
-                poll_interval_seconds=1,
-                batch_size=1,
-                lease_seconds=1,
-                render_timeout_seconds=1,
-                max_concurrent_renders=1,
-            )
-        with pytest.raises(ValueError, match="at least 1"):
-            ThumbnailWorkerSettings(
-                poll_interval_seconds=1,
-                batch_size=0,
-                lease_seconds=2,
-                render_timeout_seconds=1,
-                max_concurrent_renders=1,
-            )
+    @pytest.mark.parametrize(
+        ("changes", "message"),
+        [
+            ({"lease_seconds": 6.0}, "lease_seconds must exceed"),
+            ({"max_concurrent_renders": 0}, "at least 1"),
+            ({"max_attempts": 0}, "at least 1"),
+            ({"poll_interval_seconds": 0}, "positive"),
+        ],
+    )
+    def test_settings_require_a_lease_longer_than_a_whole_render(self, changes, message):
+        values = {
+            "poll_interval_seconds": 1.0,
+            "lease_seconds": 60.0,
+            "render_budget_seconds": 6.0,
+            "max_concurrent_renders": 1,
+            "max_attempts": 1,
+        }
+        with pytest.raises(ValueError, match=message):
+            ThumbnailWorkerSettings(**{**values, **changes})  # type: ignore[arg-type]
+
+
+class Gate(FakeRenderer):
+    """Renders the kinds in ``held`` only once ``release`` is set; counts renders."""
+
+    def __init__(self, delay: float = 0.0, held: tuple[AttachmentKind, ...] = ()) -> None:
+        super().__init__()
+        self.delay = delay
+        self.held = held
+        self.release = asyncio.Event()
+        self.running = 0
+        self.peak = 0
+
+    async def render(self, kind, source):
+        self.running += 1
+        self.peak = max(self.peak, self.running)
+        try:
+            if kind in self.held:
+                await self.release.wait()
+            await asyncio.sleep(self.delay)
+            return await super().render(kind, source)
+        finally:
+            self.running -= 1
+
+
+class TestReviewR1:
+    """LEX-3062 review r1: leases, announce ordering, retries and stop."""
+
+    async def test_leases_start_with_the_render_so_two_workers_render_each_once(self, env):
+        # Codex P2: 8 attachments at concurrency 2 with a lease shorter than the whole
+        # batch reproduced 14 renders and fenced-out results. Claims are now sized to
+        # the free slots, so a lease only ever covers a running render.
+        # Each render takes 0.1 s; the eight at concurrency 2 take 0.4 s, longer than
+        # the 0.25 s lease: leasing them all up front lets the second worker take
+        # over renders still waiting their turn.
+        gate = Gate(delay=0.1)
+        settings = {"lease_seconds": 0.25, "render_budget_seconds": 0.2}
+        first, second = env.make_worker(gate, **settings), env.make_worker(gate, **settings)
+        session = await env.session()
+        for batch in range(2):
+            files = [(f"p{batch}{i}.png", PNG + bytes([batch, i])) for i in range(4)]
+            await env.send(session, files, key=f"k{batch}")
+
+        async def keep_polling(worker: NotificationThumbnailWorker) -> None:
+            for _ in range(80):
+                await worker.run_once()
+                await asyncio.sleep(0.01)
+
+        await asyncio.gather(first.run_once(), keep_polling(second))
+        assert len(gate.calls) == 8
+        assert first.stats.rendered + second.stats.rendered == 8
+        assert first.stats.claimed + second.stats.claimed == 8
+        assert {row.state for row in env.store.thumb_rows.values()} == {
+            NotificationThumbState.READY
+        }
+
+    async def test_a_claim_never_waits_for_a_slot(self, env):
+        gate = Gate(held=(AttachmentKind.IMAGE,))
+        worker = env.make_worker(gate)
+        session = await env.session()
+        await env.send(session, [(f"p{i}.png", PNG + bytes([i])) for i in range(5)])
+        task = asyncio.create_task(worker.run_once())
+        for _ in range(100):
+            if gate.running == 2:
+                break
+            await asyncio.sleep(0.005)
+        leased = [row for row in env.store.thumb_rows.values() if row.lease_until is not None]
+        assert len(leased) == 2  # only the two rendering, not the whole queue
+        gate.release.set()
+        assert await task == 5
+        assert gate.peak == 2
+
+    async def test_nothing_is_announced_while_the_notification_image_is_pending(self, env):
+        # Opus M2: the image worker announces once the image settles; a thumbnail
+        # settling first must not publish the card with its image still pending.
+        session = await env.session()
+        sent = await env.send(session, [("a.png", PNG)])
+        nid = UUID(sent["id"])
+        env.store.image_rows[nid] = InMemoryImageRow(
+            notification_id=nid,
+            session_id=session.id,
+            ref=NotificationImageRef(url="https://example.invalid/i.png"),
+            created_at=env.store.clock(),
+        )
+        before = len(env.broadcaster.events)
+        await env.worker.run_once()
+        [row] = env.store.thumb_rows.values()
+        assert row.state is NotificationThumbState.READY
+        assert env.broadcaster.events[before:] == []
+        # What the image worker announces later already carries the thumbnail.
+        env.store.image_rows[nid].state = NotificationImageState.READY
+        stored = await env.store.feed.get(nid)
+        assert stored.attachments[0].thumb_ready
+
+    async def test_each_notification_is_announced_when_its_own_thumbnails_settle(self, env):
+        # Opus L5: a quick thumbnail is not held back by a slow one of another
+        # notification claimed alongside it.
+        gate = Gate(held=(AttachmentKind.HTML,))
+        worker = env.make_worker(gate)
+        session = await env.session()
+        slow = await env.send(session, [("report.html", HTML)], key="slow")
+        quick = await env.send(session, [("a.png", PNG)], key="quick")
+        env.broadcaster.events.clear()  # the sends' own announcements
+        task = asyncio.create_task(worker.run_once())
+        for _ in range(100):
+            if env.announced(quick["id"]):
+                break
+            await asyncio.sleep(0.005)
+        assert env.announced(quick["id"]) == 1
+        assert env.announced(slow["id"]) == 0
+        gate.release.set()
+        await task
+        assert env.announced(slow["id"]) == 1
+        assert worker.stats.announced == 2
+
+    async def test_a_notification_is_announced_once_its_last_thumbnail_settles(self, env):
+        gate = Gate(held=(AttachmentKind.HTML,))
+        worker = env.make_worker(gate)
+        session = await env.session()
+        sent = await env.send(session, [("a.png", PNG), ("report.html", HTML)])
+        env.broadcaster.events.clear()  # the send's own announcement
+        task = asyncio.create_task(worker.run_once())
+        for _ in range(100):
+            if worker.stats.rendered == 1:
+                break
+            await asyncio.sleep(0.005)
+        assert env.announced(sent["id"]) == 0  # the HTML one is still pending
+        gate.release.set()
+        await task
+        assert env.announced(sent["id"]) == 1
+
+    async def test_a_timeout_is_tried_once_more_then_settles_failed(self, env):
+        env.renderer.errors[AttachmentKind.HTML] = ThumbnailRenderError(
+            "rendering the html thumbnail took longer than …render_timeout_seconds=1",
+            outcome=ThumbnailOutcome.FAILED,
+            reason_code="timed_out",
+        )
+        session = await env.session()
+        await env.send(session, [("report.html", HTML)])
+        await env.worker.run_once()
+        [row] = env.store.thumb_rows.values()
+        assert row.state is NotificationThumbState.PENDING
+        assert row.lease_until is None  # released: claimed again at once
+        assert "render_timeout_seconds" in row.error
+        assert (env.worker.stats.retried, env.worker.stats.timed_out) == (1, 1)
+        await env.worker.run_once()
+        assert row.state is NotificationThumbState.FAILED
+        assert (env.worker.stats.failed, env.worker.stats.timed_out) == (1, 2)
+        assert len(env.renderer.calls) == 2
+
+    async def test_a_timeout_then_a_success_is_ready(self, env):
+        class SlowOnce(FakeRenderer):
+            async def render(self, kind, source):
+                if not self.calls:
+                    self.calls.append((kind, b""))
+                    raise ThumbnailRenderError(
+                        "took longer", outcome=ThumbnailOutcome.FAILED, reason_code="timed_out"
+                    )
+                return await super().render(kind, source)
+
+        worker = env.make_worker(SlowOnce())
+        session = await env.session()
+        await env.send(session, [("a.png", PNG)])
+        await worker.run_once()
+        await worker.run_once()
+        [row] = env.store.thumb_rows.values()
+        assert row.state is NotificationThumbState.READY
+
+    async def test_a_defect_is_retried_until_max_attempts_then_settles_failed(self, env, caplog):
+        # Opus L1: no retry for ever every lease.
+        class Exploding(FakeRenderer):
+            async def render(self, kind, source):
+                self.calls.append((kind, b""))
+                raise RuntimeError("bug")
+
+        exploding = Exploding()
+        worker = env.make_worker(exploding)
+        session = await env.session()
+        await env.send(session, [("a.png", PNG)])
+        [row] = env.store.thumb_rows.values()
+        for _ in range(2):
+            await worker.run_once()
+            assert row.state is NotificationThumbState.PENDING
+            env.expire_leases()
+        with caplog.at_level("ERROR"):
+            await worker.run_once()
+        assert row.state is NotificationThumbState.FAILED
+        assert "max_attempts=2" in row.error
+        assert len(exploding.calls) == 2  # the third claim does not render
+        assert (worker.stats.attempts_exhausted, worker.stats.loop_errors) == (1, 2)
+        assert any("attempts_exhausted" in r.getMessage() for r in caplog.records)
+
+    async def test_stop_lets_a_running_render_finish_and_settle(self, env):
+        # Opus L4: stop waited only render_timeout_seconds and cancelled the batch.
+        gate = Gate(delay=0.3)
+        worker = env.make_worker(gate, render_budget_seconds=0.1, lease_seconds=5.0)
+        session = await env.session()
+        await worker.start()
+        await env.send(session, [("a.png", PNG)])
+        worker.wake()
+        for _ in range(100):
+            if gate.running:
+                break
+            await asyncio.sleep(0.005)
+        await worker.stop()
+        [row] = env.store.thumb_rows.values()
+        assert row.state is NotificationThumbState.READY
+        assert worker.stats.rendered == 1
 
 
 class TestThumbRoute:

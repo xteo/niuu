@@ -397,19 +397,37 @@ office, other) get none: the app draws a type glyph.
 | HTML | The top 1024x1366 of the page in headless Chromium: JavaScript off, every request but the document itself refused (no images, styles, fonts, frames or redirects from the network or the disk). |
 | Markdown | Rendered (CommonMark, tables, strikethrough; raw HTML escaped) in the Lexi preview style, then as HTML. |
 
-Each render runs as its own process group (`python -I -m volundr.thumbnail_render`, or
-`niuu platform thumbnail-render` in a compiled binary) with only `HOME`, `PATH`, `LANG`
-and `TMPDIR` in its environment, under a hard deadline (`render_timeout_seconds`, 1 s);
-past it every process of the render (Chromium and pdftoppm included) is killed. Chromium
-runs with its own sandbox and a throwaway profile under `work_dir`. The result is
-re-encoded until it fits `max_bytes` (512 KiB): PNG when it has transparency and fits,
-else JPEG from `jpeg_quality` down to `min_jpeg_quality`.
+Each render runs as its own process group (`python -P -s -m volundr.thumbnail_render`
+with `PYTHONPATH` set to the tree the Forge itself imported, so the program is always the
+server's own code; or `niuu platform thumbnail-render` in a compiled binary) with only
+`HOME`, `PATH`, `LANG`, `TMPDIR` and `PYTHONPATH` in its environment. It has two hard
+deadlines: `startup_timeout_seconds` (5 s) to load and say it is ready, then
+`render_timeout_seconds` (1 s) for the render itself, counted from the request, so a
+slow start (a compiled binary unpacking) never eats the render's second. Past either,
+every process of the render (Chromium and pdftoppm included) is killed. Image and PDF
+renders also run under `RLIMIT_AS` (`memory_limit_bytes`) and `RLIMIT_FSIZE`, Pillow
+decodes only PNG, JPEG, GIF, WebP and HEIF, and an image over `max_image_pixels` is
+refused (`too_many_pixels`). Chromium runs with its own sandbox and a throwaway profile
+under `work_dir`. The result is re-encoded until it fits `max_bytes` (512 KiB): PNG when
+it has transparency and fits, else JPEG from `jpeg_quality` down by `jpeg_quality_step`,
+always ending at `min_jpeg_quality` (85, 75, 65, 55, 45, 40).
+
+The worker claims a render only when one of its `max_concurrent_renders` slots is free,
+so a lease covers one running render and never a wait in the queue. A timed-out render is
+tried again at once while it has attempts left (`max_attempts`, 2); an unexpected error
+leaves the claim to be retried after its lease; a render claimed more than `max_attempts`
+times settles `failed` (`attempts_exhausted`, counted). Stopping Forge lets the renders
+in flight finish and settle.
 
 Each attachment's `thumb_state` is `pending`, `ready`, `failed` (refused, crashed or
 timed out; `thumb_error` says why, and it is logged at error) or `none` (no thumbnail for
 the kind, or it could not fit `max_bytes`: logged at error and counted as `too_large`).
-The feed's `thumb_url` and `poster: {w, h}` are set only when it is `ready`, and the
-notification is announced again on the live stream then. `GET
+The feed's `thumb_url` and `poster: {w, h}` are set only when it is `ready`. When the
+last pending thumbnail of a notification settles and one is ready, the notification is
+announced again on the live stream; while the notification's own image is still pending
+it is not (the image worker announces it once the image settles, with the thumbnails
+stored by then). A client that missed that announcement sees the thumbnail on its next
+read of the feed (a settle does not move `seq`, as for images). `GET
 /notifications/{id}/attachments/{i}/thumb` serves it (same read access as the
 attachment, `nosniff`, `Cache-Control: private, max-age=86400, immutable`, `ETag` = its
 sha256, 304) and answers 404 otherwise. Thumbnails are kept as long as the attachment.
@@ -422,32 +440,53 @@ that does not exist stops Forge at start. At start the renderer renders one Mark
 (`warm_up_timeout_seconds`) so its font caches exist before the first real render;
 `renderer.warmed_up` shows whether that worked.
 
-`GET /health` shows `notification_thumbnails`: `claimed`, `rendered`, `failed`,
-`timed_out`, `none`, `too_large`, `unavailable`, `missing_bytes`, `loop_errors` and the
-`renderer` (tools found, sandbox, deadline, warm-up).
+The renderer's `work_dir` must be writable. When it cannot be created (a read-only root
+filesystem), Forge still starts: thumbnails are off, one error line names
+`notifications.attachments.thumbnails.kwargs.work_dir`, and `/health` shows
+`notification_thumbnails: {"enabled": false, "reason": …}`. The Helm chart puts it on
+the `/tmp` scratch volume (`notificationThumbnails.workDir`,
+`/tmp/notification-thumbnails`). Whenever rendering is off (`enabled: false` or that
+case), renders left pending by an earlier run are settled `none` at start.
+
+`GET /health` shows `notification_thumbnails`: `enabled`, `claimed`, `rendered`,
+`failed`, `timed_out`, `retried`, `attempts_exhausted`, `none`, `too_large`,
+`unavailable`, `missing_bytes`, `announced`, `loop_errors` and the `renderer` (tools
+found, sandbox, deadlines, warm-up).
+
+The renderer is a dynamic adapter: `adapter` is its class path and `kwargs` its own
+settings. It is also given `timeout_seconds` (= `render_timeout_seconds`),
+`startup_timeout_seconds`, `max_edge`, `max_bytes`, the JPEG qualities and the viewport.
+For the default renderer, keys set in `kwargs` replace its defaults one by one.
 
 ```yaml
 notifications:
   attachments:
     thumbnails:
       enabled: true                 # off: new attachments get none; rendered ones stay served
-      render_timeout_seconds: 1.0   # hard deadline per render; past it: failed (timed_out)
-      warm_up_timeout_seconds: 30.0
+      adapter: volundr.adapters.outbound.subprocess_thumbnails.SubprocessThumbnailRenderer
+      kwargs:                       # the default renderer's own settings (defaults shown)
+        work_dir: ~/.niuu/notification-thumbnails   # must be writable (Helm: /tmp/...)
+        warm_up_timeout_seconds: 30.0
+        chromium_path: ""           # empty: look for one
+        chromium_sandbox: true      # off only where Chromium's sandbox cannot start
+        pdftoppm_path: ""           # empty: the one on PATH
+        memory_limit_bytes: 2147483648   # RLIMIT_AS of image and PDF renders
+        max_image_pixels: 64000000  # more: failed (too_many_pixels)
+        max_reported_blocked_urls: 10    # refused requests listed per render (all counted)
+        max_reported_url_chars: 200
+      render_timeout_seconds: 1.0   # hard deadline per render, from the request
+      startup_timeout_seconds: 5.0  # hard deadline for the renderer to load
+      max_attempts: 2               # a timeout is tried once more
       max_concurrent_renders: 2     # each HTML/Markdown render is one Chromium
-      batch_size: 8
       poll_interval_seconds: 30.0   # a send wakes the worker at once
-      lease_seconds: 60.0           # > render_timeout_seconds
+      lease_seconds: 60.0           # > startup_timeout_seconds + render_timeout_seconds
       max_edge: 1024
       max_bytes: 524288             # over it even at min_jpeg_quality: none (too_large)
       jpeg_quality: 85
-      min_jpeg_quality: 40
+      min_jpeg_quality: 40          # always tried last
       jpeg_quality_step: 10
       viewport_width: 1024
       viewport_height: 1366
-      chromium_path: ""             # empty: look for one
-      chromium_sandbox: true        # off only where Chromium's sandbox cannot start
-      pdftoppm_path: ""             # empty: the one on PATH
-      work_dir: ~/.niuu/notification-thumbnails
       max_error_chars: 1000
 ```
 

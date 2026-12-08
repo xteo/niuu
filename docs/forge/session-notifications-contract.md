@@ -623,7 +623,10 @@ px long side; PDF: page 1; HTML: the top 1024x1366 with JavaScript off and no ne
 Markdown: rendered in the Lexi preview style, then as HTML), at most 512 KiB, PNG or
 JPEG. The send never waits for it. When it is ready the item's `thumb_url` becomes
 `/api/v1/forge/notifications/{id}/attachments/{i}/thumb` and `poster` its `{w, h}`, and
-the item is sent again on the live stream (`session_notification`, same `id`).
+the item is sent again on the live stream (`session_notification`, same `id`) once
+the last of its pending thumbnails has settled, and not while its `image` is still
+`pending` (the image's own announcement then carries the thumbnails). A settle does not
+move `seq`: a client that missed the live event sees the thumbnail on its next read.
 `GET …/attachments/{i}/thumb` answers 200 with the bytes (read access as the
 attachment, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`,
 `Cache-Control: private, max-age=86400, immutable`, `ETag: "<sha256 of the

@@ -939,6 +939,12 @@ class ThumbnailRenderError(Exception):
         self.reason_code = reason_code
 
 
+class ThumbnailRendererUnavailableError(Exception):
+    """The thumbnail renderer cannot run on this host (for example, its workspace
+    cannot be created). The message names the setting and the remedy; Forge starts
+    without rendering thumbnails and says so on ``/health``."""
+
+
 @dataclass(frozen=True)
 class NotificationImageContent:
     """Stored image bytes as the image route serves them."""
