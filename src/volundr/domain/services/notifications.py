@@ -53,11 +53,14 @@ from volundr.domain.notification_ports import (
     NotificationRecorder,
     NotificationRepository,
     NotificationRuleRepository,
+    NotificationThumbnailRepository,
+    NotificationThumbnailScheduler,
 )
 from volundr.domain.notifications import (
     INTEGRATION_SINK,
     RESIDENT_ID_KEY,
     RESIDENT_SESSION_ID_KEY,
+    AttachmentThumbContent,
     Notification,
     NotificationAttachment,
     NotificationAttachmentError,
@@ -75,8 +78,10 @@ from volundr.domain.notifications import (
     NotificationRuleSpec,
     NotificationScope,
     NotificationSinkInfo,
+    NotificationThumbState,
     NotificationValidationError,
     attention_push_rule,
+    initial_thumb_state,
 )
 from volundr.domain.ports import EventBroadcaster, IntegrationRepository
 from volundr.domain.push import APNS_MAX_COLLAPSE_ID_BYTES
@@ -262,6 +267,8 @@ class NotificationService(NotificationRecorder):
         question_host: str = "",
         attachments_enabled: bool = True,
         attachments: NotificationAttachmentResolver | None = None,
+        thumbnails: NotificationThumbnailRepository | None = None,
+        thumbnail_scheduler: NotificationThumbnailScheduler | None = None,
     ) -> None:
         if attention_retire_page_size < 1:
             raise ValueError("attention_retire_page_size must be positive")
@@ -311,6 +318,15 @@ class NotificationService(NotificationRecorder):
         # attachments is refused with the remedy; old-shape sends are unchanged.
         self._attachments_enabled = attachments_enabled
         self._attachments = attachments if attachments_enabled else None
+        # LEX-3062. ``thumbnails`` serves the thumbnails rendered so far; the scheduler
+        # renders new ones. No scheduler: notifications.attachments.thumbnails.enabled is
+        # off (an operator's decision), so new attachments are recorded with none, and
+        # thumbnails already rendered stay served. A scheduler with nothing to read its
+        # renders back is a wiring defect.
+        if thumbnail_scheduler is not None and thumbnails is None:
+            raise ValueError("a thumbnail_scheduler needs the thumbnails repository")
+        self._thumbnails = thumbnails if self._attachments is not None else None
+        self._thumbnail_scheduler = thumbnail_scheduler if self._thumbnails is not None else None
         longest = question_ref(question_host, UUID(int=0))
         if questions is not None and len(longest.encode("utf-8")) > APNS_MAX_COLLAPSE_ID_BYTES:
             raise ValueError(
@@ -724,6 +740,38 @@ class NotificationService(NotificationRecorder):
             )
         return attachment, path
 
+    @property
+    def thumbnails_enabled(self) -> bool:
+        """Whether new attachments get thumbnails rendered."""
+        return self._thumbnail_scheduler is not None
+
+    async def attachment_thumb(
+        self, principal: Principal, notification_id: UUID, index: int
+    ) -> AttachmentThumbContent:
+        """One attachment's thumbnail, for whoever may read the item (LEX-3062).
+
+        Raises :class:`NotificationNotFoundError` unless the thumbnail is ``ready``.
+        Like the attachment, it works after the session is deleted.
+        """
+        notification = await self._repository.get(notification_id)
+        scope = NotificationScope.for_principal(principal)
+        if notification is None or not scope.allows(notification.owner_id, notification.tenant_id):
+            raise NotificationNotFoundError(f"Notification not found: {notification_id}")
+        attachment = next((a for a in notification.attachments if a.index == index), None)
+        if attachment is None:
+            raise NotificationNotFoundError(
+                f"Notification {notification_id} has no attachment {index}"
+            )
+        content = None
+        if self._thumbnails is not None and attachment.thumb_ready:
+            content = await self._thumbnails.get_thumb(notification_id, index)
+        if content is None:
+            raise NotificationNotFoundError(
+                f"Attachment {index} of notification {notification_id} has no thumbnail "
+                f"(thumb_state {attachment.thumb_state.value})"
+            )
+        return content
+
     def burst_candidate(
         self,
         session: Session,
@@ -835,6 +883,23 @@ class NotificationService(NotificationRecorder):
         known = await self._repository.existing_ids(pending)
         return [c if c.id in known else await self._resolve_refs(c, holds) for c in candidates]
 
+    def _with_thumb_states(self, candidate: NotificationCandidate) -> NotificationCandidate:
+        """Record renderable attachments as ``pending`` thumbnails (LEX-3062)."""
+        if self._thumbnail_scheduler is None or not candidate.attachments:
+            return candidate
+        return candidate.model_copy(
+            update={
+                "attachments": [
+                    attachment.model_copy(
+                        update={
+                            "thumb_state": initial_thumb_state(attachment.kind, attachment.state)
+                        }
+                    )
+                    for attachment in candidate.attachments
+                ]
+            }
+        )
+
     async def _record(self, candidates: list[NotificationCandidate]) -> list[Notification]:
         if not candidates:
             return []
@@ -843,6 +908,7 @@ class NotificationService(NotificationRecorder):
         holds: list[str] = []
         try:
             candidates = await self._resolve_new_refs(candidates, holds)
+            candidates = [self._with_thumb_states(candidate) for candidate in candidates]
             created = await self._repository.project(candidates)
         finally:
             if holds and self._attachments is not None:
@@ -860,6 +926,14 @@ class NotificationService(NotificationRecorder):
             await self._broadcast(notification)
         if images_pending:
             self._image_scheduler.wake()
+        if self._thumbnail_scheduler is not None and any(
+            attachment.thumb_state is NotificationThumbState.PENDING
+            for notification in created
+            for attachment in notification.attachments
+        ):
+            # Rendered in the background; the notification is already recorded and
+            # announced, and is announced again when a thumbnail is ready.
+            self._thumbnail_scheduler.wake()
         for notification in created:
             await self._apply_resolutions(notification)
             await self._apply_supersedes(notification)

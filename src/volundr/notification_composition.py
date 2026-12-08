@@ -1,5 +1,6 @@
-"""Composition of Forge notification delivery (sinks, the resolver and the dispatcher)
-and of the image worker that copies attached images.
+"""Composition of Forge notification delivery (sinks, the resolver and the dispatcher),
+of the image worker that copies attached images and of the thumbnail worker that renders
+attachment posters.
 
 Kept out of ``main.py`` so the wiring can be built (and tested) from config alone.
 """
@@ -30,7 +31,9 @@ from volundr.adapters.outbound.pillow_notification_images import (
 )
 from volundr.adapters.outbound.postgres_notifications import (
     PostgresNotificationDeliveryRepository,
+    PostgresNotificationThumbnailRepository,
 )
+from volundr.adapters.outbound.subprocess_thumbnails import SubprocessThumbnailRenderer
 from volundr.config import NotificationImagesConfig, NotificationsConfig, Settings
 from volundr.domain.notification_ports import (
     NotificationImageRepository,
@@ -50,6 +53,11 @@ from volundr.domain.services.notification_dispatcher import (
 from volundr.domain.services.notification_images import (
     ImageWorkerSettings,
     NotificationImageWorker,
+)
+from volundr.domain.services.notification_thumbnails import (
+    NotificationThumbnailWorker,
+    PinnedPath,
+    ThumbnailWorkerSettings,
 )
 from volundr.domain.standby_links import StandbyImageLinks
 
@@ -266,3 +274,65 @@ def create_notification_attachment_resolver(
         unreferenced_grace_seconds=config.unreferenced_grace_seconds,
         fetch_deadline_seconds=config.fetch_timeout_seconds,
     )
+
+
+def create_notification_thumbnail_worker(
+    settings: Settings,
+    pool: Any,
+    *,
+    notifications: NotificationRepository,
+    pinned_path: PinnedPath | None,
+    broadcaster: EventBroadcaster | None,
+    guild_instance: GuildInstance | None = None,
+) -> tuple[PostgresNotificationThumbnailRepository, NotificationThumbnailWorker | None] | None:
+    """The thumbnail repository and worker (``notifications.attachments.thumbnails``,
+    LEX-3062).
+
+    ``None`` when attachments are off or there is no presented-file store holding
+    attachment bytes (``pinned_path`` is ``None``). With ``thumbnails.enabled`` off the
+    repository still serves the thumbnails rendered before, and there is no worker.
+    """
+    attachments = settings.notifications.attachments
+    config = attachments.thumbnails
+    if not attachments.enabled or pinned_path is None:
+        return None
+    repository = PostgresNotificationThumbnailRepository(
+        pool, max_error_chars=config.max_error_chars
+    )
+    if not config.enabled:
+        logger.info(
+            "Attachment thumbnails disabled (notifications.attachments.thumbnails.enabled="
+            "false): new attachments get none; rendered ones stay served"
+        )
+        return repository, None
+    renderer = SubprocessThumbnailRenderer(
+        work_dir=config.work_dir,
+        timeout_seconds=config.render_timeout_seconds,
+        warm_up_timeout_seconds=config.warm_up_timeout_seconds,
+        max_edge=config.max_edge,
+        max_bytes=config.max_bytes,
+        viewport_width=config.viewport_width,
+        viewport_height=config.viewport_height,
+        jpeg_quality=config.jpeg_quality,
+        min_jpeg_quality=config.min_jpeg_quality,
+        jpeg_quality_step=config.jpeg_quality_step,
+        chromium_path=config.chromium_path,
+        chromium_sandbox=config.chromium_sandbox,
+        pdftoppm_path=config.pdftoppm_path,
+    )
+    worker = NotificationThumbnailWorker(
+        repository,
+        notifications,
+        renderer,
+        pinned_path,
+        ThumbnailWorkerSettings(
+            poll_interval_seconds=config.poll_interval_seconds,
+            batch_size=config.batch_size,
+            lease_seconds=config.lease_seconds,
+            render_timeout_seconds=config.render_timeout_seconds,
+            max_concurrent_renders=config.max_concurrent_renders,
+        ),
+        broadcaster=broadcaster,
+        guild_instance=guild_instance,
+    )
+    return repository, worker

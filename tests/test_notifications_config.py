@@ -56,7 +56,7 @@ def test_composition_builds_service_from_config():
             ]
         }
     )
-    service, image_worker = _create_notification_service(
+    service, image_worker, thumbnail_worker = _create_notification_service(
         settings,
         MagicMock(),
         broadcaster=MagicMock(),
@@ -65,6 +65,9 @@ def test_composition_builds_service_from_config():
     )
     assert [(s.name, s.label) for s in service._sinks] == [("ops", "Ops"), ("page", "page")]
     assert service._image_scheduler is image_worker
+    # No presented-file store holds attachment bytes here: no thumbnails (LEX-3062).
+    assert thumbnail_worker is None
+    assert service.thumbnails_enabled is False
     assert image_worker._settings.fetch_timeout_seconds == (
         settings.notifications.images.fetch_timeout_seconds
     )

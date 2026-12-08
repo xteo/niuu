@@ -539,6 +539,9 @@ sleipnir:
 #       default_rate_limit: {max_count: 60, window_seconds: 3600}
 #     images: {allow_private_networks: false, thumbnail_max_side: 320}
 #     attachments: {enabled: true, fetch_timeout_seconds: 60}  # needs presented_files.enabled
+#     # Thumbnails of attachments (LEX-3062): PDF needs pdftoppm and HTML/Markdown a
+#     # Chromium in the image; without them those settle failed (counted on /health).
+#     # attachments: {thumbnails: {enabled: true, render_timeout_seconds: 1.0, chromium_path: ""}}
 #     sinks:
 #       - name: ops-webhook
 #         label: Ops webhook

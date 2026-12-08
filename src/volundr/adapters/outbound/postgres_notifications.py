@@ -9,6 +9,7 @@ scheduled deliveries and, when it carries an image, its pending image copy
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime
 from typing import Any
@@ -17,6 +18,7 @@ from uuid import UUID, uuid4
 import asyncpg
 
 from niuu.domain.notifications import (
+    AttachmentKind,
     NotificationImageRef,
     NotificationImageSourceKind,
     NotificationSpeak,
@@ -27,8 +29,10 @@ from volundr.domain.notification_ports import (
     NotificationImageRepository,
     NotificationRepository,
     NotificationRuleRepository,
+    NotificationThumbnailRepository,
 )
 from volundr.domain.notifications import (
+    AttachmentThumbContent,
     ClaimedDelivery,
     DeliveryStatus,
     Notification,
@@ -48,9 +52,13 @@ from volundr.domain.notifications import (
     NotificationRuleMatch,
     NotificationScope,
     NotificationStoreUnavailableError,
+    NotificationThumbState,
+    PendingAttachmentThumb,
     PendingNotificationImage,
     ProcessedNotificationImage,
     ReadWatermark,
+    RenderedThumbnail,
+    ThumbnailOutcome,
     rules_matching,
 )
 
@@ -96,13 +104,14 @@ WHERE notification_id = ANY($1::uuid[])"""
 # Attachments (LEX-3057), recorded in the notification's own transaction.
 INSERT_ATTACHMENT_SQL = """INSERT INTO forge_notification_attachments
     (notification_id, idx, file_id, source_session_id, role, kind, name, mime, size,
-     sha256, label, alt, state, error)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+     sha256, label, alt, state, error, thumb_state)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 ON CONFLICT (notification_id, idx) DO NOTHING"""
 
 # A page's attachments; never the thumbnail bytes.
 SELECT_ATTACHMENTS_SQL = """SELECT notification_id, idx, file_id, source_session_id, role,
-    kind, name, mime, size, sha256, label, alt, state, error
+    kind, name, mime, size, sha256, label, alt, state, error, thumb_state, thumb_mime,
+    thumb_size, thumb_sha256, poster_w, poster_h, thumb_error
 FROM forge_notification_attachments
 WHERE notification_id = ANY($1::uuid[])
 ORDER BY notification_id, idx"""
@@ -203,6 +212,14 @@ def row_to_attachment(row: asyncpg.Record | dict) -> NotificationAttachment:
         source_session_id=row["source_session_id"],
         state=NotificationAttachmentState(row["state"]),
         error=row["error"],
+        # .get: rows from the migrated table always carry these (000100).
+        thumb_state=NotificationThumbState(row.get("thumb_state") or "none"),
+        thumb_mime=row.get("thumb_mime"),
+        thumb_size=row.get("thumb_size"),
+        thumb_sha256=row.get("thumb_sha256"),
+        poster_w=row.get("poster_w"),
+        poster_h=row.get("poster_h"),
+        thumb_error=row.get("thumb_error"),
     )
 
 
@@ -222,6 +239,7 @@ def _attachment_args(notification_id: UUID, attachment: NotificationAttachment) 
         scrub_text(attachment.alt),
         attachment.state.value,
         scrub_text(attachment.error),
+        attachment.thumb_state.value,
     )
 
 
@@ -1007,3 +1025,106 @@ class PostgresNotificationImageRepository(NotificationImageRepository):
         if row is None:
             return None
         return NotificationImageContent(mime=row["mime"], content=bytes(row["content"]))
+
+
+# Attachment thumbnails (LEX-3062). Claims and settles mirror the image copies.
+CLAIM_PENDING_THUMBS_SQL = """WITH due AS (
+    SELECT notification_id, idx FROM forge_notification_attachments
+    WHERE thumb_state = 'pending'
+      AND (thumb_lease_until IS NULL OR thumb_lease_until <= now())
+    ORDER BY created_at
+    FOR UPDATE SKIP LOCKED
+    LIMIT $1
+)
+UPDATE forge_notification_attachments a
+SET thumb_attempts = a.thumb_attempts + 1,
+    thumb_lease_until = now() + make_interval(secs => $2::double precision),
+    thumb_updated_at = now()
+FROM due
+WHERE a.notification_id = due.notification_id AND a.idx = due.idx
+RETURNING a.notification_id, a.idx, a.kind, a.mime, a.name, a.sha256, a.thumb_attempts"""
+
+_THUMB_SETTLE_GUARD = (
+    "WHERE notification_id = $1 AND idx = $2 AND thumb_attempts = $3 AND thumb_state = 'pending'"
+)
+
+MARK_THUMB_READY_SQL = f"""UPDATE forge_notification_attachments
+SET thumb_state = 'ready', thumb = $4, thumb_mime = $5, thumb_size = $6, thumb_sha256 = $7,
+    poster_w = $8, poster_h = $9, thumb_error = NULL, thumb_lease_until = NULL,
+    thumb_updated_at = now()
+{_THUMB_SETTLE_GUARD}"""
+
+MARK_THUMB_SETTLED_SQL = f"""UPDATE forge_notification_attachments
+SET thumb_state = $4, thumb_error = $5, thumb_lease_until = NULL, thumb_updated_at = now()
+{_THUMB_SETTLE_GUARD}"""
+
+SELECT_THUMB_SQL = """SELECT thumb_mime, thumb_sha256, thumb FROM forge_notification_attachments
+WHERE notification_id = $1 AND idx = $2 AND thumb_state = 'ready'"""
+
+
+def row_to_pending_thumb(row: asyncpg.Record | dict) -> PendingAttachmentThumb:
+    return PendingAttachmentThumb(
+        notification_id=row["notification_id"],
+        index=row["idx"],
+        kind=AttachmentKind(row["kind"]),
+        mime=row["mime"],
+        name=row["name"],
+        sha256=row["sha256"],
+        attempts=row["thumb_attempts"],
+    )
+
+
+class PostgresNotificationThumbnailRepository(NotificationThumbnailRepository):
+    """Attachment thumbnails: lease-based claims, fenced settles and the stored bytes."""
+
+    def __init__(self, pool: asyncpg.Pool, *, max_error_chars: int, **_extra: object) -> None:
+        if max_error_chars < 1:
+            raise ValueError("max_error_chars must be at least 1")
+        self._pool = pool
+        self._max_error_chars = max_error_chars
+
+    async def claim_pending(
+        self, *, limit: int, lease_seconds: float
+    ) -> list[PendingAttachmentThumb]:
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        rows = await self._pool.fetch(CLAIM_PENDING_THUMBS_SQL, limit, float(lease_seconds))
+        return [row_to_pending_thumb(row) for row in rows]
+
+    async def mark_ready(self, pending: PendingAttachmentThumb, thumb: RenderedThumbnail) -> bool:
+        result = await self._pool.execute(
+            MARK_THUMB_READY_SQL,
+            pending.notification_id,
+            pending.index,
+            pending.attempts,
+            thumb.content,
+            thumb.mime,
+            len(thumb.content),
+            hashlib.sha256(thumb.content).hexdigest(),
+            thumb.width,
+            thumb.height,
+        )
+        return result == "UPDATE 1"
+
+    async def mark_settled(
+        self, pending: PendingAttachmentThumb, *, outcome: ThumbnailOutcome, error: str
+    ) -> bool:
+        result = await self._pool.execute(
+            MARK_THUMB_SETTLED_SQL,
+            pending.notification_id,
+            pending.index,
+            pending.attempts,
+            outcome.value,
+            scrub_text(error[: self._max_error_chars]),
+        )
+        return result == "UPDATE 1"
+
+    async def get_thumb(self, notification_id: UUID, index: int) -> AttachmentThumbContent | None:
+        row = await self._pool.fetchrow(SELECT_THUMB_SQL, notification_id, index)
+        if row is None:
+            return None
+        return AttachmentThumbContent(
+            mime=row["thumb_mime"], sha256=row["thumb_sha256"], content=bytes(row["thumb"])
+        )

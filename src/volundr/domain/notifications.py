@@ -130,6 +130,37 @@ class NotificationAttachmentState(StrEnum):
     MISSING = "missing"
 
 
+class NotificationThumbState(StrEnum):
+    """Where an attachment's thumbnail (its poster) stands (LEX-3062, rich notifications S6).
+
+    ``pending``: Forge renders it in the background after the notification is
+    recorded. ``ready``: stored and served at ``…/attachments/{i}/thumb``. ``failed``:
+    the render was refused, crashed or timed out (``thumb_error`` says why).
+    ``none``: there is no thumbnail for this kind (the app draws a type glyph), or the
+    render could not fit the size bound. Readers treat every state but ``ready`` alike.
+    """
+
+    PENDING = "pending"
+    READY = "ready"
+    FAILED = "failed"
+    NONE = "none"
+
+
+#: The kinds Forge renders a thumbnail for; every other kind is ``none`` (design §4).
+THUMBNAIL_KINDS = frozenset(
+    {AttachmentKind.IMAGE, AttachmentKind.PDF, AttachmentKind.HTML, AttachmentKind.MARKDOWN}
+)
+
+
+def initial_thumb_state(
+    kind: AttachmentKind, state: NotificationAttachmentState
+) -> NotificationThumbState:
+    """The thumbnail state an attachment is recorded with when thumbnails are on."""
+    if state is not NotificationAttachmentState.READY or kind not in THUMBNAIL_KINDS:
+        return NotificationThumbState.NONE
+    return NotificationThumbState.PENDING
+
+
 class NotificationAttachment(BaseModel):
     """One document a notification carries, as Forge recorded it.
 
@@ -153,9 +184,27 @@ class NotificationAttachment(BaseModel):
     source_session_id: UUID | None = None
     state: NotificationAttachmentState = NotificationAttachmentState.READY
     error: str | None = None
+    # The thumbnail (LEX-3062). Its bytes are never loaded with the attachment.
+    thumb_state: NotificationThumbState = NotificationThumbState.NONE
+    thumb_mime: str | None = None
+    thumb_size: int | None = None
+    thumb_sha256: str | None = None
+    poster_w: int | None = None
+    poster_h: int | None = None
+    thumb_error: str | None = None
+
+    @property
+    def thumb_ready(self) -> bool:
+        """Whether ``…/thumb`` serves a thumbnail for this attachment (what S3 asks)."""
+        return self.thumb_state is NotificationThumbState.READY
 
     def wire(self, notification_id: UUID) -> dict[str, Any]:
-        """The feed's attachment object (keys shared with the app, golden fixture)."""
+        """The feed's attachment object (keys shared with the app, golden fixture).
+
+        ``thumb_url`` and ``poster`` (the thumbnail's pixel size) are set only once the
+        thumbnail is ready; until then (and when there will be none) both are null.
+        """
+        ready = self.thumb_ready
         return {
             "index": self.index,
             "role": self.role.value,
@@ -166,8 +215,12 @@ class NotificationAttachment(BaseModel):
             "label": self.label,
             "alt": self.alt,
             "content_url": notification_attachment_url(notification_id, self.index),
-            "thumb_url": None,
-            "poster": None,
+            "thumb_url": (
+                notification_attachment_url(notification_id, self.index, thumbnail=True)
+                if ready
+                else None
+            ),
+            "poster": {"w": self.poster_w, "h": self.poster_h} if ready else None,
             "state": self.state.value,
             "expires_at": None,
         }
@@ -829,6 +882,61 @@ class ProcessedNotificationImage:
     thumbnail_width: int
     thumbnail_height: int
     thumbnail: bytes
+
+
+@dataclass(frozen=True)
+class PendingAttachmentThumb:
+    """A claimed thumbnail render (LEX-3062): which attachment, its bytes' digest, and the
+    claim fence. ``attempts`` already counts this claim; ``(notification_id, index,
+    attempts)`` fences the settle calls like the image copies."""
+
+    notification_id: UUID
+    index: int
+    kind: AttachmentKind
+    mime: str
+    name: str
+    sha256: str
+    attempts: int
+
+
+@dataclass(frozen=True)
+class RenderedThumbnail:
+    """A thumbnail ready to store: encoded bytes within the size bound, and its pixels."""
+
+    mime: str
+    width: int
+    height: int
+    content: bytes
+
+
+@dataclass(frozen=True)
+class AttachmentThumbContent:
+    """Stored thumbnail bytes as the ``/thumb`` route serves them."""
+
+    mime: str
+    sha256: str
+    content: bytes
+
+
+class ThumbnailOutcome(StrEnum):
+    """How a render that produced no thumbnail settles."""
+
+    FAILED = "failed"
+    NONE = "none"
+
+
+class ThumbnailRenderError(Exception):
+    """A render produced no thumbnail. The message is the reason readers see.
+
+    ``outcome`` is the state the attachment settles in; ``reason_code`` names what
+    happened for the health counters (``timed_out``, ``too_large``, ``unavailable``,
+    ``unsupported``, ``render_failed``).
+    """
+
+    def __init__(self, message: str, *, outcome: ThumbnailOutcome, reason_code: str) -> None:
+        super().__init__(message)
+        self.outcome = outcome
+        self.reason_code = reason_code
 
 
 @dataclass(frozen=True)

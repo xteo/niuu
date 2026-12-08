@@ -150,6 +150,25 @@ class TestHealthCheck:
         assert body["notification_attachments"]["swept_pins"] == 3
         assert body["notification_attachments"]["sweep_failures"] == 1
 
+    def test_health_reports_notification_thumbnail_counters(self):
+        """LEX-3062: rendered, failed and timed-out thumbnails, and the tools found."""
+        from types import SimpleNamespace
+
+        from fastapi.testclient import TestClient
+
+        from volundr.domain.services.notification_thumbnails import ThumbnailWorkerStats
+
+        app = create_app()
+        stats = ThumbnailWorkerStats(rendered=4, failed=2, timed_out=1, too_large=1)
+        app.state.notification_thumbnail_worker = SimpleNamespace(
+            health=lambda: {**stats.__dict__, "renderer": {"chromium": None}}
+        )
+        body = TestClient(app).get("/health").json()
+        thumbnails = body["notification_thumbnails"]
+        assert (thumbnails["rendered"], thumbnails["failed"], thumbnails["timed_out"]) == (4, 2, 1)
+        assert thumbnails["too_large"] == 1
+        assert thumbnails["renderer"] == {"chromium": None}
+
 
 class TestCORSMiddleware:
     """Tests for CORS middleware."""
