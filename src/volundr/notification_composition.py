@@ -31,12 +31,8 @@ from volundr.adapters.outbound.pillow_notification_images import (
     PillowNotificationImageProcessor,
 )
 from volundr.adapters.outbound.postgres_notifications import (
-    PostgresLegacyImageBackfillRepository,
     PostgresNotificationDeliveryRepository,
     PostgresNotificationThumbnailRepository,
-)
-from volundr.adapters.outbound.postgres_storage_watch import (
-    PostgresStorageWatchStateRepository,
 )
 from volundr.config import (
     NotificationImagesConfig,
@@ -46,6 +42,7 @@ from volundr.config import (
 )
 from volundr.domain.notification_ports import (
     AttachmentThumbnailRenderer,
+    LegacyImageBackfillRepository,
     NotificationImageRepository,
     NotificationRepository,
     NotificationThumbnailScheduler,
@@ -75,6 +72,7 @@ from volundr.domain.services.notification_thumbnails import (
 from volundr.domain.services.notifications import NotificationService
 from volundr.domain.services.storage_watch import StorageWatch
 from volundr.domain.standby_links import StandbyImageLinks
+from volundr.domain.storage_watch import StorageWatchStateRepository
 
 logger = logging.getLogger(__name__)
 
@@ -443,10 +441,16 @@ def create_storage_watch(
             metadata={"system": "storage_watch"},
         )
 
+    states = import_class(config.adapter)(pool=pool, **config.kwargs)
+    if not isinstance(states, StorageWatchStateRepository):
+        raise TypeError(
+            f"notifications.storage_watch.adapter {config.adapter} is not a "
+            "StorageWatchStateRepository"
+        )
     return StorageWatch(
         store,
         quota,
-        PostgresStorageWatchStateRepository(pool),
+        states,
         send,
         run_hour_utc=config.run_hour_utc,
         threshold_percent=config.threshold_percent,
@@ -473,10 +477,17 @@ def create_image_backfill(
     resolver = notifications.attachment_resolver if notifications is not None else None
     if resolver is None:
         return None
+    images = import_class(config.adapter)(pool=pool, **config.kwargs)
+    if not isinstance(images, LegacyImageBackfillRepository):
+        raise TypeError(
+            f"notifications.attachments.image_backfill.adapter {config.adapter} is not a "
+            "LegacyImageBackfillRepository"
+        )
     return NotificationImageBackfill(
-        PostgresLegacyImageBackfillRepository(pool),
+        images,
         resolver,
         thumbnail_scheduler=thumbnail_scheduler,
         batch_size=config.batch_size,
         interval_seconds=config.interval_seconds,
+        max_row_failures=config.max_row_failures,
     )

@@ -24,7 +24,7 @@ class StorageWatchState:
     #: The next crossing of the threshold sends the info notice. Cleared when it is
     #: sent; set again once usage drops below the threshold.
     armed: bool = True
-    #: Info notices sent so far; the next one's dedupe key is ``crossings + 1``.
+    #: Info notices sent so far.
     crossings: int = 0
     info_notices: int = 0
     error_notices: int = 0
@@ -35,6 +35,10 @@ class StorageWatchState:
     last_quota_bytes: int | None = None
     last_info_at: datetime | None = None
     last_error_at: datetime | None = None
+    #: The last run that found usage below the threshold. The next crossing's dedupe
+    #: key is made from it, so it is new for every crossing and the same for retries
+    #: of one crossing (LEX-3065 r2).
+    last_below_at: datetime | None = None
 
 
 class StorageWatchStateRepository(ABC):

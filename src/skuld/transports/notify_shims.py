@@ -22,6 +22,13 @@ Both check everything they can before anything is staged or presented (the limit
 below come from :mod:`niuu.domain.notifications`, so they cannot drift), and a refusal
 after staging lists the ``file_id``s already staged so they can be reused.
 
+When Forge's store is full (507 ``storage_full``) while a file is staged, both send the
+notification text-only through the broker's ``notify/storage-full`` route instead of
+failing (design section 10, LEX-3065 r2): no file, the note in the body, and
+``attachments_error_code: "storage_full"`` in what they print. present-file shows no
+card then (``presented: false``); without ``--notify`` it fails on a full store as it
+always did.
+
 Exit codes of both: 0 done, 1 refused or failed (the error is printed), 2 usage,
 3 not available in this session. A refusal prints one JSON line on standard output,
 ``{"status": "error", "stage": "attach"|"notify", "error": {"status", "code", ...}}``,
@@ -130,6 +137,27 @@ def http_error(status, body):
     if isinstance(detail, dict):
         return {"status": status, "code": detail.get("code"), "detail": detail.get("message")}
     return {"status": status, "code": None, "detail": detail}
+
+
+def send_storage_full(url, payload, detail, headers, timeout):
+    """Staging a file was refused because Forge's store is full (507 storage_full):
+    send the notification text-only, as the notify tool does on the same refusal
+    (design section 10). The broker drops every file and adds the note to the body."""
+    note = {k: v for k, v in payload.items() if k != "attachments"}
+    return send_notify(url + "/storage-full", {"arguments": note, "detail": detail},
+                       headers, timeout)
+
+
+def storage_full(status, body):
+    """The refusal's text when it is the store being full, else None."""
+    if status != 507:
+        return None
+    detail = body.get("detail")
+    if isinstance(detail, dict):
+        if detail.get("code") != "storage_full":
+            return None
+        return detail.get("message") or "storage full"
+    return str(detail or "storage full")
 
 
 def send_notify(url, payload, headers, timeout):
@@ -401,7 +429,29 @@ def main() -> None:
         with urllib.request.urlopen(req, timeout=30) as r:
             presented = r.read().decode()
     except urllib.error.HTTPError as e:
-        sys.stderr.write(e.read().decode()); sys.stderr.write("\n"); sys.exit(1)
+        raw = e.read().decode(errors="replace")
+        try:
+            refused = json.loads(raw or "{}")
+        except ValueError:
+            refused = {"detail": raw}
+        full = storage_full(e.code, refused if isinstance(refused, dict) else {"detail": raw})
+        if notify_url is not None and full is not None:
+            # The store is full: no card, and the notification goes text-only, saying so.
+            note["kind"] = "milestone"
+            result, error = send_storage_full(notify_url, note, full, headers, timeout)
+            if error is not None:
+                print(json.dumps({"presented": False, "notification": {"status": "error",
+                                                                       "error": error}}))
+                print("present-file: the file was NOT presented (Forge's storage is full: "
+                      + full + ") and the notification was NOT sent: " + describe(error),
+                      file=sys.stderr)
+                sys.exit(1)
+            print("present-file: the file was NOT presented (Forge's storage is full: " + full
+                  + "); the notification was sent without it", file=sys.stderr)
+            print_warnings("present-file", result)
+            print(json.dumps({"presented": False, "notification": result}))
+            return
+        sys.stderr.write(raw); sys.stderr.write("\n"); sys.exit(1)
     except Exception as e:  # noqa: BLE001 - surface any transport error to the agent
         print("present-file:", e, file=sys.stderr); sys.exit(1)
     if notify_url is None:
@@ -614,6 +664,16 @@ def main():
             # The id this key and position always get: a retry reuses the first copy.
             payload.update({"idempotency_key": key, "index": index})
         status, body = post_json(stage_url, payload, headers, timeout)
+        full = storage_full(status, body)
+        if full is not None:
+            # The store is full: send the notification text-only, saying so (design
+            # section 10), rather than nothing. Files staged before this one stay staged.
+            result, error = send_storage_full(notify_url, note, full, headers, timeout)
+            if error is not None:
+                refuse("notify", error, staged)
+            print_warnings("forge-notify", result)
+            print(json.dumps(result))
+            return
         if status != 200:
             error = (http_error(status, body) if status is not None
                      else {"status": None, "code": "unreachable", "detail": body.get("detail")})

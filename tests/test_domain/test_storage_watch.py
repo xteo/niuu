@@ -16,11 +16,17 @@ from uuid import uuid4
 
 import pytest
 
-from niuu.domain.notifications import MAX_BODY_CHARS, STORAGE_FULL_NOTE, NotificationDraft
+from niuu.domain.notifications import (
+    MAX_BODY_CHARS,
+    STORAGE_FULL_NOTE,
+    NotificationDraft,
+    legacy_file_ids,
+)
 from tests.support.notifications import InMemoryNotificationStore
 from volundr.adapters.outbound.local_presented_files import LocalPresentedFileStore
 from volundr.domain.notifications import Notification
 from volundr.domain.presented_files import PresentedFileQuota, PresentedFileQuotaError
+from volundr.domain.services.notification_attachments import legacy_attachment_refs
 from volundr.domain.services.notifications import NotificationService
 from volundr.domain.services.storage_watch import StorageWatch, format_bytes
 from volundr.domain.storage_watch import (
@@ -218,7 +224,11 @@ class TestFull:
             await _settled(watch)
             assert env.kinds() == ["error"]
             [notice] = env.notices()
-            assert "Forge refused to store a 50 B file" in notice.body
+            # r2 item 6: 990 of 1000 is not full; the notice says what happened.
+            assert notice.title == "Notification storage refused a file"
+            assert "Forge refused to store a 50 B file: only 10 B is left" in notice.body
+            assert "(99.0 %)" in notice.body
+            assert "storage is full" not in notice.body.lower()
             assert watch.stats.refusals_seen == 3
             env.clock.now += timedelta(days=1)
             with pytest.raises(PresentedFileQuotaError):
@@ -229,7 +239,9 @@ class TestFull:
         finally:
             await watch.stop()
 
-    async def test_after_a_refusal_the_daily_run_sends_no_second_error_or_info(self, env):
+    async def test_a_refusal_below_full_keeps_the_threshold_notice(self, env):
+        """r2 item 6: a file that did not fit at 99 % is no crossing; the daily run still
+        sends the 80 % info, and no second error the same day."""
         watch = env.watch()
         await watch.start()
         try:
@@ -238,7 +250,43 @@ class TestFull:
                 async with env.quota.lock:
                     await env.quota.admit(env.files, env.session_id, "pf_" + "a" * 32, 50)
             await _settled(watch)
-            await watch.run_once()  # 99 %: no info (disarmed by the error), no 2nd error
+            assert env.states.rows[PRESENTED_FILES_WATCH].armed is True
+            await watch.run_once()
+            assert env.kinds() == ["error", "info"]
+            await watch.run_once()
+            assert env.kinds() == ["error", "info"]
+        finally:
+            await watch.stop()
+
+    async def test_a_refusal_below_the_threshold_keeps_it_armed(self, env):
+        watch = env.watch()
+        await watch.start()
+        try:
+            await env.fill_to(600)
+            watch.report_refusal(PresentedFileQuotaError(size=500, used=600, limit=QUOTA))
+            await _settled(watch)
+            [notice] = env.notices()
+            assert notice.title == "Notification storage refused a file"
+            assert "only 400 B is left" in notice.body
+            await env.fill_to(850)
+            await watch.run_once()
+            assert env.kinds() == ["error", "info"]
+        finally:
+            await watch.stop()
+
+    async def test_a_refusal_when_really_full_says_full_and_stands_for_the_crossing(self, env):
+        watch = env.watch()
+        await watch.start()
+        try:
+            await env.fill_to(QUOTA)
+            with pytest.raises(PresentedFileQuotaError):
+                async with env.quota.lock:
+                    await env.quota.admit(env.files, env.session_id, "pf_" + "a" * 32, 1)
+            await _settled(watch)
+            [notice] = env.notices()
+            assert notice.title == "Notification storage is full"
+            assert "Forge refused to store a 1 B file. " in notice.body
+            await watch.run_once()  # 100 %, same day: no info, no second error
             assert env.kinds() == ["error"]
         finally:
             await watch.stop()
@@ -290,6 +338,44 @@ class TestRestart:
         state = await watch.run_once()  # the same crossing: the same dedupe key
         assert env.kinds() == ["info"]
         assert state.crossings == 1
+
+    async def test_a_lost_save_then_a_drop_and_a_new_crossing_still_sends(self, env):
+        """r2 (Opus L3): the notice went out, its save failed, usage dropped below and
+        crossed again: that second crossing is a new notice, not a duplicate."""
+        watch = env.watch()
+        await env.fill_to(100)
+        await watch.run_once()  # below: names the next crossing
+        await env.fill_to(850)
+        env.clock.now += timedelta(days=1)
+        env.states.fail_save = True
+        assert await watch.run_once() is None
+        env.states.fail_save = False
+        assert env.kinds() == ["info"]
+        await env.empty()
+        await env.fill_to(100)
+        env.clock.now += timedelta(days=1)
+        await watch.run_once()
+        await env.fill_to(850)
+        env.clock.now += timedelta(days=1)
+        state = await watch.run_once()
+        assert env.kinds() == ["info", "info"]
+        # The lost save's notice was never seen again, so only this one is counted.
+        assert (state.crossings, state.info_notices) == (1, 1)
+
+    async def test_a_recreated_state_table_sends_the_crossing_again(self, env):
+        """r2 (Opus L3): migration 000101 down and up drops the state, not the notices."""
+        await env.fill_to(100)
+        await env.watch().run_once()
+        await env.fill_to(850)
+        env.clock.now += timedelta(days=1)
+        await env.watch().run_once()
+        env.states.rows.clear()  # down + up
+        env.clock.now += timedelta(days=1)
+        await env.watch().run_once()
+        assert env.kinds() == ["info", "info"]
+        env.clock.now += timedelta(hours=1)
+        await env.watch().run_once()
+        assert env.kinds() == ["info", "info"]
 
     async def test_a_failed_send_advances_nothing(self, env):
         watch = env.watch()
@@ -436,6 +522,26 @@ class TestTextOnlyDraft:
         assert NotificationDraft(kind="milestone", title="t").text_only_storage_full().body == (
             STORAGE_FULL_NOTE
         )
+
+    def test_text_only_carries_no_file_at_all(self):
+        """r2 item 2: with attachments, image.file_id and a file link, all of them go:
+        Forge would otherwise map the image and the link to attachments again."""
+        draft = NotificationDraft(
+            kind="milestone",
+            title="Digest",
+            body="Q3",
+            attachments=[{"url": "https://example.com/q3.pdf"}],
+            image={"file_id": "pf_" + "2" * 32, "alt": "chart"},
+            links=[
+                {"label": "Q3", "kind": "file", "file_id": "pf_" + "3" * 32},
+                {"label": "PR", "url": "https://example.com/pr/1", "kind": "pr"},
+            ],
+        )
+        text_only = draft.text_only_storage_full()
+        assert (text_only.attachments, text_only.image) == (None, None)
+        assert [link.label for link in text_only.links] == ["PR"]
+        assert legacy_file_ids(text_only) == []
+        assert legacy_attachment_refs(text_only) == []
 
     def test_a_full_body_is_cut_visibly_so_the_note_always_fits(self):
         draft = NotificationDraft(kind="milestone", title="t", body="x" * MAX_BODY_CHARS)

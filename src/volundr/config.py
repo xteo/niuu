@@ -1965,6 +1965,31 @@ class NotificationImageBackfillConfig(BaseModel):
             "none is left, so it never caps how many are mapped."
         ),
     )
+    max_row_failures: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            "Passes in a row one image row may fail (any error but a full store) before "
+            "it is parked: later passes skip it and /health lists it under "
+            "notification_image_backfill.parked, until Forge restarts. Each failure is "
+            "logged at error with the notification id; other rows are never held up. "
+            "Bounded by what a retry can change: a row that failed this often is "
+            "failing for a reason a pass will not fix."
+        ),
+    )
+    adapter: str = Field(
+        default=(
+            "volundr.adapters.outbound.postgres_notifications.PostgresLegacyImageBackfillRepository"
+        ),
+        min_length=1,
+        description=(
+            "Class path of the LegacyImageBackfillRepository: reads the legacy image "
+            "rows and records their attachments. Constructed with pool= and kwargs."
+        ),
+    )
+    kwargs: dict[str, Any] = Field(
+        default_factory=dict, description="Extra constructor arguments for adapter."
+    )
 
 
 class NotificationAttachmentsConfig(BaseModel):
@@ -2089,6 +2114,17 @@ class NotificationStorageWatchConfig(BaseModel):
             "When a run fails (database or store unreadable; logged at error and "
             "counted), how long until it is tried again."
         ),
+    )
+    adapter: str = Field(
+        default="volundr.adapters.outbound.postgres_storage_watch.PostgresStorageWatchStateRepository",
+        min_length=1,
+        description=(
+            "Class path of the StorageWatchStateRepository that keeps the watch's state "
+            "across restarts. Constructed with pool= and kwargs."
+        ),
+    )
+    kwargs: dict[str, Any] = Field(
+        default_factory=dict, description="Extra constructor arguments for adapter."
     )
 
 

@@ -280,11 +280,14 @@ image) with `notify`'s `attachments`, up to 6 per notification, each a `file_id`
 unknown file, a file over 50 MiB, more than 100 MiB in all, or a URL it cannot copy
 fails the send with a clear error, and nothing is kept. A full presented-file store is
 the exception (design §10, LEX-3065): nothing is kept either, but the notification is
-still sent, text-only, its body ending "Attachment not stored (storage full)". The
-submit API answers 507 `storage_full` with `detail.sent_text_only: true` and
-`detail.notification_id`; the MCP `notify` (and `forge-notify`, `present-file --notify`)
-succeeds with `attachments_error_code: "storage_full"` and a warning. Do not send it
-again. The storage watch tells the owner (below).
+still sent, text-only, its body ending "Attachment not stored (storage full)". Text
+only means no file at all: `attachments`, `image` and every `links[kind=file]` are
+dropped, so nothing maps to an attachment later either. The submit API answers 507
+`storage_full` with `detail.sent_text_only: true` and `detail.notification_id` (a
+retry with the same key answers 200 with that text-only notification); the MCP
+`notify` (and `forge-notify`, `present-file --notify`, also when the store is full
+while they stage their files) succeeds with `attachments_error_code: "storage_full"`
+and a warning. Do not send it again. The storage watch tells the owner (below).
 
 Forge keeps attached files in the durable presented-file store, pinned so they outlive
 the session (deleting the session does not delete them), forever. The app opens one
@@ -345,14 +348,22 @@ session):
   with used and quota in the body. Once per crossing: it is sent again only after usage
   has dropped below the threshold and crossed it again.
 - Full, measured at the daily run or met when Forge refuses a file with 507 (a present,
-  an attachment, a pin), one `error` notice, "Notification storage is full", at most
-  once a UTC day until space is added.
+  an attachment, a pin) while the store is at its quota, one `error` notice,
+  "Notification storage is full", at most once a UTC day until space is added.
+- A file refused while the store still has room (it did not fit in what is left)
+  shares that one `error` notice a day, worded for what happened: "Notification
+  storage refused a file", with the file's size and the room left. It does not count
+  as a crossing, so the 80 % notice still comes at the next daily run. The legacy
+  image backfill's own copies never send it (only sends and presents do).
 - Nothing is ever evicted or deleted. Freeing space (deleting sessions with presented
   files) or raising the quota is the owner's call.
 
 The watch's state (armed or not, the crossings, the day of the last full notice, the
 last measurement) is in `forge_storage_watch` (migration `000101_forge_storage_watch`),
-and each notice's dedupe key comes from it, so a restart never sends one twice. A Forge
+and each notice's dedupe key comes from it, so a restart never sends one twice: the
+full notice's key is its UTC day, the info notice's is the last run that found usage
+below the threshold (`last_below_at`), so a crossing whose save failed is not sent
+twice and a later crossing is never mistaken for it. A Forge
 that was down at the hour measures at start instead. A run that fails is logged at
 error, counted (`run_failures`) and tried again after `retry_seconds`. `GET /health`
 shows `storage_watch`: `last_run_at`, `used_bytes`, `quota_bytes`, `percent`, `armed`,
@@ -368,6 +379,8 @@ notifications:
     run_hour_utc: 7
     threshold_percent: 80
     retry_seconds: 300
+    adapter: volundr.adapters.outbound.postgres_storage_watch.PostgresStorageWatchStateRepository
+    kwargs: {}              # extra constructor arguments; the pool is always passed
 ```
 
 ### Legacy images as attachments (LEX-3065)
@@ -385,10 +398,20 @@ their `image` object.
 It is a job, not a migration, because the bytes must land in the store on disk. It is
 idempotent (a notification with an attachment is never touched again) and runs at start
 and every `interval_seconds`, which also picks up url images settled since. A full store
-skips the image (logged at error, counted in `storage_full`, tried again next pass);
-it is never recorded missing for lack of space. `GET /health` shows
+ends the pass at that image (logged at error, counted in `storage_full`, tried again
+next pass; not counted as a refused send); it is never recorded missing for lack of
+space. A copy the job stored for an image it then could not record (its pin refused,
+the insert failed) is removed again, so a failed image never holds room. Any other
+error of one image is logged with its notification id and counted in `failures`, and
+the pass goes on; an image that fails `max_row_failures` passes in a row is parked
+(listed in `parked`, skipped until Forge restarts). `GET /health` shows
 `notification_image_backfill`: `passes`, `mapped`, `missing`, `storage_full`, `failures`,
-`pass_failures`, `last_pass_at`.
+`pass_failures`, `copies_released`, `parked`, `max_row_failures`, `last_pass_at`.
+
+On a filesystem without hard links each mapped image takes its size twice (the copy and
+its pin); on one with hard links (ext4, APFS) once. Before the first run on a large
+Forge, count the legacy images: `SELECT count(*), sum(octet_length(content)) FROM
+forge_notification_images WHERE state = 'ready'`.
 
 ```yaml
 notifications:
@@ -397,6 +420,9 @@ notifications:
       enabled: true
       interval_seconds: 600
       batch_size: 20        # rows read per query (each carries its image bytes)
+      max_row_failures: 3   # passes in a row one image may fail before it is parked
+      adapter: volundr.adapters.outbound.postgres_notifications.PostgresLegacyImageBackfillRepository
+      kwargs: {}
 ```
 
 ### From the shell: `present-file --notify` and `forge-notify` (LEX-3058)
@@ -410,14 +436,18 @@ tool sends, with the same checks and errors; no other endpoint is involved.
   [--stream s] [--correlation-id id] [--supersedes id]` presents the file as before
   (its card in the conversation), then sends one `milestone` with that file as the
   primary attachment. Without `--notify` the command is unchanged. If the notify is
-  refused, the card stays, the command exits 1 and says so.
+  refused, the card stays, the command exits 1 and says so. If Forge's store is full
+  (507), no card is shown and the notification is sent text-only (exit 0, `presented:
+  false`, `attachments_error_code: "storage_full"`).
 - `forge-notify --kind K --title T [--body …] [--details-file x.md] [--attach a.pdf
   --attach b.png] [--attach-file-id pf_…] [--primary b.png|pf_…] [--private]
   [--passive | --delivery …] [--stream s] [--correlation-id id] [--supersedes id]
   [--idempotency-key k]`. Each `--attach` is staged like present-file (workspace or
   home, never `/tmp`, same message) but without a card (`POST /api/present-file` with
   `card: false`, whose refusals are coded: `path_outside_roots`, `file_not_found`,
-  `not_a_file`, `file_too_large`, `storage_full`, `stage_failed`); `--attach-file-id`
+  `not_a_file`, `file_too_large`, `storage_full`, `stage_failed`; a `storage_full`
+  sends the notification text-only through the broker instead of failing);
+  `--attach-file-id`
   carries a file already presented without a new copy. It prints
   `{notification_id, state, attachments}`; a refusal prints `{"status": "error",
   "stage": "attach"|"notify", "error": {status, code, …}, "staged": [{attach,
@@ -1375,7 +1405,8 @@ lineage is rebased.
 
 Migration `000101_forge_storage_watch` adds `forge_storage_watch`, one row per watched
 store (`presented_files`): whether the info notice is armed, the crossings and notices
-sent, the UTC day of the last full notice and the last measurement. Down drops it. The
+sent, the UTC day of the last full notice, the last run below the threshold
+(`last_below_at`) and the last measurement. Down drops it. The
 legacy image backfill needs no migration; it writes `forge_notification_attachments`
 rows and never changes `forge_notification_images`.
 

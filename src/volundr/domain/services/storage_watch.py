@@ -8,7 +8,11 @@ and nothing frees it but the owner. The watch makes that visible, never acts on 
   it re-arms only after usage has dropped below the threshold again.
 * A full store, measured at the daily run or met when Forge refuses a file with 507
   (:meth:`PresentedFileQuota.on_refusal`), sends one ``error`` notice a day at most,
-  for as long as it stays full.
+  for as long as it stays full. A file refused while the store still has room (the
+  file did not fit in what is left) shares that one notice a day, worded for what
+  happened ("refused a file", with the room left), and does not disarm the
+  threshold notice. Forge's own background copies (the legacy image backfill) are
+  not reported here: only refused sends and presents are.
 * It never evicts or deletes anything.
 
 Its state is kept in Postgres (:class:`StorageWatchStateRepository`), and every
@@ -228,6 +232,7 @@ class StorageWatch:
                 await self._info_notice(state, now, used=used, limit=limit, percent=percent)
         else:
             state.armed = True
+            state.last_below_at = now
         await self._states.save(state)
         logger.info(
             "storage watch: presented files use %s of %s (%.1f %%)",
@@ -240,7 +245,6 @@ class StorageWatch:
     async def _info_notice(
         self, state: StorageWatchState, now: datetime, *, used: int, limit: int, percent: float
     ) -> None:
-        crossing = state.crossings + 1
         draft = NotificationDraft(
             kind=NotificationKind.INFO,
             severity=NotificationSeverity.WARNING,
@@ -253,9 +257,18 @@ class StorageWatch:
             ),
             correlation_id=f"storage-watch-{self._name}",
         )
-        await self._send(draft, f"storage-watch:{self._name}:info:{crossing}")
+        # One key per crossing: the last run below the threshold names it. A retry of
+        # this crossing (its save failed after the notice went out) finds the notice
+        # already sent; a later crossing, always preceded by a run below, never does.
+        # No run below yet (a new watch, or its table recreated): the first day of the
+        # watch names it.
+        below = state.last_below_at.isoformat() if state.last_below_at else f"from-{now.date()}"
+        sent = await self._send(draft, f"storage-watch:{self._name}:info:{below}")
         state.armed = False
-        state.crossings = crossing
+        if not sent:
+            # Sent by the run whose save failed: counted now, the notice is in the feed.
+            logger.info("storage watch: the info notice for this crossing was already sent")
+        state.crossings += 1
         state.info_notices += 1
         state.last_info_at = now
 
@@ -268,26 +281,47 @@ class StorageWatch:
         limit: int,
         refused: PresentedFileQuotaError | None,
     ) -> bool:
-        """Send today's "storage is full" notice unless one went out today."""
+        """Send today's error notice unless one went out today.
+
+        "Full" only when it is: the measured store is at its quota. A file refused while
+        there is still room (it did not fit in what is left) is told as that, with the
+        room left; it shares the one error notice a day (LEX-3065 r2).
+        """
         day: date = now.date()
         if state.last_full_day == day:
             return False
-        what = (
-            f"Forge refused to store a {format_bytes(refused.size)} file. "
-            if refused is not None
-            else ""
+        stored = (
+            f"Documents kept for notifications and presented files use {format_bytes(used)} "
+            f"of {format_bytes(limit)} ({used * 100.0 / limit:.1f} %)."
         )
+        advice = (
+            "Nothing is deleted automatically: delete sessions with presented files, or "
+            "raise presented_files.max_total_bytes."
+        )
+        if refused is None or used >= limit:
+            # The daily run sends this only when used >= limit.
+            what = (
+                f"Forge refused to store a {format_bytes(refused.size)} file. "
+                if refused is not None
+                else ""
+            )
+            title = "Notification storage is full"
+            body = (
+                f"{what}{stored} New attachments and presented files are refused until "
+                f"space is added. {advice}"
+            )
+        else:
+            title = "Notification storage refused a file"
+            body = (
+                f"Forge refused to store a {format_bytes(refused.size)} file: only "
+                f"{format_bytes(limit - used)} is left. {stored} Larger files are refused "
+                f"until space is added. {advice}"
+            )
         draft = NotificationDraft(
             kind=NotificationKind.ERROR,
             severity=NotificationSeverity.CRITICAL,
-            title="Notification storage is full",
-            body=(
-                f"{what}Documents kept for notifications and presented files use "
-                f"{format_bytes(used)} of {format_bytes(limit)}. New attachments and "
-                "presented files are refused until space is added. Nothing is deleted "
-                "automatically: delete sessions with presented files, or raise "
-                "presented_files.max_total_bytes."
-            ),
+            title=title,
+            body=body,
             correlation_id=f"storage-watch-{self._name}",
         )
         await self._send(draft, f"storage-watch:{self._name}:full:{day.isoformat()}")
@@ -320,7 +354,9 @@ class StorageWatch:
                 now = self._now()
                 if state.last_full_day == now.date():
                     return
-                state.armed = False
+                if error.used >= error.limit:
+                    # Really full: the error notice stands for the crossing too.
+                    state.armed = False
                 await self._full_notice(
                     state, now, used=error.used, limit=error.limit, refused=error
                 )

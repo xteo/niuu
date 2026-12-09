@@ -26,7 +26,7 @@ from niuu.domain.notifications import (
     MAX_DETAILS_BYTES,
     MAX_TITLE_CHARS,
 )
-from skuld.forge_mcp.routes import NOTIFY_TOOL_PATH
+from skuld.forge_mcp.routes import NOTIFY_STORAGE_FULL_PATH, NOTIFY_TOOL_PATH
 from skuld.transports.session_tools import (
     BROKER_TOKEN_FILE_ENV,
     FORGE_NOTIFY_TIMEOUT_ENV,
@@ -76,6 +76,8 @@ class FakeLoopback:
                     status, reply = loopback.present_reply(body)
                 elif self.path == NOTIFY_TOOL_PATH:
                     status, reply = loopback.notify_reply or loopback.notified(body)
+                elif self.path == NOTIFY_STORAGE_FULL_PATH:
+                    status, reply = loopback.notify_reply or loopback.notified_text_only(body)
                 else:
                     status, reply = 404, {"detail": "Not Found"}
                 data = (reply if isinstance(reply, str) else json.dumps(reply)).encode()
@@ -110,6 +112,24 @@ class FakeLoopback:
             "session_seq": 4,
             "state": "committed",
             "attachments": receipts,
+        }
+        return 200, {
+            "content": [{"type": "text", "text": json.dumps(result)}],
+            "structuredContent": result,
+            "isError": False,
+        }
+
+    @staticmethod
+    def notified_text_only(body: dict[str, Any]) -> Reply:
+        result = {
+            "notification_id": NID,
+            "turn_id": "nt_" + "b" * 32,
+            "session_seq": 5,
+            "state": "committed",
+            "attachments": [],
+            "attachments_warning": "storage_full: the attachments were not stored "
+            f"({body['detail']}). The notification was sent without them; do not send it again",
+            "attachments_error_code": "storage_full",
         }
         return 200, {
             "content": [{"type": "text", "text": json.dumps(result)}],
@@ -575,7 +595,7 @@ def test_a_tmp_attachment_reports_the_brokers_refusal(shims, loopback, tmp_path)
 
 @pytest.mark.parametrize(
     ("status", "code"),
-    [(413, "file_too_large"), (507, "storage_full")],
+    [(413, "file_too_large"), (507, "path_outside_roots")],
 )
 def test_a_staging_refusal_is_coded(shims, loopback, home, status, code) -> None:
     _doc(home, "a.pdf")
@@ -584,6 +604,70 @@ def test_a_staging_refusal_is_coded(shims, loopback, home, status, code) -> None
     assert done.returncode == 1
     assert json.loads(done.stdout)["error"] == {"status": status, "code": code, "detail": "why"}
     assert f"HTTP {status} {code}: why" in done.stderr
+
+
+def test_a_full_store_while_staging_sends_the_notification_text_only(shims, loopback, home) -> None:
+    """LEX-3065 r2 item 1: forge-notify --attach on a full store sends the notification
+    text-only through the broker (no file, the note, attachments_error_code)."""
+    _doc(home, "a.pdf")
+    _doc(home, "b.png")
+    loopback.present_replies = [
+        (200, {"file_id": _file_id(1), "name": "a.pdf", "size": 3, "mime": "application/pdf"}),
+        (507, {"detail": {"code": "storage_full", "message": "raise max_total_bytes"}}),
+    ]
+    done = shims(
+        "forge-notify",
+        *("--kind", "milestone", "--title", "Q3", "--body", "Read me"),
+        *("--attach", "a.pdf", "--attach", "b.png", "--idempotency-key", "q3-full"),
+    )
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["attachments_error_code"] == "storage_full"
+    assert "do not send it again" in done.stderr
+    assert loopback.to(NOTIFY_TOOL_PATH) == []
+    [sent] = loopback.to(NOTIFY_STORAGE_FULL_PATH)
+    assert sent["authorization"] == f"Bearer {TOKEN}"
+    assert sent["body"]["detail"] == "raise max_total_bytes"
+    assert sent["body"]["arguments"] == {
+        "kind": "milestone",
+        "title": "Q3",
+        "body": "Read me",
+        "idempotency_key": "q3-full",
+    }
+
+
+def test_present_file_notify_on_a_full_store_sends_text_only(shims, loopback, home) -> None:
+    _doc(home, "digest.md")
+    loopback.present_replies = [(507, {"detail": "raise presented_files.max_total_bytes"})]
+    done = shims("present-file", "digest.md", "--notify", "Digest ready", "--summary", "3 items")
+    assert done.returncode == 0, done.stderr
+    printed = json.loads(done.stdout)
+    assert printed["presented"] is False
+    assert printed["notification"]["attachments_error_code"] == "storage_full"
+    assert "was NOT presented" in done.stderr
+    [sent] = loopback.to(NOTIFY_STORAGE_FULL_PATH)
+    assert sent["body"] == {
+        "arguments": {"title": "Digest ready", "body": "3 items", "kind": "milestone"},
+        "detail": "raise presented_files.max_total_bytes",
+    }
+
+
+def test_present_file_notify_reports_a_failed_text_only_send(shims, loopback, home) -> None:
+    _doc(home, "digest.md")
+    loopback.present_replies = [(507, {"detail": "full"})]
+    loopback.notify_reply = _tool_error("no log", {"status": 503, "code": None})
+    done = shims("present-file", "digest.md", "--notify", "Digest ready")
+    assert done.returncode == 1
+    assert json.loads(done.stdout)["notification"]["status"] == "error"
+    assert "the notification was NOT sent" in done.stderr
+
+
+def test_present_file_without_notify_on_a_full_store_fails_as_before(shims, loopback, home) -> None:
+    _doc(home, "digest.md")
+    loopback.present_replies = [(507, {"detail": "raise presented_files.max_total_bytes"})]
+    done = shims("present-file", "digest.md")
+    assert done.returncode == 1
+    assert "max_total_bytes" in done.stderr
+    assert loopback.to(NOTIFY_STORAGE_FULL_PATH) == []
 
 
 @pytest.mark.parametrize(

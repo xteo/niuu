@@ -27,7 +27,7 @@ from typing import Any
 
 import pytest
 
-from niuu.domain.notifications import draft_from_log_payload
+from niuu.domain.notifications import STORAGE_FULL_NOTE, draft_from_log_payload
 
 pytestmark = pytest.mark.integration
 
@@ -48,6 +48,8 @@ class FakeForge:
         self.staged: list[list[dict[str, Any]]] = []
         #: When set, the attachment check answers this (status, body) instead.
         self.stage_refusal: tuple[int, dict[str, Any]] | None = None
+        #: When set, a durable presented-file upload answers this (status, body) (LEX-3065).
+        self.upload_refusal: tuple[int, dict[str, Any]] | None = None
         self.lock = threading.Lock()
         forge = self
 
@@ -150,7 +152,12 @@ class FakeForge:
                 if self.path.startswith(presented):
                     file_id = self.path.removeprefix(presented)
                     with forge.lock:
-                        forge.presented[file_id] = raw
+                        refusal = forge.upload_refusal
+                        if refusal is None:
+                            forge.presented[file_id] = raw
+                    if refusal is not None:
+                        self._send(*refusal)
+                        return
                     self._send(200, {"file_id": file_id, "url": f"{presented}{file_id}"})
                     return
                 body = json.loads(raw or b"{}")
@@ -780,17 +787,81 @@ def test_notify_commands_round_trip_through_the_real_broker(broker, forge, tmp_p
     assert (refused["stage"], refused["error"]["code"]) == ("attach", "path_outside_roots")
     assert "/tmp is outside both" in outside.stderr
 
-    # Forge's coded refusal comes back with its status and code, and nothing is recorded.
+    # A coded refusal other than a full store comes back with its status and code, and
+    # nothing is recorded.
+    forge.stage_refusal = (
+        413,
+        {"detail": {"code": "attachment_too_large", "message": "too large"}},
+    )
+    big = run("forge-notify", "--kind", "info", "--title", "t", "--attach", "q3.pdf")
+    assert big.returncode == 1
+    error = json.loads(big.stdout)["error"]
+    assert (error["status"], error["code"]) == (413, "attachment_too_large")
+    assert len(forge.notification_turns()) == 2
+
+    def text_only(entry: dict[str, Any], title: str) -> None:
+        _, draft = draft_from_log_payload(entry["payload"])
+        assert draft.title == title
+        assert draft.body.endswith(STORAGE_FULL_NOTE)
+        assert draft.attachments is None and draft.image is None
+        assert [link for link in draft.links if link.kind.value == "file"] == []
+
+    # LEX-3065: a full store at Forge's attachment check sends the notification text-only.
     forge.stage_refusal = (
         507,
         {"detail": {"code": "storage_full", "message": "raise presented_files.max_total_bytes"}},
     )
-    full = run("forge-notify", "--kind", "info", "--title", "t", "--attach", "q3.pdf")
-    assert full.returncode == 1
-    error = json.loads(full.stdout)["error"]
-    assert (error["status"], error["code"]) == (507, "storage_full")
-    failed = run("present-file", "q3.pdf", "--notify", "Report ready")
-    assert failed.returncode == 1
-    assert "its card stays in the conversation" in failed.stderr
-    assert json.loads(failed.stdout)["notification"]["error"]["code"] == "storage_full"
-    assert len(forge.notification_turns()) == 2
+    full = run("forge-notify", "--kind", "info", "--title", "check full", "--attach", "q3.pdf")
+    assert full.returncode == 0, full.stderr
+    assert json.loads(full.stdout)["attachments_error_code"] == "storage_full"
+    text_only(forge.notification_turns()[-1], "check full")
+    forge.stage_refusal = None
+
+    # LEX-3065 r2: a full store refusing the durable copy while the shim stages the file
+    # (before notify runs) sends the notification text-only too, for both commands.
+    forge.upload_refusal = (
+        507,
+        {
+            "detail": {
+                "code": "presented_files_quota",
+                "message": "raise presented_files.max_total_bytes",
+            }
+        },
+    )
+    before = len(forge.notification_turns())
+    staged = run(
+        "forge-notify",
+        *("--kind", "milestone", "--title", "Staged on a full store", "--body", "Report."),
+        *("--attach", "q3.pdf", "--idempotency-key", "full-2026"),
+    )
+    assert staged.returncode == 0, staged.stderr
+    result = json.loads(staged.stdout)
+    assert result["state"] == "committed"
+    assert result["attachments_error_code"] == "storage_full"
+    assert result["attachments"] == []
+    assert "do not send it again" in staged.stderr
+    assert len(forge.notification_turns()) == before + 1
+    text_only(forge.notification_turns()[-1], "Staged on a full store")
+    # A retry with the key is that notification, not a second one.
+    again = run(
+        "forge-notify",
+        *("--kind", "milestone", "--title", "Staged on a full store", "--body", "Report."),
+        *("--attach", "q3.pdf", "--idempotency-key", "full-2026"),
+    )
+    assert again.returncode == 0, again.stderr
+    assert json.loads(again.stdout)["notification_id"] == result["notification_id"]
+    assert len(forge.notification_turns()) == before + 1
+
+    shown = run("present-file", "q3.pdf", "--notify", "Report ready")
+    assert shown.returncode == 0, shown.stderr
+    out = json.loads(shown.stdout)
+    assert out["presented"] is False
+    assert out["notification"]["attachments_error_code"] == "storage_full"
+    assert "was NOT presented" in shown.stderr
+    assert len(forge.notification_turns()) == before + 2
+    text_only(forge.notification_turns()[-1], "Report ready")
+    # Without --notify, present-file fails on a full store exactly as it always did.
+    plain = run("present-file", "q3.pdf")
+    assert plain.returncode == 1
+    assert "max_total_bytes" in plain.stderr
+    assert len(forge.notification_turns()) == before + 2

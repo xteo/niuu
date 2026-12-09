@@ -844,3 +844,33 @@ class TestSetSessionIcon:
         assert "Set once when the session starts" in spec["description"]
         assert "Never generate a new icon every turn" in spec["description"]
         assert spec["inputSchema"]["additionalProperties"] is False
+
+
+class TestNotifyStorageFull:
+    """LEX-3065 r2: the text-only send the shell shims ask for after a 507 while staging."""
+
+    async def test_only_a_sessions_own_broker_can_send_it(self) -> None:
+        toolbox, _client, _host = _toolbox()
+        result = await toolbox.notify_storage_full(
+            {"kind": "milestone", "title": "t"}, detail="full"
+        )
+        assert result.is_error
+        assert result.structured["error"]["status"] == 501
+
+    async def test_invalid_arguments_are_refused_as_data(self) -> None:
+        toolbox, _client, _host = _toolbox()
+        result = await toolbox.notify_storage_full({"kind": "nope", "title": "t"}, detail="x")
+        assert result.is_error
+        assert result.structured["error"]["code"] == "validation"
+
+    async def test_the_feed_mode_has_no_such_send(self) -> None:
+        client, host = FakeClient(), FakeHost()
+        toolbox = ForgeMcpToolbox(
+            client=client,
+            host=host,
+            grants=(),
+            limits=LIMITS,
+            notify_mode=ForgeMcpNotifyMode.FEED,
+        )
+        result = await toolbox.notify_storage_full({"kind": "info", "title": "t"}, detail="x")
+        assert result.is_error

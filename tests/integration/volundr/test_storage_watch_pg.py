@@ -68,6 +68,7 @@ class TestStateRepository:
             last_quota_bytes=1000,
             last_info_at=at,
             last_error_at=at,
+            last_below_at=at,
         )
         await repo.save(state)
         assert await repo.load("presented_files") == state

@@ -116,6 +116,19 @@ class ForgeMcpHost(ABC):
         already recorded for it instead of recording a second one.
         """
 
+    async def notify_storage_full(
+        self, draft: NotificationDraft, *, detail: str, idempotency_key: str | None = None
+    ) -> dict[str, Any]:
+        """Record ``draft`` text-only because its files were refused for a full store.
+
+        Only a session's own broker stages files before ``notify`` (the shell shims), so
+        only it can get here; other hosts refuse."""
+        raise ForgeApiError(
+            "a text-only storage-full send comes from the session's own shell commands "
+            "(forge-notify --attach, present-file --notify); call notify instead",
+            status=501,
+        )
+
     async def read_icon_file(self, path: str) -> bytes:
         """Read an image file from the caller's own workspace or home.
 

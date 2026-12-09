@@ -99,19 +99,33 @@ class PresentedFileQuota:
         return error
 
     async def admit(
-        self, store: PresentedFileStore, session_id: UUID, file_id: str, size: int
+        self,
+        store: PresentedFileStore,
+        session_id: UUID,
+        file_id: str,
+        size: int,
+        *,
+        report: bool = True,
     ) -> None:
         """Raise :class:`PresentedFileQuotaError` when this new copy does not fit.
 
         Call with :attr:`lock` held, and keep it held through the write. Re-storing an
-        id that is already stored adds nothing, so it is always admitted.
+        id that is already stored adds nothing, so it is always admitted. ``report=False``
+        (Forge's own background copies, LEX-3065 r2) raises without counting the refusal
+        or telling the listeners: those count refused sends and presents only.
         """
         if await store.get(session_id, file_id) is not None:
             return
         used = await store.total_bytes()
         if used + size <= self.max_total_bytes:
             return
-        raise self.refuse(size=size, used=used)
+        raise self.refusal(size=size, used=used, report=report)
+
+    def refusal(self, *, size: int, used: int, report: bool) -> PresentedFileQuotaError:
+        """The error for a copy that does not fit; counted and told only with ``report``."""
+        if report:
+            return self.refuse(size=size, used=used)
+        return PresentedFileQuotaError(size=size, used=used, limit=self.max_total_bytes)
 
     async def usage(self, store: PresentedFileStore) -> dict[str, int]:
         return {

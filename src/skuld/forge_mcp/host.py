@@ -223,6 +223,32 @@ class BrokerForgeMcpHost(ForgeMcpHost):
             self._drop_local_turn(turn_id)
             return await self._record(draft, turn_id, keyed=True)
 
+    async def notify_storage_full(
+        self, draft: NotificationDraft, *, detail: str, idempotency_key: str | None = None
+    ) -> dict[str, Any]:
+        """Send ``draft`` text-only because staging its files was refused: the store is full.
+
+        The ``forge-notify --attach`` and ``present-file --notify`` shims stage their files
+        before they call ``notify``; a 507 ``storage_full`` there lands here (design §10,
+        LEX-3065 r2), so the shell path sends exactly what the tool path sends on the same
+        refusal: the body note, no file, and ``attachments_error_code``.
+        """
+        if not (self._broker._settings.event_log_enabled and self._broker.volundr_api_url):
+            raise ForgeApiError(
+                "this session has no durable Forge log (volundr_api_url unset or "
+                "event_log_enabled=false), so a notification could never reach Forge",
+                status=503,
+            )
+        if idempotency_key is None:
+            return await self._record(draft, new_notification_turn_id(), storage_full=detail)
+        turn_id = keyed_notification_turn_id(str(self._broker.session_id), idempotency_key)
+        async with self._key_lock(turn_id):
+            earlier = await self._earlier_send(turn_id)
+            if earlier is not None:
+                return earlier
+            self._drop_local_turn(turn_id)
+            return await self._record(draft, turn_id, keyed=True, storage_full=detail)
+
     async def keyed_send(self, idempotency_key: str) -> dict[str, Any] | None:
         """What Forge has (or may still get) for this key, or ``None`` if nothing.
 
@@ -342,10 +368,18 @@ class BrokerForgeMcpHost(ForgeMcpHost):
             broker._save_conversation_history()
 
     async def _record(
-        self, draft: NotificationDraft, turn_id: str, *, keyed: bool = False
+        self,
+        draft: NotificationDraft,
+        turn_id: str,
+        *,
+        keyed: bool = False,
+        storage_full: str | None = None,
     ) -> dict[str, Any]:
         broker = self._broker
-        draft, receipts, warning = await self._stage_attachments(draft)
+        if storage_full is None:
+            draft, receipts, warning = await self._stage_attachments(draft)
+        else:
+            draft, receipts, warning = _text_only(draft, storage_full)
         created_at = datetime.now(UTC).isoformat()
         turn = ConversationTurn(
             **build_notification_turn(
@@ -430,13 +464,7 @@ class BrokerForgeMcpHost(ForgeMcpHost):
                 raise
             # Design §10 (LEX-3065): a full store sends the notification text-only,
             # saying so; the caller still learns storage_full from the warning.
-            return (
-                draft.text_only_storage_full(),
-                [],
-                f"{STORAGE_FULL_CODE}: the attachments were not stored ({exc.detail}). "
-                f'The notification was sent without them, marked "{STORAGE_FULL_NOTE}"; '
-                "do not send it again",
-            )
+            return _text_only(draft, str(exc.detail))
         if not staged.get("enabled"):
             return draft.model_copy(update={"attachments": None}), [], ATTACHMENTS_OFF_WARNING
         items = staged.get("attachments")
@@ -642,3 +670,16 @@ class BrokerForgeMcpHost(ForgeMcpHost):
             "url": report.url,
             "state": STATE_COMMITTED if stored else STATE_PENDING,
         }
+
+
+def _text_only(
+    draft: NotificationDraft, detail: str
+) -> tuple[NotificationDraft, list[dict[str, Any]], str]:
+    """The draft, receipts and warning of a send whose files the full store refused."""
+    return (
+        draft.text_only_storage_full(),
+        [],
+        f"{STORAGE_FULL_CODE}: the attachments were not stored ({detail}). "
+        f'The notification was sent without them, marked "{STORAGE_FULL_NOTE}"; '
+        "do not send it again",
+    )

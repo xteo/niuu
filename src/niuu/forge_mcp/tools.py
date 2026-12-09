@@ -1358,6 +1358,29 @@ class ForgeMcpToolbox:
         recorded = await self._host.notify(linted.draft, idempotency_key=args.idempotency_key)
         return self._ok(_with_lint(recorded, linted))
 
+    async def notify_storage_full(self, arguments: dict[str, Any], *, detail: str) -> ToolResult:
+        """``notify`` with these arguments, sent text-only: staging its files was refused
+        because the store is full (the shell shims' path, LEX-3065 r2). Validated and
+        linted exactly as ``notify``; refusals come back as data, as they do there."""
+        if self._handlers["notify"] != self._notify:
+            return ToolResult.error(
+                "a text-only storage-full send needs the session's own broker (transcript mode)"
+            )
+        try:
+            args = _NotifyArgs.model_validate(arguments)
+        except ValidationError as exc:
+            return _refusal("notify", _validation_text("notify", exc), _validation_error(exc))
+        linted = lint_question(
+            NotificationDraft.model_validate(args.model_dump(exclude={"idempotency_key"}))
+        )
+        try:
+            recorded = await self._host.notify_storage_full(
+                linted.draft, detail=detail, idempotency_key=args.idempotency_key
+            )
+        except ForgeApiError as exc:
+            return _refusal("notify", _forge_error_text("notify", exc), _forge_error(exc))
+        return self._ok(_with_lint(recorded, linted))
+
     async def _feed_notify(self, args: _FeedNotifyArgs) -> ToolResult:
         session_id = args.session_id or self._host.session_id
         if not session_id:

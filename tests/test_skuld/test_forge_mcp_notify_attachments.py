@@ -14,11 +14,13 @@ from niuu.domain.notifications import draft_from_log_payload
 from niuu.forge_mcp.rest_client import RestForgeClient
 from skuld.config import SkuldSettings
 from skuld.forge_mcp import host as host_module
+from skuld.forge_mcp.routes import NOTIFY_STORAGE_FULL_PATH
 from tests.test_skuld.test_forge_mcp_broker import (  # noqa: F401  (fixtures)
     NOTIFY,
     SESSION_ID,
     FakeForge,
     _call,
+    _client,
     flushing,
     forge,
 )
@@ -172,6 +174,46 @@ class TestNotifyWithAttachments:
         draft = draft_from_log_payload(entry["payload"])[1]
         assert draft.attachments is None
         assert draft.body == "Digest ready\n\nAttachment not stored (storage full)"
+
+    async def test_the_shims_storage_full_route_sends_text_only_once_per_key(
+        self, flushing, forge
+    ) -> None:
+        """LEX-3065 r2 item 1: the shell shims' route after a 507 while staging. Same
+        result as the tool path; a retry with the key is the same notification."""
+        arguments = {
+            **NOTIFY,
+            "body": "Digest ready",
+            "image": {"file_id": MD_ID},
+            "links": [{"label": "Q3", "kind": "file", "file_id": PDF_ID}],
+            "idempotency_key": "digest-full",
+        }
+        async with _client(flushing) as client:
+            first = await client.post(
+                NOTIFY_STORAGE_FULL_PATH, json={"arguments": arguments, "detail": "507 full"}
+            )
+            again = await client.post(
+                NOTIFY_STORAGE_FULL_PATH, json={"arguments": arguments, "detail": "507 full"}
+            )
+            bad = await client.post(NOTIFY_STORAGE_FULL_PATH, json={"arguments": arguments})
+            invalid = await client.post(
+                NOTIFY_STORAGE_FULL_PATH,
+                json={"arguments": {**arguments, "kind": "reply_ready"}, "detail": "x"},
+            )
+        assert first.status_code == 200, first.text
+        payload = first.json()["structuredContent"]
+        assert payload["attachments_error_code"] == "storage_full"
+        assert payload["attachments_warning"].startswith("storage_full: the attachments")
+        assert "(507 full)" in payload["attachments_warning"]
+        assert again.json()["structuredContent"]["notification_id"] == payload["notification_id"]
+        assert bad.status_code == 400
+        assert invalid.json()["isError"] is True
+        [entry] = _turns(forge)
+        draft = draft_from_log_payload(entry["payload"])[1]
+        assert (draft.attachments, draft.image, draft.links) == (None, None, [])
+        assert draft.body == "Digest ready\n\nAttachment not stored (storage full)"
+        # Nothing was asked of Forge's store: no upload, no staging check.
+        assert not any(r.url.path.startswith(PRESENTED) for r in forge.requests)
+        assert not any(r.url.path == STAGE for r in forge.requests)
 
     async def test_an_unknown_file_is_refused_before_forge_is_asked(self, flushing, forge) -> None:
         result = await _call(flushing, "notify", {**NOTIFY, "attachments": [{"file_id": MD_ID}]})

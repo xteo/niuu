@@ -8,10 +8,16 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import ValidationError
 
+from volundr.adapters.outbound.postgres_notifications import (
+    PostgresLegacyImageBackfillRepository,
+)
+from volundr.adapters.outbound.postgres_storage_watch import PostgresStorageWatchStateRepository
 from volundr.config import NotificationStorageWatchConfig, Settings
+from volundr.domain.notification_ports import LegacyImageBackfillRepository
 from volundr.domain.presented_files import PresentedFileQuota
 from volundr.domain.services.notification_image_backfill import NotificationImageBackfill
 from volundr.domain.services.storage_watch import StorageWatch
+from volundr.domain.storage_watch import StorageWatchStateRepository
 from volundr.notification_composition import (
     STORAGE_WATCH_SENDER,
     create_image_backfill,
@@ -147,3 +153,98 @@ class TestComposition:
             )
             is None
         )
+
+
+class RecordingStates(StorageWatchStateRepository):
+    """A configured state adapter (r2 item 5: adapters are selected from config)."""
+
+    def __init__(self, pool, **kwargs) -> None:
+        self.pool, self.kwargs = pool, kwargs
+
+    async def load(self, name):
+        raise NotImplementedError
+
+    async def save(self, state):
+        raise NotImplementedError
+
+
+class RecordingImages(LegacyImageBackfillRepository):
+    def __init__(self, pool, **kwargs) -> None:
+        self.pool, self.kwargs = pool, kwargs
+
+    async def list_unmapped(self, *, after, limit):
+        raise NotImplementedError
+
+    async def insert_attachment(self, notification_id, attachment):
+        raise NotImplementedError
+
+
+class TestAdaptersFromConfig:
+    def test_the_defaults_are_the_postgres_adapters(self):
+        pool = MagicMock()
+        watch = create_storage_watch(
+            Settings(),
+            pool,
+            store=MagicMock(),
+            quota=PresentedFileQuota(10),
+            notifications=_service(),
+        )
+        assert isinstance(watch._states, PostgresStorageWatchStateRepository)
+        backfill = create_image_backfill(
+            Settings(), pool, notifications=_service(MagicMock()), thumbnail_scheduler=None
+        )
+        assert isinstance(backfill._images, PostgresLegacyImageBackfillRepository)
+        assert backfill.health()["max_row_failures"] == 3
+
+    def test_a_configured_class_gets_the_pool_and_its_kwargs(self):
+        here = f"{__name__}"
+        settings = Settings(
+            notifications={
+                "storage_watch": {"adapter": f"{here}.RecordingStates", "kwargs": {"a": 1}},
+                "attachments": {
+                    "image_backfill": {
+                        "adapter": f"{here}.RecordingImages",
+                        "kwargs": {"b": 2},
+                        "max_row_failures": 5,
+                    }
+                },
+            }
+        )
+        pool = MagicMock()
+        watch = create_storage_watch(
+            settings,
+            pool,
+            store=MagicMock(),
+            quota=PresentedFileQuota(10),
+            notifications=_service(),
+        )
+        assert isinstance(watch._states, RecordingStates)
+        assert (watch._states.pool, watch._states.kwargs) == (pool, {"a": 1})
+        backfill = create_image_backfill(
+            settings, pool, notifications=_service(MagicMock()), thumbnail_scheduler=None
+        )
+        assert isinstance(backfill._images, RecordingImages)
+        assert (backfill._images.pool, backfill._images.kwargs) == (pool, {"b": 2})
+        assert backfill.health()["max_row_failures"] == 5
+
+    def test_a_class_that_is_not_the_port_is_fatal(self):
+        wrong = Settings(
+            notifications={"storage_watch": {"adapter": f"{__name__}.RecordingImages"}}
+        )
+        with pytest.raises(TypeError, match="StorageWatchStateRepository"):
+            create_storage_watch(
+                wrong,
+                MagicMock(),
+                store=MagicMock(),
+                quota=PresentedFileQuota(10),
+                notifications=_service(),
+            )
+        wrong = Settings(
+            notifications={
+                "attachments": {"image_backfill": {"adapter": f"{__name__}.RecordingStates"}}
+            }
+        )
+        with pytest.raises(TypeError, match="LegacyImageBackfillRepository"):
+            create_image_backfill(
+                wrong, MagicMock(), notifications=_service(MagicMock()), thumbnail_scheduler=None
+            )

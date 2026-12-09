@@ -21,8 +21,16 @@ attachment is never touched again, and the insert skips an existing index), so i
 runs at start and every ``interval_seconds``, which also picks up url images
 settled since. ``forge_notification_images`` is only read, never changed.
 
-A full store skips the row (logged at error, counted, tried again next pass): a
-legacy image is never recorded "missing" because of space, and nothing is evicted.
+A full store ends the pass at that row (logged at error, counted, tried again next
+pass): a legacy image is never recorded "missing" because of space, nothing is
+evicted, and the rows after it are not read only to be refused too. Such a refusal
+is not counted as a refused send or present (the storage watch's daily run reports
+a full store). A copy this job stored for a row it then failed to record is removed
+again, so a failed row never holds room in the store.
+
+Any other failure of one row is logged with its notification id, counted, and the
+pass moves on to the next row. A row that fails ``max_row_failures`` passes in a row
+is parked: later passes skip it and ``/health`` lists it, until Forge restarts.
 """
 
 from __future__ import annotations
@@ -30,7 +38,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -74,6 +82,8 @@ class ImageBackfillStats:
     storage_full: int = 0
     failures: int = 0
     pass_failures: int = 0
+    copies_released: int = 0
+    parked: list[str] = field(default_factory=list)
     last_pass_at: str | None = None
 
 
@@ -94,7 +104,12 @@ class NotificationImageBackfill:
         thumbnail_scheduler: NotificationThumbnailScheduler | None,
         batch_size: int,
         interval_seconds: float,
+        max_row_failures: int,
     ) -> None:
+        if max_row_failures < 1:
+            raise ValueError(
+                "notifications.attachments.image_backfill.max_row_failures must be >= 1"
+            )
         if batch_size < 1:
             raise ValueError("notifications.attachments.image_backfill.batch_size must be >= 1")
         if interval_seconds <= 0:
@@ -108,7 +123,10 @@ class NotificationImageBackfill:
         self._interval = interval_seconds
         self._stopping = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._max_row_failures = max_row_failures
         self._lock = asyncio.Lock()
+        #: Failures in a row per notification; at max_row_failures the row is parked.
+        self._row_failures: dict[UUID, int] = {}
         self.stats = ImageBackfillStats()
 
     async def start(self) -> None:
@@ -157,13 +175,32 @@ class NotificationImageBackfill:
             after: tuple[datetime, UUID] | None = None
             while True:
                 rows = await self._images.list_unmapped(after=after, limit=self._batch_size)
+                full = False
                 for row in rows:
-                    attachment = await self._map(row)
+                    if self._row_failures.get(row.notification_id, 0) >= self._max_row_failures:
+                        continue  # parked: listed on /health
+                    try:
+                        attachment = await self._map(row)
+                    except PresentedFileQuotaError as exc:
+                        self.stats.storage_full += 1
+                        logger.error(
+                            "legacy image backfill stopped at notification %s: storage full "
+                            "(%s). The rest waits for the next pass; their `image` is shown "
+                            "as before",
+                            row.notification_id,
+                            exc,
+                        )
+                        full = True
+                        break
+                    except Exception:
+                        self._failed(row.notification_id)
+                        continue
+                    self._row_failures.pop(row.notification_id, None)
                     if attachment is None:
                         continue
                     recorded += 1
                     pending_thumbs |= attachment.thumb_state is NotificationThumbState.PENDING
-                if len(rows) < self._batch_size:
+                if full or len(rows) < self._batch_size:
                     break
                 after = (rows[-1].created_at, rows[-1].notification_id)
             self.stats.passes += 1
@@ -174,49 +211,76 @@ class NotificationImageBackfill:
                 logger.info("mapped %d legacy notification image(s) to attachments", recorded)
             return recorded
 
+    def _failed(self, notification_id: UUID) -> None:
+        self.stats.failures += 1
+        count = self._row_failures.get(notification_id, 0) + 1
+        self._row_failures[notification_id] = count
+        if count < self._max_row_failures:
+            logger.error(
+                "legacy image of notification %s not mapped (failure %d of %d in a row; "
+                "tried again next pass)",
+                notification_id,
+                count,
+                self._max_row_failures,
+                exc_info=True,
+            )
+            return
+        self.stats.parked.append(str(notification_id))
+        logger.error(
+            "legacy image of notification %s failed %d passes in a row and is parked: no "
+            "pass tries it again until Forge restarts "
+            "(notifications.attachments.image_backfill.max_row_failures). Its `image` is "
+            "shown as before",
+            notification_id,
+            count,
+            exc_info=True,
+        )
+
     async def _map(self, row: LegacyNotificationImage) -> NotificationAttachment | None:
+        """Record this row's attachment; ``None`` when another pass already did.
+
+        Raises :class:`PresentedFileQuotaError` when the store is full and anything
+        else that failed; a copy this call stored is released first."""
         holds: list[str] = []
+        created = False
         try:
-            attachment = await self._attachment(row, holds)
-            if attachment is None:
-                return None
+            attachment, created = await self._attachment(row, holds)
+            if row.session_id is None:
+                # Kept under NO_SESSION in the store; the row says "no session".
+                attachment = attachment.model_copy(update={"source_session_id": None})
             if self._thumbnails is not None:
                 attachment = attachment.model_copy(
                     update={"thumb_state": initial_thumb_state(attachment.kind, attachment.state)}
                 )
-            if not await self._images.insert_attachment(row.notification_id, attachment):
-                return None
-        except PresentedFileQuotaError as exc:
-            self.stats.storage_full += 1
-            logger.error(
-                "legacy image of notification %s not mapped, storage full: %s. It is tried "
-                "again next pass; its `image` is shown as before",
-                row.notification_id,
-                exc,
-            )
-            return None
-        except OSError as exc:
-            self.stats.failures += 1
-            logger.error(
-                "legacy image of notification %s not mapped: %s (tried again next pass)",
-                row.notification_id,
-                exc,
-            )
-            return None
+            inserted = await self._images.insert_attachment(row.notification_id, attachment)
+        except BaseException:
+            if created:
+                await self._release(row)
+            raise
         finally:
             if holds:
                 self._resolver.unhold(holds)
+        if not inserted:
+            # Another pass recorded it first, possibly naming this very copy: kept.
+            return None
         if attachment.state is NotificationAttachmentState.MISSING:
             self.stats.missing += 1
         else:
             self.stats.mapped += 1
         return attachment
 
+    async def _release(self, row: LegacyNotificationImage) -> None:
+        await self._resolver.release_adopted(
+            row.session_id or NO_SESSION, backfill_file_id(row.notification_id)
+        )
+        self.stats.copies_released += 1
+
     async def _attachment(
         self, row: LegacyNotificationImage, holds: list[str]
-    ) -> NotificationAttachment | None:
+    ) -> tuple[NotificationAttachment, bool]:
+        """The row's attachment, and whether a new copy was stored for it."""
         if row.state is not NotificationImageState.READY or row.content is None:
-            return self._missing(row)
+            return self._missing(row), False
         session_id = row.session_id or NO_SESSION
         digest = hashlib.sha256(row.content).hexdigest()
         file_id = backfill_file_id(row.notification_id)
@@ -264,4 +328,8 @@ class NotificationImageBackfill:
         )
 
     def health(self) -> dict[str, object]:
-        return {"enabled": True, **asdict(self.stats)}
+        return {
+            "enabled": True,
+            "max_row_failures": self._max_row_failures,
+            **asdict(self.stats),
+        }

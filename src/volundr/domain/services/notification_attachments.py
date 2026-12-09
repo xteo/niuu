@@ -299,12 +299,18 @@ class NotificationAttachmentResolver:
                 batch.attachments.append(await self._attachment(index, ref, record))
 
     async def _pin(
-        self, session_id: UUID, file_id: str, *, batch: StagedAttachments | None
+        self,
+        session_id: UUID,
+        file_id: str,
+        *,
+        batch: StagedAttachments | None,
+        report: bool = True,
     ) -> PresentedFile:
         """Pin, admitting a pin that must be a full copy under the quota (r2 item 4).
 
         A copy at send time is new bytes, so it is charged to the session's budget
-        too. Raises :class:`PresentedFileQuotaError` (counted) when it does not fit.
+        too. Raises :class:`PresentedFileQuotaError` (counted, unless ``report`` is
+        false) when it does not fit.
         """
         try:
             return await self._store.pin(session_id, file_id)
@@ -314,7 +320,9 @@ class NotificationAttachmentResolver:
             async with self._quota.lock:
                 used = await self._store.total_bytes()
                 if used + needed.size > self._quota.max_total_bytes:
-                    raise self._quota.refuse(size=needed.size, used=used) from needed
+                    raise self._quota.refusal(
+                        size=needed.size, used=used, report=report
+                    ) from needed
                 return await self._store.pin(session_id, file_id, allow_copy=True)
 
     # -- holds, release, budget, sweep -----------------------------------------
@@ -700,19 +708,26 @@ class NotificationAttachmentResolver:
         mime: str,
         data: bytes,
         holds: list[str],
-    ) -> NotificationAttachment:
+    ) -> tuple[NotificationAttachment, bool]:
         """Keep bytes Forge already holds elsewhere (a legacy notification image) as an
         attachment: stored under ``(session_id, file_id)`` when that is not stored yet
         (admitted under the quota), then pinned like any attachment.
 
+        Returns the attachment and whether this call stored the copy: the caller
+        releases a copy it stored (:meth:`release_adopted`) when it then fails to
+        record the row. A failure here releases that copy itself, so a refused pin
+        never leaves bytes behind that nothing references (LEX-3065 r2).
+
         The digest is held (appended to ``holds``) until the caller records the row and
-        calls :meth:`unhold`. Raises :class:`PresentedFileQuotaError` (counted) when the
-        store is full; nothing is recorded then.
+        calls :meth:`unhold`. Raises :class:`PresentedFileQuotaError` when the store is
+        full; that refusal is not counted as a refused send or present, because Forge
+        itself made the copy. Nothing is recorded then.
         """
+        created = False
         if await self._store.get(session_id, file_id) is None:
             async with self._quota.lock:
-                await self._quota.admit(self._store, session_id, file_id, len(data))
-                await self._store.put(
+                await self._quota.admit(self._store, session_id, file_id, len(data), report=False)
+                stored = await self._store.put(
                     session_id,
                     file_id,
                     name=name,
@@ -720,15 +735,34 @@ class NotificationAttachmentResolver:
                     data=data,
                     origin=ORIGIN_NOTIFICATION_BACKFILL,
                 )
+                created = stored.origin == ORIGIN_NOTIFICATION_BACKFILL
+        try:
+            found = await self._store.get(session_id, file_id)
+            if found is None:
+                raise RuntimeError(f"{file_id} vanished right after it was stored")
+            digest = found[0].sha256
+            async with self._guard(digest):
+                self._held[digest] += 1
+                holds.append(digest)
+                record = await self._pin(session_id, file_id, batch=None, report=False)
+                return await self._attachment(index, ref, record), created
+        except BaseException:
+            if created:
+                await self.release_adopted(session_id, file_id)
+            raise
+
+    async def release_adopted(self, session_id: UUID, file_id: str) -> None:
+        """Remove a copy :meth:`adopt` stored, whose row was then not recorded.
+
+        Only that copy (origin ``notification_backfill``, made by this pass): never a
+        file a session presented. A pin it got stays until the sweep frees unreferenced
+        pins, as for any send that failed after staging.
+        """
         found = await self._store.get(session_id, file_id)
-        if found is None:
-            raise RuntimeError(f"{file_id} vanished right after it was stored")
-        digest = found[0].sha256
-        async with self._guard(digest):
-            self._held[digest] += 1
-            holds.append(digest)
-            record = await self._pin(session_id, file_id, batch=None)
-            return await self._attachment(index, ref, record)
+        if found is None or found[0].origin != ORIGIN_NOTIFICATION_BACKFILL:
+            return
+        await self._store.delete(session_id, file_id)
+        logger.info("released the unrecorded backfill copy %s of session %s", file_id, session_id)
 
     # -- both -----------------------------------------------------------------
 

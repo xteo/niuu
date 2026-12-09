@@ -10,8 +10,9 @@ SELECT_STATE_SQL = "SELECT * FROM forge_storage_watch WHERE name = $1"
 
 UPSERT_STATE_SQL = """INSERT INTO forge_storage_watch
     (name, armed, crossings, info_notices, error_notices, last_full_day, last_run_at,
-     last_used_bytes, last_quota_bytes, last_info_at, last_error_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
+     last_used_bytes, last_quota_bytes, last_info_at, last_error_at, last_below_at,
+     updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
 ON CONFLICT (name) DO UPDATE SET
     armed = EXCLUDED.armed,
     crossings = EXCLUDED.crossings,
@@ -23,6 +24,7 @@ ON CONFLICT (name) DO UPDATE SET
     last_quota_bytes = EXCLUDED.last_quota_bytes,
     last_info_at = EXCLUDED.last_info_at,
     last_error_at = EXCLUDED.last_error_at,
+    last_below_at = EXCLUDED.last_below_at,
     updated_at = now()"""
 
 
@@ -46,6 +48,7 @@ class PostgresStorageWatchStateRepository(StorageWatchStateRepository):
             last_quota_bytes=row["last_quota_bytes"],
             last_info_at=row["last_info_at"],
             last_error_at=row["last_error_at"],
+            last_below_at=row["last_below_at"],
         )
 
     async def save(self, state: StorageWatchState) -> None:
@@ -62,4 +65,5 @@ class PostgresStorageWatchStateRepository(StorageWatchStateRepository):
             state.last_quota_bytes,
             state.last_info_at,
             state.last_error_at,
+            state.last_below_at,
         )

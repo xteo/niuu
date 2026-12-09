@@ -34,13 +34,16 @@ PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 64
 JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\x01" * 80
 
 
-def _backfill(env: Env, *, batch_size: int = 20, thumbs=None) -> NotificationImageBackfill:
+def _backfill(
+    env: Env, *, batch_size: int = 20, thumbs=None, max_row_failures: int = 3
+) -> NotificationImageBackfill:
     return NotificationImageBackfill(
         env.store.legacy_images,
         env.resolver,
         thumbnail_scheduler=thumbs,
         batch_size=batch_size,
         interval_seconds=600,
+        max_row_failures=max_row_failures,
     )
 
 
@@ -174,7 +177,9 @@ class TestMapping:
         )
         await _backfill(env).run_pass()
         stored = await env.store.feed.get(legacy.id)
-        assert stored.attachments[0].source_session_id == NO_SESSION
+        # r2 (Opus L6): the row says "no session"; the copy is kept under NO_SESSION.
+        assert stored.attachments[0].source_session_id is None
+        assert await env.files.get(NO_SESSION, backfill_file_id(legacy.id)) is not None
         assert env.get(str(legacy.id), 0).content == PNG
 
     async def test_a_failed_image_becomes_a_missing_attachment_never_a_crash(self, env):
@@ -307,6 +312,8 @@ def env_now(n: int):
 class TestStorageFull:
     async def test_a_full_store_skips_the_row_and_the_next_pass_maps_it(self, tmp_path):
         env = Env(tmp_path / "small", quota=len(PNG) + 8)
+        seen: list[object] = []
+        env.quota.on_refusal(seen.append)
         session = await env.session()
         first = await _legacy(env, session, image={"url": "https://example.com/a.png"})
         second = await _legacy(env, session, image={"url": "https://example.com/b.png"}, data=JPEG)
@@ -316,11 +323,139 @@ class TestStorageFull:
         assert backfill.stats.storage_full == 1
         assert len((await env.store.feed.get(first.id)).attachments) == 1
         assert (await env.store.feed.get(second.id)).attachments == []  # never "missing"
-        assert env.quota.refusals == 1
+        # r2 (Opus L5): Forge's own copy is not a refused send or present.
+        assert (env.quota.refusals, seen) == (0, [])
 
         env.quota.max_total_bytes = len(PNG) + len(JPEG)  # the owner adds space
         assert await backfill.run_pass() == 1
         assert (await env.store.feed.get(second.id)).attachments[0].state.value == "ready"
+
+    async def test_a_full_store_ends_the_pass_at_the_first_refused_row(self, tmp_path):
+        """r2 (Opus L5): the rows after it are not read only to be refused too."""
+        env = Env(tmp_path / "small", quota=8)
+        session = await env.session()
+        for n in range(5):
+            env.store.clock = lambda n=n: env_now(n)
+            await _legacy(env, session, image={"url": f"https://example.com/{n}.png"})
+        reads: list[int] = []
+        original = env.store.legacy_images.list_unmapped
+
+        async def counted(**kwargs):
+            rows = await original(**kwargs)
+            reads.append(len(rows))
+            return rows
+
+        env.store.legacy_images.list_unmapped = counted  # type: ignore[method-assign]
+        backfill = _backfill(env, batch_size=2)
+        assert await backfill.run_pass() == 0
+        assert reads == [2]  # one page, stopped at its first row
+        assert backfill.stats.storage_full == 1
+        assert _files(env.files._root) == {}
+
+
+class TestFailedRows:
+    async def test_a_copy_whose_pin_is_refused_is_released(self, tmp_path, monkeypatch):
+        """r2 item 3 (Codex P2): no hard links, so the pin is a second full copy; the
+        quota fits the first copy only. The copy this pass stored is removed again."""
+        env = Env(tmp_path / "nolink", quota=len(PNG) + 1)
+        session = await env.session()
+        legacy = await _legacy(env, session, image={"url": "https://example.com/a.png"})
+
+        def no_link(*_args, **_kwargs):
+            raise PermissionError("no hard links on this filesystem")
+
+        monkeypatch.setattr("os.link", no_link)
+        backfill = _backfill(env)
+        assert await backfill.run_pass() == 0
+        assert backfill.stats.storage_full == 1
+        assert await env.files.get(session.id, backfill_file_id(legacy.id)) is None
+        assert await env.files.total_bytes() == 0  # nothing left holding room
+        assert (await env.store.feed.get(legacy.id)).attachments == []
+
+        # With room for the copy and its pin, the next pass maps it (stored twice here).
+        env.quota.max_total_bytes = 2 * len(PNG)
+        assert await backfill.run_pass() == 1
+        assert await env.files.total_bytes() == 2 * len(PNG)
+        assert env.get(str(legacy.id), 0).content == PNG
+
+    async def test_a_copy_whose_row_cannot_be_recorded_is_released(self, env):
+        session = await env.session()
+        legacy = await _legacy(env, session, image={"url": "https://example.com/a.png"})
+
+        async def broken(*_args):
+            raise OSError("database down")
+
+        env.store.legacy_images.insert_attachment = broken  # type: ignore[method-assign]
+        backfill = _backfill(env)
+        assert await backfill.run_pass() == 0
+        assert await env.files.get(session.id, backfill_file_id(legacy.id)) is None
+        assert (backfill.stats.failures, backfill.stats.copies_released) == (1, 1)
+
+    async def test_a_session_presented_copy_is_never_released(self, env):
+        session = await env.session()
+        file_id = await env.present(session, "chart.png", PNG)
+        await _legacy(env, session, image={"file_id": file_id})
+
+        async def broken(*_args):
+            raise OSError("database down")
+
+        env.store.legacy_images.insert_attachment = broken  # type: ignore[method-assign]
+        backfill = _backfill(env)
+        assert await backfill.run_pass() == 0
+        assert await env.files.get(session.id, file_id) is not None
+        assert backfill.stats.copies_released == 0
+
+    async def test_one_bad_row_never_holds_up_the_rows_after_it_and_is_parked(self, env):
+        """r2 item 4 (Opus L2): any error of one row is logged, counted, and the pass
+        goes on; after max_row_failures passes in a row the row is parked."""
+        session = await env.session()
+        rows = []
+        for n in range(3):
+            env.store.clock = lambda n=n: env_now(n)
+            rows.append(await _legacy(env, session, image={"url": f"https://example.com/{n}.png"}))
+        bad = rows[0].id
+        original = env.store.legacy_images.insert_attachment
+
+        async def flaky(notification_id, attachment):
+            if notification_id == bad:
+                raise RuntimeError("an unexpected error for this one row")
+            return await original(notification_id, attachment)
+
+        env.store.legacy_images.insert_attachment = flaky  # type: ignore[method-assign]
+        backfill = _backfill(env, batch_size=1, max_row_failures=2)
+        assert await backfill.run_pass() == 2
+        for good in rows[1:]:
+            assert len((await env.store.feed.get(good.id)).attachments) == 1
+        assert backfill.stats.failures == 1
+        assert backfill.health()["parked"] == []
+
+        assert await backfill.run_pass() == 0
+        assert backfill.stats.failures == 2
+        assert backfill.health()["parked"] == [str(bad)]
+        assert backfill.health()["max_row_failures"] == 2
+
+        assert await backfill.run_pass() == 0  # parked: not tried again
+        assert backfill.stats.failures == 2
+        assert (await env.store.feed.get(bad)).attachments == []
+
+    async def test_a_success_resets_the_count(self, env):
+        session = await env.session()
+        legacy = await _legacy(env, session, image={"url": "https://example.com/a.png"})
+        original = env.store.legacy_images.insert_attachment
+        fail = [True]
+
+        async def flaky(notification_id, attachment):
+            if fail[0]:
+                raise RuntimeError("once")
+            return await original(notification_id, attachment)
+
+        env.store.legacy_images.insert_attachment = flaky  # type: ignore[method-assign]
+        backfill = _backfill(env, max_row_failures=2)
+        assert await backfill.run_pass() == 0
+        fail[0] = False
+        assert await backfill.run_pass() == 1
+        assert backfill.health()["parked"] == []
+        assert len((await env.store.feed.get(legacy.id)).attachments) == 1
 
 
 class TestRunLoop:
@@ -362,6 +497,7 @@ class TestRunLoop:
                 thumbnail_scheduler=None,
                 batch_size=0,
                 interval_seconds=1,
+                max_row_failures=1,
             )
         with pytest.raises(ValueError, match="interval_seconds"):
             NotificationImageBackfill(
@@ -370,4 +506,14 @@ class TestRunLoop:
                 thumbnail_scheduler=None,
                 batch_size=1,
                 interval_seconds=0,
+                max_row_failures=1,
+            )
+        with pytest.raises(ValueError, match="max_row_failures"):
+            NotificationImageBackfill(
+                env.store.legacy_images,
+                env.resolver,
+                thumbnail_scheduler=None,
+                batch_size=1,
+                interval_seconds=1,
+                max_row_failures=0,
             )

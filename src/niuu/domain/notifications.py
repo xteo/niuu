@@ -850,7 +850,13 @@ class NotificationDraft(BaseModel):
 
     def text_only_storage_full(self) -> NotificationDraft:
         """This draft sent without its attachments because the store is full (design
-        §10): the body says so, so the reader knows a document was meant to come."""
+        §10): the body says so, so the reader knows a document was meant to come.
+
+        Text only means no file at all: ``image`` and the ``links[kind=file]`` go too,
+        because Forge would otherwise map them to attachments again (the LEX-3057
+        legacy mapping, or the image backfill), under a body that says nothing was
+        stored.
+        """
         body = self.body.rstrip()
         room = MAX_BODY_CHARS - len(STORAGE_FULL_NOTE) - (2 if body else 0)
         if len(body) > room:
@@ -859,6 +865,10 @@ class NotificationDraft(BaseModel):
         return self.model_copy(
             update={
                 "attachments": None,
+                "image": None,
+                "links": [
+                    link for link in self.links if link.kind is not NotificationLinkKind.FILE
+                ],
                 "body": f"{body}\n\n{STORAGE_FULL_NOTE}" if body else STORAGE_FULL_NOTE,
             }
         )
