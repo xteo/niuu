@@ -276,20 +276,39 @@ Claude Code's own question menu never traps a person, and the bridge does not ei
   menu still on screen with no result (after the render window, so a late key can land) opens
   the card again (`ask_user_question` without `answerable: false`), and the next answer starts
   by going back to the first page with ←; the empty composer hands the card to the absent
-  checks. A receipt that could not be sent is sent again. Only an unreadable screen keeps the
-  card unanswerable, and Dismiss still closes it. Counters: `uncertain.settled`,
-  `uncertain.live`, `uncertain.gone`, `uncertain.proof_unreadable`.
+  checks, and keeps the answer Skuld drove, so Claude's record arriving later settles the card
+  as that answer. A card built from the screen whose menu was replaced by another menu (two
+  captures agree) closes as `menu_not_shown` and the menu on screen gets its own card. A
+  receipt that could not be sent is sent again. Only an unreadable screen keeps the card
+  unanswerable, and Dismiss still closes it. Counters: `uncertain.settled`,
+  `uncertain.settled_late`, `uncertain.live`, `uncertain.gone`, `uncertain.replaced`,
+  `uncertain.proof_unreadable`.
 - **A live menu with no card gets one.** A live menu nobody surfaced (a card dismissed while
   its menu stayed, a hook that never came) gets a card built from the screen, in the same
-  `ask_user_question` shape: the text above the rows is the question, the rows are the options
-  (a custom "Type something" row is left out; boxes make it multi-select), and
-  `metadata.generic: true`, `metadata.dismiss_key: "Escape"`. A message that meets such a menu
-  opens the card at once and is refused naming it; the sweep opens one when two checks in a row
-  see the same menu (a hook card may be a beat behind its menu). Answering presses the chosen
-  row and is proved by the screen changing; Dismiss presses Esc. A hook card retires a generic
-  one (`superseded`), and a generic card whose menu was replaced closes as `menu_not_shown`.
-  Counted as `generic_cards`. Only a menu Skuld cannot read is still refused with an empty
-  `control_request_id`.
+  `ask_user_question` shape, with `metadata.generic: true`, `metadata.dismiss_key: "Escape"`.
+  Only a screen drawn like Claude's own menu counts: a question page's key-help footer, a
+  permission menu's rows, or the question tab bar. Text typed in the composer (the `❯` row
+  between the composer's two rules) is never a menu, even when it reads `❯ 1. …`.
+  - A permission menu's question is its whole dialog (the tool, the command or target, and
+    "Do you want to proceed?"), so the card shows what it approves; a different command is a
+    different menu, so an answer meant for the old one is refused with no key.
+  - A question page's question is the text above its rows, and its rows are the options. Its
+    custom-answer row (the last row above the rule, whether it shows "Type something" or text
+    typed in it) is left out, and checkboxes make it multi-select.
+
+  A message that meets such a menu opens the card at once and is refused naming it; the sweep
+  opens one when two checks in a row see the same menu (a hook card may be a beat behind its
+  menu). Answering presses the chosen row; it is proved only when two readable captures in a
+  row show the menu gone (the empty composer) or replaced by another menu. A failed capture
+  proves nothing, and with no proof by `question_result_wait_s` the answer is uncertain
+  (above). Dismiss presses Esc. A hook card retires a generic one (`superseded`), except while
+  that card's answer is being sent, and a generic card whose menu was replaced closes as
+  `menu_not_shown`. Counted as `generic_cards`. Only a menu Skuld cannot read is still refused
+  with an empty `control_request_id`.
+- **Dismiss checks once more before Esc.** Right before the key, Skuld reads Claude's record
+  and the screen again: a question answered in the terminal a moment earlier closes with no
+  key, so no Esc lands in Claude's running turn. On Claude Code 2.1.331 Esc declines the whole
+  question even with the focus in a custom row's editor holding text, so one Dismiss closes it.
 
 ## A message while a permission card is open: 409 `native_control_pending`
 
