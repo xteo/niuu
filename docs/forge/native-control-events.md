@@ -305,9 +305,11 @@ Claude Code's own question menu never traps a person, and the bridge does not ei
   that card's answer is being sent, and a generic card whose menu was replaced closes as
   `menu_not_shown`. Counted as `generic_cards`. Only a menu Skuld cannot read is still refused
   with an empty `control_request_id`.
-- **Dismiss checks once more before Esc.** Right before the key, Skuld reads Claude's record
-  and the screen again: a question answered in the terminal a moment earlier closes with no
-  key, so no Esc lands in Claude's running turn. On Claude Code 2.1.331 Esc declines the whole
+- **Dismiss waits out the render window before Esc.** Before the key, the menu must stay on
+  screen unchanged, and a card with Claude's record behind it must have no recorded result,
+  for the whole render window (`SKULD__TMUX_MENU_RENDER_WAIT_SECONDS`). A question answered in
+  the terminal a moment earlier closes with no key, so no Esc lands in Claude's running turn
+  (counted as `operator_dismiss.answered_first`). On Claude Code 2.1.331 Esc declines the whole
   question even with the focus in a custom row's editor holding text, so one Dismiss closes it.
 
 ## A message while a permission card is open: 409 `native_control_pending`
