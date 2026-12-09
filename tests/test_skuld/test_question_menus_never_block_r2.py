@@ -243,6 +243,24 @@ async def test_dismiss_sends_no_esc_after_an_answer_made_in_the_terminal(tmp_pat
             card["request_id"], dismissed_by="operator-1"
         )
         assert s.keys() == [] and closed["dismiss_reason"] == DISMISS_BY_OPERATOR
+    # Found live: a key pressed in the terminal a moment before Dismiss shows only after
+    # Claude redraws. The menu must stay unchanged for the render window before Esc.
+    async with Session(tmp_path) as s:
+        card = await _generic_card(s, screen("s00-initial"))
+        s.transport._menu_render_wait_s = 60.0
+        captures = s.transport._capture_pane_text
+        seen = []
+
+        async def claude_redraws_a_beat_later(*args, **kwargs):
+            seen.append("capture")
+            if len(seen) == 5:
+                s.transport.capture_stdout = screen("s03-size")
+            return await captures(*args, **kwargs)
+
+        s.transport._capture_pane_text = claude_redraws_a_beat_later
+        await s.transport.dismiss_native_control(card["request_id"], dismissed_by="operator-1")
+        assert s.keys() == []
+        assert s.transport.list_native_controls()["counts"]["operator_dismiss.answered_first"] == 1
 
 
 # -- 8. A gone recovery keeps the answer, so a late record settles it (Opus L4) ----------

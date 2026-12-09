@@ -5548,11 +5548,7 @@ class TmuxInteractiveTransport(CLITransport):
         proof = bool(pending.get("native_tool_use_id") and pending.get("native_session_id"))
         pending["answer_in_flight"] = True
         try:
-            # Checked again right before the key (LEX-3081 review): a person who just
-            # answered in the terminal must not get an Esc into Claude's running turn.
-            if proof and await self._native_question_result(pending) is not None:
-                return None
-            if not await self._dismissed_menu_live(pending):
+            if not await self._menu_held_for_esc(pending, proof=proof):
                 return None
             await self._send_key("Escape")
             if proof:
@@ -5591,6 +5587,26 @@ class TmuxInteractiveTransport(CLITransport):
             )
         finally:
             pending.pop("answer_in_flight", None)
+
+    async def _menu_held_for_esc(self, pending: dict[str, Any], *, proof: bool) -> bool:
+        """Whether the menu stayed up, unanswered, for the whole render window.
+
+        A person who just answered in the terminal must not get an Esc into Claude's
+        running turn (LEX-3081 review). Their key shows on screen, or in Claude's record,
+        within the render window, so the menu must be seen unchanged for that long, and
+        a card with native proof must have no recorded result, before Esc is pressed.
+        """
+        deadline = time.monotonic() + max(self._menu_render_wait_s, 0.0)
+        while True:
+            if proof and await self._native_question_result(pending) is not None:
+                self._native_control_counts["operator_dismiss.answered_first"] += 1
+                return False
+            if not await self._dismissed_menu_live(pending):
+                self._native_control_counts["operator_dismiss.answered_first"] += 1
+                return False
+            if time.monotonic() >= deadline:
+                return True
+            await asyncio.sleep(self._menu_poll_step_s)
 
     async def _dismissed_menu_live(self, pending: dict[str, Any]) -> bool:
         if pending.get("generic"):
