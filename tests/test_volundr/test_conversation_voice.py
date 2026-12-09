@@ -261,6 +261,7 @@ async def test_summary_fields() -> None:
         "activity_state",
         "short_description",
         "icon_etag",
+        "display_name",
         "project",
         "last_activity_at",
         "worked_seconds_24h",

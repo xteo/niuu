@@ -687,7 +687,7 @@ async def test_description_write_sends_only_flags_for_sent_keys(
     actual = await repository.update_description(sample_session.id, {"description": "## s"}, now)
     assert actual.description == "## s" and actual.description_updated_at == now
     sql, *args = mock_pool.fetchrow.call_args.args
-    assert args == [sample_session.id, False, None, True, "## s", now]
+    assert args == [sample_session.id, False, None, True, "## s", now, False, None]
     # A stamp only moves when the sent value differs from the stored one.
     assert sql.count("IS DISTINCT FROM short_description") == 2
     assert sql.count("IS DISTINCT FROM description") == 2
