@@ -57,6 +57,7 @@ from volundr.domain.notifications import (
 )
 from volundr.domain.presented_files import PresentedFileQuotaError, is_presented_file_id
 from volundr.domain.services.notification_attachments import (
+    Adoption,
     NotificationAttachmentResolver,
     attachment_url_name,
 )
@@ -82,7 +83,11 @@ class ImageBackfillStats:
     storage_full: int = 0
     failures: int = 0
     pass_failures: int = 0
+    #: Unrecorded rows whose copy or pin was taken back (only when something was removed).
     copies_released: int = 0
+    #: Images skipped because they alone did not fit in the room left (the store was
+    #: not full); tried again every pass.
+    did_not_fit: int = 0
     parked: list[str] = field(default_factory=list)
     last_pass_at: str | None = None
 
@@ -183,15 +188,28 @@ class NotificationImageBackfill:
                         attachment = await self._map(row)
                     except PresentedFileQuotaError as exc:
                         self.stats.storage_full += 1
+                        if exc.used >= exc.limit:
+                            logger.error(
+                                "legacy image backfill stopped at notification %s: storage "
+                                "full (%s). The rest waits for the next pass; their `image` "
+                                "is shown as before",
+                                row.notification_id,
+                                exc,
+                            )
+                            full = True
+                            break
+                        # Only this image does not fit in the room left: skip it, map
+                        # the rest. Tried again every pass (not parked): it fits once
+                        # room is freed (LEX-3065 r3).
+                        self.stats.did_not_fit += 1
                         logger.error(
-                            "legacy image backfill stopped at notification %s: storage full "
-                            "(%s). The rest waits for the next pass; their `image` is shown "
-                            "as before",
+                            "legacy image of notification %s skipped this pass: it does not "
+                            "fit in the room left (%s). The next pass tries it again; its "
+                            "`image` is shown as before",
                             row.notification_id,
                             exc,
                         )
-                        full = True
-                        break
+                        continue
                     except Exception:
                         self._failed(row.notification_id)
                         continue
@@ -240,11 +258,14 @@ class NotificationImageBackfill:
         """Record this row's attachment; ``None`` when another pass already did.
 
         Raises :class:`PresentedFileQuotaError` when the store is full and anything
-        else that failed; a copy this call stored is released first."""
+        else that failed; the copy and pin this call added are released first."""
         holds: list[str] = []
-        created = False
+        adoption: Adoption | None = None
         try:
-            attachment, created = await self._attachment(row, holds)
+            adoption = await self._attachment(row, holds)
+            attachment = adoption.attachment
+            if attachment is None:
+                raise RuntimeError(f"adopting the image of {row.notification_id} kept nothing")
             if row.session_id is None:
                 # Kept under NO_SESSION in the store; the row says "no session".
                 attachment = attachment.model_copy(update={"source_session_id": None})
@@ -254,8 +275,10 @@ class NotificationImageBackfill:
                 )
             inserted = await self._images.insert_attachment(row.notification_id, attachment)
         except BaseException:
-            if created:
-                await self._release(row)
+            if holds:
+                self._resolver.unhold(holds)
+            if adoption is not None:
+                await self._release(adoption)
             raise
         finally:
             if holds:
@@ -269,18 +292,20 @@ class NotificationImageBackfill:
             self.stats.mapped += 1
         return attachment
 
-    async def _release(self, row: LegacyNotificationImage) -> None:
-        await self._resolver.release_adopted(
-            row.session_id or NO_SESSION, backfill_file_id(row.notification_id)
-        )
-        self.stats.copies_released += 1
+    async def _release(self, adoption: Adoption) -> None:
+        """Take back the copy and pin adopt added for a row that was not recorded:
+        the file id adopt really used (LEX-3065 r3), counted only when removed."""
+        if await self._resolver.release_adopted(adoption):
+            self.stats.copies_released += 1
 
-    async def _attachment(
-        self, row: LegacyNotificationImage, holds: list[str]
-    ) -> tuple[NotificationAttachment, bool]:
-        """The row's attachment, and whether a new copy was stored for it."""
+    async def _attachment(self, row: LegacyNotificationImage, holds: list[str]) -> Adoption:
+        """The row's attachment, and what was stored and pinned for it."""
         if row.state is not NotificationImageState.READY or row.content is None:
-            return self._missing(row), False
+            return Adoption(
+                session_id=row.session_id or NO_SESSION,
+                file_id=row.source_ref,
+                attachment=self._missing(row),
+            )
         session_id = row.session_id or NO_SESSION
         digest = hashlib.sha256(row.content).hexdigest()
         file_id = backfill_file_id(row.notification_id)

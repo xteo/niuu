@@ -37,7 +37,8 @@ class StorageWatchState:
     last_error_at: datetime | None = None
     #: The last run that found usage below the threshold. The next crossing's dedupe
     #: key is made from it, so it is new for every crossing and the same for retries
-    #: of one crossing (LEX-3065 r2).
+    #: of one crossing (LEX-3065 r2). A watch whose first run is already above the
+    #: threshold stores that run here before sending, as the anchor (r3).
     last_below_at: datetime | None = None
 
 

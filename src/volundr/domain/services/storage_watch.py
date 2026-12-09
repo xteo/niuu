@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 
 from niuu.domain.notifications import NotificationDraft, NotificationKind, NotificationSeverity
@@ -216,6 +216,7 @@ class StorageWatch:
 
     async def _run(self, now: datetime) -> StorageWatchState:
         state = await self._load()
+        stored = replace(state)  # as stored, before this run changes it
         used = await self._store.total_bytes()
         limit = self._quota.max_total_bytes
         state.last_run_at = now
@@ -229,7 +230,7 @@ class StorageWatch:
             await self._full_notice(state, now, used=used, limit=limit, refused=None)
         elif percent >= self._threshold:
             if state.armed:
-                await self._info_notice(state, now, used=used, limit=limit, percent=percent)
+                await self._info_notice(state, stored, now, used=used, limit=limit, percent=percent)
         else:
             state.armed = True
             state.last_below_at = now
@@ -243,7 +244,14 @@ class StorageWatch:
         return state
 
     async def _info_notice(
-        self, state: StorageWatchState, now: datetime, *, used: int, limit: int, percent: float
+        self,
+        state: StorageWatchState,
+        stored: StorageWatchState,
+        now: datetime,
+        *,
+        used: int,
+        limit: int,
+        percent: float,
     ) -> None:
         draft = NotificationDraft(
             kind=NotificationKind.INFO,
@@ -260,9 +268,15 @@ class StorageWatch:
         # One key per crossing: the last run below the threshold names it. A retry of
         # this crossing (its save failed after the notice went out) finds the notice
         # already sent; a later crossing, always preceded by a run below, never does.
-        # No run below yet (a new watch, or its table recreated): the first day of the
-        # watch names it.
-        below = state.last_below_at.isoformat() if state.last_below_at else f"from-{now.date()}"
+        # No run below yet (a new watch, or its table recreated): this run names it, and
+        # is stored as the anchor before the notice goes out, so a retry on another day
+        # makes the same key (LEX-3065 r3).
+        # Only the anchor is stored then: the rest of this run (its time, its counts) is
+        # saved after the notice, so a failed send still leaves the run to retry.
+        if state.last_below_at is None:
+            state.last_below_at = now
+            await self._states.save(replace(stored, last_below_at=now))
+        below = state.last_below_at.isoformat()
         sent = await self._send(draft, f"storage-watch:{self._name}:info:{below}")
         state.armed = False
         if not sent:

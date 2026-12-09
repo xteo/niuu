@@ -44,13 +44,17 @@ class MemoryStates(StorageWatchStateRepository):
     def __init__(self) -> None:
         self.rows: dict[str, StorageWatchState] = {}
         self.fail_save = False
+        #: Fail only the saves whose number (1-based, counting every call) is listed.
+        self.fail_on: set[int] = set()
+        self.saves = 0
 
     async def load(self, name: str) -> StorageWatchState:
         stored = self.rows.get(name)
         return replace(stored) if stored is not None else StorageWatchState(name=name)
 
     async def save(self, state: StorageWatchState) -> None:
-        if self.fail_save:
+        self.saves += 1
+        if self.fail_save or self.saves in self.fail_on:
             raise OSError("database down")
         self.rows[state.name] = replace(state)
 
@@ -339,6 +343,26 @@ class TestRestart:
         assert env.kinds() == ["info"]
         assert state.crossings == 1
 
+    async def test_a_first_crossing_retried_the_next_day_is_not_sent_twice(self, env):
+        """r3 item 3 (Codex P2): the watch's first run is already above the threshold
+        (no run below yet). Its notice goes out, the save after it fails, and the retry
+        runs after midnight: the same crossing, the same key, no second notice."""
+        watch = env.watch()
+        await env.fill_to(850)
+        env.states.fail_on = {2}  # the anchor is stored (1), the save after the notice fails
+        assert await watch.run_once() is None
+        assert env.kinds() == ["info"]
+        anchor = env.states.rows[PRESENTED_FILES_WATCH].last_below_at
+        assert anchor == datetime(2026, 12, 9, 7, 0, tzinfo=UTC)
+        env.clock.now += timedelta(days=1)
+        state = await watch.run_once()
+        assert env.kinds() == ["info"]
+        assert (state.crossings, state.info_notices, state.armed) == (1, 1, False)
+        assert state.last_below_at == anchor
+        env.clock.now += timedelta(days=1)
+        await env.watch().run_once()  # and after a restart
+        assert env.kinds() == ["info"]
+
     async def test_a_lost_save_then_a_drop_and_a_new_crossing_still_sends(self, env):
         """r2 (Opus L3): the notice went out, its save failed, usage dropped below and
         crossed again: that second crossing is a new notice, not a duplicate."""
@@ -382,7 +406,10 @@ class TestRestart:
         await env.fill_to(850)
         env.fail_send = True
         assert await watch.run_once() is None
-        assert PRESENTED_FILES_WATCH not in env.states.rows
+        # r3: only the crossing's anchor was stored before the send; nothing counted.
+        stored = env.states.rows[PRESENTED_FILES_WATCH]
+        assert (stored.armed, stored.crossings, stored.info_notices) == (True, 0, 0)
+        assert stored.last_run_at is None  # the run is still due: retried
         env.fail_send = False
         await watch.run_once()
         assert env.kinds() == ["info"]

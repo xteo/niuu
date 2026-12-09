@@ -363,7 +363,9 @@ last measurement) is in `forge_storage_watch` (migration `000101_forge_storage_w
 and each notice's dedupe key comes from it, so a restart never sends one twice: the
 full notice's key is its UTC day, the info notice's is the last run that found usage
 below the threshold (`last_below_at`), so a crossing whose save failed is not sent
-twice and a later crossing is never mistaken for it. A Forge
+twice and a later crossing is never mistaken for it. A watch whose first run is
+already above the threshold stores that run in `last_below_at` before it sends, so a
+retry on a later day still makes the same key. A Forge
 that was down at the hour measures at start instead. A run that fails is logged at
 error, counted (`run_failures`) and tried again after `retry_seconds`. `GET /health`
 shows `storage_watch`: `last_run_at`, `used_bytes`, `quota_bytes`, `percent`, `armed`,
@@ -398,15 +400,22 @@ their `image` object.
 It is a job, not a migration, because the bytes must land in the store on disk. It is
 idempotent (a notification with an attachment is never touched again) and runs at start
 and every `interval_seconds`, which also picks up url images settled since. A full store
-ends the pass at that image (logged at error, counted in `storage_full`, tried again
-next pass; not counted as a refused send); it is never recorded missing for lack of
-space. A copy the job stored for an image it then could not record (its pin refused,
-the insert failed) is removed again, so a failed image never holds room. Any other
+(used bytes at the quota) ends the pass at that image (logged at error, counted in
+`storage_full`, tried again next pass; not counted as a refused send); it is never
+recorded missing for lack of space. An image that alone does not fit in the room left,
+while the store is not full, is skipped (logged at error, counted in `storage_full` and
+`did_not_fit`) and the pass maps the rest; it is not parked, so every pass tries it
+again and it is mapped once room is freed. The copy and the pin the job stored for an
+image it then could not record (its pin refused, the insert failed) are removed again
+(the pin only when no notification references it), so a failed image never holds room
+and its retry stores it once; `copies_released` counts the images where something was
+removed. Any other
 error of one image is logged with its notification id and counted in `failures`, and
 the pass goes on; an image that fails `max_row_failures` passes in a row is parked
 (listed in `parked`, skipped until Forge restarts). `GET /health` shows
 `notification_image_backfill`: `passes`, `mapped`, `missing`, `storage_full`, `failures`,
-`pass_failures`, `copies_released`, `parked`, `max_row_failures`, `last_pass_at`.
+`did_not_fit`, `pass_failures`, `copies_released`, `parked`, `max_row_failures`,
+`last_pass_at`.
 
 On a filesystem without hard links each mapped image takes its size twice (the copy and
 its pin); on one with hard links (ext4, APFS) once. Before the first run on a large

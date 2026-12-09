@@ -146,6 +146,21 @@ class SweepResult:
 ReferencedDigests = Callable[[list[str]], Awaitable[set[str]]]
 
 
+@dataclass
+class Adoption:
+    """What :meth:`NotificationAttachmentResolver.adopt` kept and added (LEX-3065 r3)."""
+
+    session_id: UUID
+    #: The presented-file id the attachment was adopted under.
+    file_id: str
+    attachment: NotificationAttachment | None = None
+    #: This call stored the copy (origin ``notification_backfill``).
+    created: bool = False
+    digest: str | None = None
+    #: This call made the pin (there was none for the digest before).
+    new_pin: bool = False
+
+
 @dataclass(frozen=True)
 class _Fetched:
     ref: NotificationAttachmentRef
@@ -708,22 +723,22 @@ class NotificationAttachmentResolver:
         mime: str,
         data: bytes,
         holds: list[str],
-    ) -> tuple[NotificationAttachment, bool]:
+    ) -> Adoption:
         """Keep bytes Forge already holds elsewhere (a legacy notification image) as an
         attachment: stored under ``(session_id, file_id)`` when that is not stored yet
         (admitted under the quota), then pinned like any attachment.
 
-        Returns the attachment and whether this call stored the copy: the caller
-        releases a copy it stored (:meth:`release_adopted`) when it then fails to
-        record the row. A failure here releases that copy itself, so a refused pin
-        never leaves bytes behind that nothing references (LEX-3065 r2).
+        Returns the :class:`Adoption`: the attachment, and what this call added (the
+        copy, the pin). The caller hands it to :meth:`release_adopted` when it then
+        fails to record the row. A failure here releases what it added itself, so a
+        refused pin never leaves bytes behind that nothing references (LEX-3065 r2, r3).
 
         The digest is held (appended to ``holds``) until the caller records the row and
         calls :meth:`unhold`. Raises :class:`PresentedFileQuotaError` when the store is
         full; that refusal is not counted as a refused send or present, because Forge
         itself made the copy. Nothing is recorded then.
         """
-        created = False
+        adoption = Adoption(session_id=session_id, file_id=file_id)
         if await self._store.get(session_id, file_id) is None:
             async with self._quota.lock:
                 await self._quota.admit(self._store, session_id, file_id, len(data), report=False)
@@ -735,34 +750,71 @@ class NotificationAttachmentResolver:
                     data=data,
                     origin=ORIGIN_NOTIFICATION_BACKFILL,
                 )
-                created = stored.origin == ORIGIN_NOTIFICATION_BACKFILL
+                adoption.created = stored.origin == ORIGIN_NOTIFICATION_BACKFILL
+        held: str | None = None
         try:
             found = await self._store.get(session_id, file_id)
             if found is None:
                 raise RuntimeError(f"{file_id} vanished right after it was stored")
             digest = found[0].sha256
+            adoption.digest = digest
             async with self._guard(digest):
                 self._held[digest] += 1
                 holds.append(digest)
+                held = digest
+                adoption.new_pin = await self._store.get_pinned(digest) is None
                 record = await self._pin(session_id, file_id, batch=None, report=False)
-                return await self._attachment(index, ref, record), created
+                adoption.attachment = await self._attachment(index, ref, record)
+                return adoption
         except BaseException:
-            if created:
-                await self.release_adopted(session_id, file_id)
+            if held is not None:
+                holds.remove(held)
+                self.unhold([held])
+            await self.release_adopted(adoption)
             raise
 
-    async def release_adopted(self, session_id: UUID, file_id: str) -> None:
-        """Remove a copy :meth:`adopt` stored, whose row was then not recorded.
+    async def release_adopted(self, adoption: Adoption) -> bool:
+        """Take back what :meth:`adopt` added for a row that was then not recorded.
 
-        Only that copy (origin ``notification_backfill``, made by this pass): never a
-        file a session presented. A pin it got stays until the sweep frees unreferenced
-        pins, as for any send that failed after staging.
+        The caller drops its holds on the digest first. Only what that call added: its
+        copy (origin ``notification_backfill``, never a file a session presented) and
+        its new pin when no notification references it and no send in flight holds it.
+        A pin left behind would keep counting against the quota (on a hard-link
+        filesystem it is the copy's own inode), and the retry would store the bytes a
+        second time (LEX-3065 r3). Returns whether anything was removed.
         """
-        found = await self._store.get(session_id, file_id)
-        if found is None or found[0].origin != ORIGIN_NOTIFICATION_BACKFILL:
-            return
-        await self._store.delete(session_id, file_id)
-        logger.info("released the unrecorded backfill copy %s of session %s", file_id, session_id)
+        released = False
+        if adoption.created:
+            found = await self._store.get(adoption.session_id, adoption.file_id)
+            if found is not None and found[0].origin == ORIGIN_NOTIFICATION_BACKFILL:
+                released = await self._store.delete(adoption.session_id, adoption.file_id)
+                if released:
+                    logger.info(
+                        "released the unrecorded backfill copy %s of session %s",
+                        adoption.file_id,
+                        adoption.session_id,
+                    )
+        if adoption.new_pin and adoption.digest is not None:
+            released |= await self._release_new_pin(adoption.digest)
+        return released
+
+    async def _release_new_pin(self, digest: str) -> bool:
+        try:
+            async with self._guard(digest):
+                if await self._still_needed(digest):
+                    return False
+                unpinned = await self._store.unpin(digest)
+        except Exception:
+            logger.error(
+                "could not release the pin %s of an unrecorded backfill row; the sweep frees "
+                "it after notifications.attachments.unreferenced_grace_seconds",
+                digest,
+                exc_info=True,
+            )
+            return False
+        if unpinned:
+            self.stats.released_pins += 1
+        return unpinned
 
     # -- both -----------------------------------------------------------------
 

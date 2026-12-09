@@ -331,9 +331,11 @@ class TestStorageFull:
         assert (await env.store.feed.get(second.id)).attachments[0].state.value == "ready"
 
     async def test_a_full_store_ends_the_pass_at_the_first_refused_row(self, tmp_path):
-        """r2 (Opus L5): the rows after it are not read only to be refused too."""
+        """r2 (Opus L5): the rows after it are not read only to be refused too. r3: only
+        when the store is really full (used bytes at the quota)."""
         env = Env(tmp_path / "small", quota=8)
         session = await env.session()
+        await env.present(session, "full.txt", b"f" * 8)  # used == quota
         for n in range(5):
             env.store.clock = lambda n=n: env_now(n)
             await _legacy(env, session, image={"url": f"https://example.com/{n}.png"})
@@ -349,8 +351,39 @@ class TestStorageFull:
         backfill = _backfill(env, batch_size=2)
         assert await backfill.run_pass() == 0
         assert reads == [2]  # one page, stopped at its first row
-        assert backfill.stats.storage_full == 1
-        assert _files(env.files._root) == {}
+        assert (backfill.stats.storage_full, backfill.stats.did_not_fit) == (1, 0)
+        assert await env.files.total_bytes() == 8  # only the file that filled it
+
+    async def test_one_image_too_big_for_the_room_left_never_holds_up_the_rest(self, tmp_path):
+        """r3 item 1 (Opus M1): the store is not full, only this image does not fit in
+        the room left. It is skipped (counted, not parked) and the smaller rows after it
+        are mapped on the same pass; it is mapped once room is freed."""
+        big = PNG + b"\x00" * 4000
+        env = Env(tmp_path / "s", quota=len(big) - 1)
+        session = await env.session()
+        env.store.clock = lambda: env_now(0)
+        first = await _legacy(env, session, image={"url": "https://example.com/big.png"}, data=big)
+        rest = []
+        for n in range(1, 4):
+            env.store.clock = lambda n=n: env_now(n)
+            rest.append(await _legacy(env, session, image={"url": f"https://example.com/{n}.png"}))
+        backfill = _backfill(env, batch_size=2, max_row_failures=1)
+
+        assert await backfill.run_pass() == 3
+        for row in rest:
+            assert len((await env.store.feed.get(row.id)).attachments) == 1
+        assert (await env.store.feed.get(first.id)).attachments == []  # never "missing"
+        assert (backfill.stats.storage_full, backfill.stats.did_not_fit) == (1, 1)
+        assert backfill.health()["parked"] == []
+        assert backfill.stats.failures == 0
+
+        assert await backfill.run_pass() == 0  # still does not fit: tried, not parked
+        assert backfill.stats.did_not_fit == 2
+        assert backfill.health()["parked"] == []
+
+        env.quota.max_total_bytes = len(big) + 3 * len(PNG)  # the owner adds space
+        assert await backfill.run_pass() == 1
+        assert (await env.store.feed.get(first.id)).attachments[0].state.value == "ready"
 
 
 class TestFailedRows:
@@ -385,11 +418,88 @@ class TestFailedRows:
         async def broken(*_args):
             raise OSError("database down")
 
+        original = env.store.legacy_images.insert_attachment
         env.store.legacy_images.insert_attachment = broken  # type: ignore[method-assign]
         backfill = _backfill(env)
         assert await backfill.run_pass() == 0
         assert await env.files.get(session.id, backfill_file_id(legacy.id)) is None
         assert (backfill.stats.failures, backfill.stats.copies_released) == (1, 1)
+        # r3 item 2 (Codex P2): the pin (a hard link of that copy) is released too, so
+        # nothing keeps counting against the quota...
+        digest = hashlib.sha256(PNG).hexdigest()
+        assert await env.files.get_pinned(digest) is None
+        assert await env.files.total_bytes() == 0
+
+        # ...and the retry stores the bytes once.
+        env.store.legacy_images.insert_attachment = original  # type: ignore[method-assign]
+        assert await backfill.run_pass() == 1
+        assert await env.files.total_bytes() == len(PNG)
+        assert env.get(str(legacy.id), 0).content == PNG
+
+    async def test_a_retry_fits_a_quota_of_one_copy(self, tmp_path):
+        """r3 item 2: with a quota of exactly one copy, a failed insert then a retry
+        still fits (before r3 the left-over pin refused the retry's copy)."""
+        env = Env(tmp_path / "one", quota=len(PNG))
+        session = await env.session()
+        legacy = await _legacy(env, session, image={"url": "https://example.com/a.png"})
+        original = env.store.legacy_images.insert_attachment
+        calls = [0]
+
+        async def once(notification_id, attachment):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise OSError("database down")
+            return await original(notification_id, attachment)
+
+        env.store.legacy_images.insert_attachment = once  # type: ignore[method-assign]
+        backfill = _backfill(env)
+        assert await backfill.run_pass() == 0
+        assert await backfill.run_pass() == 1
+        assert backfill.stats.storage_full == 0
+        assert await env.files.total_bytes() == len(PNG)
+        assert len((await env.store.feed.get(legacy.id)).attachments) == 1
+
+    async def test_a_pin_another_notification_references_is_kept(self, env):
+        """r3 item 2: only a pin nothing references is released."""
+        session = await env.session()
+        kept = await _legacy(env, session, image={"url": "https://example.com/kept.png"})
+        backfill = _backfill(env)
+        assert await backfill.run_pass() == 1
+        legacy = await _legacy(env, session, image={"url": "https://example.com/same.png"})
+
+        async def broken(*_args):
+            raise OSError("database down")
+
+        env.store.legacy_images.insert_attachment = broken  # type: ignore[method-assign]
+        assert await backfill.run_pass() == 0
+        assert await env.files.get(session.id, backfill_file_id(legacy.id)) is None
+        assert await env.files.get_pinned(hashlib.sha256(PNG).hexdigest()) is not None
+        assert env.get(str(kept.id), 0).content == PNG
+
+    async def test_the_copy_released_is_the_one_adopt_stored(self, env, monkeypatch):
+        """r3 item 4 (Opus L1): the session's copy vanished between the digest check and
+        adopt, so adopt stored the bytes under the row's own file id. That copy (not
+        pf_<notification>) is released, and counted because it was."""
+        session = await env.session()
+        file_id = "pf_" + "ab" * 16  # never stored: the session copy is gone
+        legacy = await _legacy(env, session, image={"file_id": file_id})
+        digest = hashlib.sha256(PNG).hexdigest()
+
+        async def stale_digest(_session_id, _file_id):
+            return digest
+
+        monkeypatch.setattr(env.resolver, "stored_sha256", stale_digest)
+
+        async def broken(*_args):
+            raise OSError("database down")
+
+        env.store.legacy_images.insert_attachment = broken  # type: ignore[method-assign]
+        backfill = _backfill(env)
+        assert await backfill.run_pass() == 0
+        assert await env.files.get(session.id, file_id) is None
+        assert await env.files.total_bytes() == 0
+        assert backfill.stats.copies_released == 1
+        assert (await env.store.feed.get(legacy.id)).attachments == []
 
     async def test_a_session_presented_copy_is_never_released(self, env):
         session = await env.session()
@@ -403,7 +513,9 @@ class TestFailedRows:
         backfill = _backfill(env)
         assert await backfill.run_pass() == 0
         assert await env.files.get(session.id, file_id) is not None
-        assert backfill.stats.copies_released == 0
+        # r3: the pin this pass made is released (unreferenced); the user's file stays.
+        assert await env.files.get_pinned(hashlib.sha256(PNG).hexdigest()) is None
+        assert backfill.stats.copies_released == 1
 
     async def test_one_bad_row_never_holds_up_the_rows_after_it_and_is_parked(self, env):
         """r2 item 4 (Opus L2): any error of one row is logged, counted, and the pass
