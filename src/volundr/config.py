@@ -1927,6 +1927,46 @@ class NotificationThumbnailsConfig(BaseModel):
         return self
 
 
+class NotificationImageBackfillConfig(BaseModel):
+    """Legacy notification images as attachments (LEX-3065, rich notifications S9).
+
+    Every ``forge_notification_images`` row whose notification has no attachments
+    (images sent before attachments existed, and ``image: {url}`` sends, which S1
+    does not map) becomes that notification's ``attachments[0]`` (primary image):
+    its stored bytes are kept and pinned in the presented-file store like any
+    attachment, and its thumbnail is queued for the attachment renderer. A failed
+    image becomes a ``missing`` attachment with its error. The legacy table is
+    read only and kept.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description=(
+            "Map legacy notification images to attachments at start and every "
+            "interval_seconds. Needs notifications.attachments.enabled and the "
+            "presented-file store; off: old image notifications keep only `image`."
+        ),
+    )
+    interval_seconds: float = Field(
+        default=600.0,
+        gt=0,
+        description=(
+            "How often the mapping runs after the first pass at start. It picks up url "
+            "images settled since, so this is how long one may show without its "
+            "attachment."
+        ),
+    )
+    batch_size: int = Field(
+        default=20,
+        ge=1,
+        description=(
+            "Image rows read per query. Bounded by memory: each row carries its image "
+            "bytes (at most notifications.images.max_bytes). A pass reads pages until "
+            "none is left, so it never caps how many are mapped."
+        ),
+    )
+
+
 class NotificationAttachmentsConfig(BaseModel):
     """Documents attached to notifications (``attachments`` on notify / submit, LEX-3057).
 
@@ -1994,6 +2034,61 @@ class NotificationAttachmentsConfig(BaseModel):
     thumbnails: NotificationThumbnailsConfig = Field(
         default_factory=NotificationThumbnailsConfig,
         description="Thumbnails (posters) of attachments, rendered at send time (LEX-3062).",
+    )
+    image_backfill: NotificationImageBackfillConfig = Field(
+        default_factory=NotificationImageBackfillConfig,
+        description="Legacy notification images mapped to attachments (LEX-3065).",
+    )
+
+
+class NotificationStorageWatchConfig(BaseModel):
+    """The storage watch over the presented-file store (LEX-3065, design §4).
+
+    Once a day Forge measures the store against ``presented_files.max_total_bytes``.
+    At ``threshold_percent`` it sends ``owner_id`` one ``info`` notice per crossing
+    (it re-arms once usage drops below the threshold). A full store, measured or a
+    file refused with 507, sends one ``error`` notice a day at most. Nothing is ever
+    evicted or deleted: freeing space is the owner's call. The watch's state is kept
+    in Postgres (``forge_storage_watch``), so a restart sends nothing twice.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description="Watch the store (needs presented_files.enabled; off: no notices).",
+    )
+    owner_id: str = Field(
+        default="dev-user",
+        min_length=1,
+        description=(
+            "Who receives the notices: the owner whose feed they land in (dev-user is "
+            "the mini-mode owner). Set it on a multi-user Forge."
+        ),
+    )
+    tenant_id: str | None = Field(
+        default=None, description="Tenant of the notices (null: none, as in mini mode)."
+    )
+    run_hour_utc: int = Field(
+        default=7,
+        ge=0,
+        le=23,
+        description=(
+            "Hour (UTC) of the daily measurement. A Forge that was down then measures at "
+            "start instead."
+        ),
+    )
+    threshold_percent: float = Field(
+        default=80.0,
+        gt=0,
+        lt=100,
+        description="Usage (percent of the quota) that sends the info notice.",
+    )
+    retry_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        description=(
+            "When a run fails (database or store unreadable; logged at error and "
+            "counted), how long until it is tried again."
+        ),
     )
 
 
@@ -2117,6 +2212,10 @@ class NotificationsConfig(BaseModel):
     images: NotificationImagesConfig = Field(default_factory=NotificationImagesConfig)
     attachments: NotificationAttachmentsConfig = Field(
         default_factory=NotificationAttachmentsConfig
+    )
+    storage_watch: NotificationStorageWatchConfig = Field(
+        default_factory=NotificationStorageWatchConfig,
+        description="Daily watch of the presented-file store against its quota (LEX-3065).",
     )
     sinks: list[dict[str, Any]] = Field(
         default_factory=list,

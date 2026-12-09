@@ -31,6 +31,7 @@ from niuu.domain.notifications import (
     NOTIFICATION_ADMIN_ROLE,
     NOTIFICATION_IMAGE_STANDBY_VARIANT,
     NOTIFICATION_IMAGE_THUMB_VARIANT,
+    STORAGE_FULL_NOTE,
     AttachmentKind,
     AttachmentRole,
     NotificationAttachmentRef,
@@ -586,6 +587,24 @@ class NotificationAttachmentError(NotificationError):
         self.code = code
 
 
+class NotificationSentTextOnlyError(NotificationAttachmentError):
+    """The store was full, so the notification was recorded without its attachments
+    (design §10, LEX-3065).
+
+    Raised after the text-only notification is recorded: the sender gets
+    ``storage_full`` (507) and the notification it sent, and must not send it again.
+    """
+
+    def __init__(self, cause: NotificationAttachmentError, notification: Notification) -> None:
+        super().__init__(
+            f"{cause} The notification was sent without its attachments, marked "
+            f'"{STORAGE_FULL_NOTE}" (id {notification.id}); do not send it again.',
+            status=cause.status,
+            code=cause.code,
+        )
+        self.notification = notification
+
+
 class NotificationStoreUnavailableError(NotificationError):
     """The notification store could not be reached; the caller may retry safely.
 
@@ -882,6 +901,24 @@ class ProcessedNotificationImage:
     thumbnail_width: int
     thumbnail_height: int
     thumbnail: bytes
+
+
+@dataclass(frozen=True)
+class LegacyNotificationImage:
+    """A settled ``forge_notification_images`` row whose notification has no
+    attachments yet (LEX-3065 backfill). ``content`` is the stored original for a
+    ``ready`` row, ``None`` for a ``failed`` one (``error`` says why)."""
+
+    notification_id: UUID
+    session_id: UUID | None
+    source_kind: str
+    source_ref: str
+    alt: str | None
+    state: NotificationImageState
+    mime: str | None
+    error: str | None
+    content: bytes | None
+    created_at: datetime
 
 
 @dataclass(frozen=True)

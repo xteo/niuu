@@ -169,6 +169,23 @@ class TestHealthCheck:
         assert thumbnails["too_large"] == 1
         assert thumbnails["renderer"] == {"chromium": None}
 
+    def test_health_reports_the_storage_watch_and_the_image_backfill(self):
+        """LEX-3065: last run, used / quota / percent and the notices sent; backfill."""
+        from types import SimpleNamespace
+
+        from fastapi.testclient import TestClient
+
+        app = create_app()
+        app.state.storage_watch = SimpleNamespace(
+            health=lambda: {"used_bytes": 85, "quota_bytes": 100, "percent": 85.0}
+        )
+        app.state.notification_image_backfill = SimpleNamespace(
+            health=lambda: {"enabled": True, "mapped": 2}
+        )
+        body = TestClient(app).get("/health").json()
+        assert body["storage_watch"] == {"used_bytes": 85, "quota_bytes": 100, "percent": 85.0}
+        assert body["notification_image_backfill"] == {"enabled": True, "mapped": 2}
+
     def test_health_says_why_thumbnails_are_off(self):
         """LEX-3062 r1: a workspace that cannot be made turns rendering off, visibly."""
         from fastapi.testclient import TestClient

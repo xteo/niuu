@@ -3427,19 +3427,27 @@ def create_volundr_router(
         body: dict[str, Any] = Body(...),
         principal: Principal = Depends(extract_principal),
     ) -> Response:
-        """Direct submit on the owning node; 201 when new, 200 when deduplicated."""
+        """Direct submit on the owning node; 201 when new, 200 when deduplicated.
+
+        A 507 ``storage_full`` comes back whole: its detail says the notification was
+        sent text-only and names it, so the sender does not send it again (LEX-3065)."""
         instance, _ = await _find_session_owner(
             service, principal, request, session_id, embedded_app=embedded_forge_app
         )
-        remote = await _proxy_to(
+        remote = await _request_remote(
             instance,
             request,
             method="POST",
             path=f"/sessions/{session_id}/notifications",
-            body=body,
+            params=_forward_params(request, drop=_FLEET_SELECTORS),
+            json_body=body,
+            embedded_app=embedded_forge_app,
             # A submit with url attachments copies them before it answers.
             timeout=notification_attachment_timeout_seconds,
         )
+        if remote.status_code >= 400 and _answer_code(remote) == "storage_full":
+            raise HTTPException(remote.status_code, remote.json()["detail"])
+        _ensure_remote_success(remote)
         payload = _tag_notification(_remote_json(remote), instance)
         return JSONResponse(payload, status_code=remote.status_code)
 

@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from niuu.adapters.notifications.integrations import IntegrationSinkResolver
 from niuu.adapters.workload_identity.key_file import load_or_create_secret
 from niuu.domain.guild_membership import GuildInstance
+from niuu.domain.notifications import NotificationDraft
 from niuu.ports.credentials import CredentialStorePort
 from niuu.ports.integrations import IntegrationRepository
 from niuu.utils import import_class, resolve_secret_kwargs
@@ -30,8 +31,12 @@ from volundr.adapters.outbound.pillow_notification_images import (
     PillowNotificationImageProcessor,
 )
 from volundr.adapters.outbound.postgres_notifications import (
+    PostgresLegacyImageBackfillRepository,
     PostgresNotificationDeliveryRepository,
     PostgresNotificationThumbnailRepository,
+)
+from volundr.adapters.outbound.postgres_storage_watch import (
+    PostgresStorageWatchStateRepository,
 )
 from volundr.config import (
     NotificationImagesConfig,
@@ -43,6 +48,7 @@ from volundr.domain.notification_ports import (
     AttachmentThumbnailRenderer,
     NotificationImageRepository,
     NotificationRepository,
+    NotificationThumbnailScheduler,
 )
 from volundr.domain.notifications import ThumbnailOutcome, ThumbnailRendererUnavailableError
 from volundr.domain.ports import DeviceTokenRepository, EventBroadcaster, NotificationChannel
@@ -56,6 +62,7 @@ from volundr.domain.services.notification_dispatcher import (
     NotificationDispatcher,
     NotificationRenderer,
 )
+from volundr.domain.services.notification_image_backfill import NotificationImageBackfill
 from volundr.domain.services.notification_images import (
     ImageWorkerSettings,
     NotificationImageWorker,
@@ -65,9 +72,14 @@ from volundr.domain.services.notification_thumbnails import (
     PinnedPath,
     ThumbnailWorkerSettings,
 )
+from volundr.domain.services.notifications import NotificationService
+from volundr.domain.services.storage_watch import StorageWatch
 from volundr.domain.standby_links import StandbyImageLinks
 
 logger = logging.getLogger(__name__)
+
+#: Who the storage watch's notices are from, as the feed and the phone show it.
+STORAGE_WATCH_SENDER = "Forge"
 
 
 def create_push_channel(settings: Settings) -> NotificationChannel:
@@ -401,3 +413,70 @@ def create_notification_thumbnail_worker(
         guild_instance=guild_instance,
     )
     return NotificationThumbnails(repository, worker)
+
+
+def create_storage_watch(
+    settings: Settings,
+    pool: Any,
+    *,
+    store: PresentedFileStore | None,
+    quota: PresentedFileQuota | None,
+    notifications: NotificationService | None,
+) -> StorageWatch | None:
+    """The daily watch of the presented-file store (``notifications.storage_watch``,
+    LEX-3065). ``None`` when it is off, or there is no store to watch
+    (``presented_files.enabled=false``) or no notification feed to tell the owner in."""
+    config = settings.notifications.storage_watch
+    if not config.enabled:
+        logger.info("Storage watch disabled (notifications.storage_watch.enabled=false)")
+        return None
+    if store is None or quota is None or notifications is None:
+        return None
+
+    async def send(draft: NotificationDraft, dedupe_key: str) -> bool:
+        return await notifications.record_system_notice(
+            owner_id=config.owner_id,
+            tenant_id=config.tenant_id,
+            draft=draft,
+            dedupe_key=dedupe_key,
+            sender_name=STORAGE_WATCH_SENDER,
+            metadata={"system": "storage_watch"},
+        )
+
+    return StorageWatch(
+        store,
+        quota,
+        PostgresStorageWatchStateRepository(pool),
+        send,
+        run_hour_utc=config.run_hour_utc,
+        threshold_percent=config.threshold_percent,
+        retry_seconds=config.retry_seconds,
+    )
+
+
+def create_image_backfill(
+    settings: Settings,
+    pool: Any,
+    *,
+    notifications: NotificationService | None,
+    thumbnail_scheduler: NotificationThumbnailScheduler | None,
+) -> NotificationImageBackfill | None:
+    """The legacy image → attachment mapping
+    (``notifications.attachments.image_backfill``, LEX-3065). ``None`` when it is off
+    or attachments are not kept here (off, or no presented-file store)."""
+    config = settings.notifications.attachments.image_backfill
+    if not config.enabled:
+        logger.info(
+            "Legacy image backfill disabled (notifications.attachments.image_backfill.enabled)"
+        )
+        return None
+    resolver = notifications.attachment_resolver if notifications is not None else None
+    if resolver is None:
+        return None
+    return NotificationImageBackfill(
+        PostgresLegacyImageBackfillRepository(pool),
+        resolver,
+        thumbnail_scheduler=thumbnail_scheduler,
+        batch_size=config.batch_size,
+        interval_seconds=config.interval_seconds,
+    )

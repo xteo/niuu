@@ -902,7 +902,9 @@ class TestRefusals:
         assert "notifications.attachments.fetch_timeout_seconds" in detail["message"]
         assert _copies(env, session) == set() and _pins(env) == set()
 
-    async def test_a_full_store_is_507_storage_full_and_nothing_is_half_written(self, tmp_path):
+    async def test_a_full_store_is_507_storage_full_and_sends_the_text_only(self, tmp_path):
+        """Design §10 (LEX-3065): nothing is half-written, the sender gets storage_full,
+        and the notification still goes out text-only, saying so."""
         env = Env(tmp_path / "small", quota=len(PDF) + 10)
         session = await env.session()
         file_id = await env.present(session, "a.md", b"# a")
@@ -911,6 +913,7 @@ class TestRefusals:
         used = await env.files.total_bytes()
         response = env.submit(
             session,
+            body="Q3 numbers",
             attachments=[
                 {"file_id": file_id},
                 {"url": "https://example.com/a.pdf"},
@@ -920,9 +923,14 @@ class TestRefusals:
         assert response.status_code == 507
         detail = response.json()["detail"]
         assert detail["code"] == "storage_full"
+        assert detail["sent_text_only"] is True
         assert "presented_files.max_total_bytes" in detail["message"]
+        assert "do not send it again" in detail["message"]
         assert await env.files.total_bytes() == used  # neither url copy was kept
-        assert env.feed() == {}
+        [item] = env.feed().values()
+        assert str(item["id"]) == detail["notification_id"]
+        assert item["attachments"] == []
+        assert item["body"] == "Q3 numbers\n\nAttachment not stored (storage full)"
         assert env.resolver.stats.storage_full == 1
 
     async def test_invalid_fields_are_422_naming_the_field(self, env):

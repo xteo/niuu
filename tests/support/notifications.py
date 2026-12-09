@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 from niuu.domain.notifications import AttachmentKind, NotificationImageRef
 from volundr.domain.notification_ports import (
+    LegacyImageBackfillRepository,
     NotificationDeliveryRepository,
     NotificationImageRepository,
     NotificationImageScheduler,
@@ -27,7 +28,9 @@ from volundr.domain.notifications import (
     AttachmentThumbContent,
     ClaimedDelivery,
     DeliveryStatus,
+    LegacyNotificationImage,
     Notification,
+    NotificationAttachment,
     NotificationCandidate,
     NotificationDelivery,
     NotificationImage,
@@ -142,6 +145,7 @@ class InMemoryNotificationStore:
         self.image_scheduler = RecordingImageScheduler()
         self.thumbs = InMemoryNotificationThumbnailRepository(self)
         self.thumbnail_scheduler = RecordingThumbnailScheduler()
+        self.legacy_images = InMemoryLegacyImageBackfillRepository(self)
 
     def image_of(self, notification_id: UUID) -> NotificationImage | None:
         row = self.image_rows.get(notification_id)
@@ -826,3 +830,75 @@ class InMemoryQuestionRepository(QuestionRepository):
 
     async def head_seq(self, scope):
         return max((e.seq for e in self.events if scope.allows(e.owner_id, e.tenant_id)), default=0)
+
+
+class InMemoryLegacyImageBackfillRepository(LegacyImageBackfillRepository):
+    """``forge_notification_images`` read for the backfill (LEX-3065), with the
+    Postgres semantics: settled rows of notifications without attachments, keyset
+    paged oldest first; the insert skips an index already recorded."""
+
+    def __init__(self, store: InMemoryNotificationStore) -> None:
+        self.store = store
+        self.inserts = 0
+
+    def _by_id(self, notification_id: UUID) -> tuple[str, Notification] | None:
+        for key, notification in self.store.notifications.items():
+            if notification.id == notification_id:
+                return key, notification
+        return None
+
+    async def list_unmapped(
+        self, *, after: tuple[datetime, UUID] | None, limit: int
+    ) -> list[LegacyNotificationImage]:
+        rows = []
+        for row in sorted(
+            self.store.image_rows.values(), key=lambda r: (r.created_at, r.notification_id)
+        ):
+            if row.state is NotificationImageState.PENDING:
+                continue
+            if after is not None and (row.created_at, row.notification_id) <= after:
+                continue
+            found = self._by_id(row.notification_id)
+            if found is None or found[1].attachments:
+                continue
+            stored = row.stored
+            rows.append(
+                LegacyNotificationImage(
+                    notification_id=row.notification_id,
+                    session_id=row.session_id,
+                    source_kind=row.ref.source_kind.value,
+                    source_ref=row.ref.source_ref,
+                    alt=row.ref.alt,
+                    state=row.state,
+                    mime=stored.mime if stored else None,
+                    error=row.error,
+                    content=stored.content if stored else None,
+                    created_at=row.created_at,
+                )
+            )
+        return rows[:limit]
+
+    async def insert_attachment(
+        self, notification_id: UUID, attachment: NotificationAttachment
+    ) -> bool:
+        found = self._by_id(notification_id)
+        if found is None:
+            raise LookupError(f"no notification {notification_id}")
+        key, notification = found
+        if any(a.index == attachment.index for a in notification.attachments):
+            return False
+        self.inserts += 1
+        self.store.notifications[key] = notification.model_copy(
+            update={"attachments": [*notification.attachments, attachment]}
+        )
+        self.store.thumb_rows[(notification_id, attachment.index)] = InMemoryThumbRow(
+            notification_id=notification_id,
+            index=attachment.index,
+            kind=attachment.kind,
+            mime=attachment.mime,
+            name=attachment.name,
+            sha256=attachment.sha256,
+            created_at=self.store.clock(),
+            state=attachment.thumb_state,
+        )
+        return True

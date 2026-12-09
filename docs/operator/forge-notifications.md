@@ -277,8 +277,14 @@ under `volundr.domain.services.notification_images`.
 An agent attaches the document it made (a digest in Markdown, a PDF, an HTML page, an
 image) with `notify`'s `attachments`, up to 6 per notification, each a `file_id` from
 `present-file` or an https `url`. Forge checks them when the notification is sent: an
-unknown file, a file over 50 MiB, more than 100 MiB in all, a URL it cannot copy, or a
-full presented-file store fails the send with a clear error, and nothing is kept.
+unknown file, a file over 50 MiB, more than 100 MiB in all, or a URL it cannot copy
+fails the send with a clear error, and nothing is kept. A full presented-file store is
+the exception (design §10, LEX-3065): nothing is kept either, but the notification is
+still sent, text-only, its body ending "Attachment not stored (storage full)". The
+submit API answers 507 `storage_full` with `detail.sent_text_only: true` and
+`detail.notification_id`; the MCP `notify` (and `forge-notify`, `present-file --notify`)
+succeeds with `attachments_error_code: "storage_full"` and a warning. Do not send it
+again. The storage watch tells the owner (below).
 
 Forge keeps attached files in the durable presented-file store, pinned so they outlive
 the session (deleting the session does not delete them), forever. The app opens one
@@ -324,9 +330,74 @@ presented_files:
 | `attachment_url_refused` (422) | The URL could not be copied (reason in the message). |
 | `attachment_rate_limited` (429) | The session added more than `session_staging_bytes_per_hour` of new bytes in the last hour. |
 | `attachments_unavailable` (503) | `presented_files.enabled` is false on this Forge. |
-| `storage_full` (507) | `presented_files.max_total_bytes` reached: raise it or free space. Nothing is evicted. |
+| `storage_full` (507) | `presented_files.max_total_bytes` reached: raise it or free space. Nothing is evicted. A submit is still recorded text-only (`detail.sent_text_only`, `detail.notification_id`). |
 
 Field rules and the wire shape: `docs/forge/session-notifications-contract.md` §14.
+
+### Storage watch (LEX-3065)
+
+Attached documents are kept forever, so the presented-file store only grows. Once a
+day, at `run_hour_utc`, Forge measures it against `presented_files.max_total_bytes`
+and tells the owner (`owner_id`) in the feed, from "Forge" (a `system` notice with no
+session):
+
+- At `threshold_percent` (80 %), one `info` notice, "Notification storage is 80 % full",
+  with used and quota in the body. Once per crossing: it is sent again only after usage
+  has dropped below the threshold and crossed it again.
+- Full, measured at the daily run or met when Forge refuses a file with 507 (a present,
+  an attachment, a pin), one `error` notice, "Notification storage is full", at most
+  once a UTC day until space is added.
+- Nothing is ever evicted or deleted. Freeing space (deleting sessions with presented
+  files) or raising the quota is the owner's call.
+
+The watch's state (armed or not, the crossings, the day of the last full notice, the
+last measurement) is in `forge_storage_watch` (migration `000101_forge_storage_watch`),
+and each notice's dedupe key comes from it, so a restart never sends one twice. A Forge
+that was down at the hour measures at start instead. A run that fails is logged at
+error, counted (`run_failures`) and tried again after `retry_seconds`. `GET /health`
+shows `storage_watch`: `last_run_at`, `used_bytes`, `quota_bytes`, `percent`, `armed`,
+`info_notices`, `error_notices`, `last_full_day`, `runs`, `run_failures`,
+`refusals_seen`, `full_notice_failures`.
+
+```yaml
+notifications:
+  storage_watch:
+    enabled: true
+    owner_id: dev-user      # whose feed the notices land in (the mini-mode owner)
+    tenant_id: null
+    run_hour_utc: 7
+    threshold_percent: 80
+    retry_seconds: 300
+```
+
+### Legacy images as attachments (LEX-3065)
+
+A notification sent with `image` before attachments existed, or with `image: {url}`
+(which S1 does not map; its bytes are copied after the send), has no attachment. A
+background job gives each one `attachments[0]` (role `primary`, kind from the bytes),
+so it reads and opens like a new image notification: the stored original from
+`forge_notification_images` is kept in the presented-file store and pinned (the
+session's own presented copy is used when it holds the same bytes), and its thumbnail
+is queued for the attachment renderer. A failed image becomes a `missing` attachment
+carrying the image's error. `forge_notification_images` is only read: old clients keep
+their `image` object.
+
+It is a job, not a migration, because the bytes must land in the store on disk. It is
+idempotent (a notification with an attachment is never touched again) and runs at start
+and every `interval_seconds`, which also picks up url images settled since. A full store
+skips the image (logged at error, counted in `storage_full`, tried again next pass);
+it is never recorded missing for lack of space. `GET /health` shows
+`notification_image_backfill`: `passes`, `mapped`, `missing`, `storage_full`, `failures`,
+`pass_failures`, `last_pass_at`.
+
+```yaml
+notifications:
+  attachments:
+    image_backfill:
+      enabled: true
+      interval_seconds: 600
+      batch_size: 20        # rows read per query (each carries its image bytes)
+```
 
 ### From the shell: `present-file --notify` and `forge-notify` (LEX-3058)
 
@@ -1301,6 +1372,12 @@ rows); the bytes, type and poster size go in the `thumb`, `thumb_mime`, `poster_
 additive: rows recorded before it read as `none`. Upstream `dev` numbers different
 migrations 000100 and up; reconcile through `migrations/lineage-aliases.json` when this
 lineage is rebased.
+
+Migration `000101_forge_storage_watch` adds `forge_storage_watch`, one row per watched
+store (`presented_files`): whether the info notice is armed, the crossings and notices
+sent, the UTC day of the last full notice and the last measurement. Down drops it. The
+legacy image backfill needs no migration; it writes `forge_notification_attachments`
+rows and never changes `forge_notification_images`.
 
 Migration `000094_forge_notification_speak` adds `speak_text` and `speak_priority` to
 `forge_notifications` (both null, or both set with a check on length, priority and

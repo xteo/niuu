@@ -133,7 +133,10 @@ it yet, so a notification the user's push rules match still alerts as usual. Exa
 14:00 digest replaces the 08:00 one). Example: `correlation_id: "digest-2026-12-08-pm", \
 supersedes: "digest-2026-12-08-am"`.
 Files you attach are kept for as long as the notification exists, even after this \
-session is deleted."""
+session is deleted. When Forge's storage is full, the notification is still sent, \
+text-only and marked "Attachment not stored (storage full)", and the call answers \
+`attachments_error_code: "storage_full"`: do not send it again; the user is told \
+about the full storage separately."""
 
 
 # The shell commands a Forge session has next to the MCP tool (LEX-3058). Only the

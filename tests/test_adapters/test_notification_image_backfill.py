@@ -1,0 +1,373 @@
+"""Legacy notification images become attachments (LEX-3065, rich notifications S9).
+
+Real pieces: the durable presented-file store on disk, the quota, the attachment
+resolver, the notification service and its REST router (the feed and the attachment
+route). Fakes: the notification repositories, in memory, with the Postgres semantics
+(``tests.support.notifications``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import timedelta
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+
+from niuu.domain.notifications import NotificationDraft
+from tests.support.notifications import RecordingThumbnailScheduler
+from tests.test_adapters.test_rest_notification_attachments import Env
+from volundr.domain.models import Session
+from volundr.domain.notifications import (
+    Notification,
+    NotificationImageState,
+    ProcessedNotificationImage,
+)
+from volundr.domain.services.notification_image_backfill import (
+    NO_SESSION,
+    NotificationImageBackfill,
+    backfill_file_id,
+)
+
+PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 64
+JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\x01" * 80
+
+
+def _backfill(env: Env, *, batch_size: int = 20, thumbs=None) -> NotificationImageBackfill:
+    return NotificationImageBackfill(
+        env.store.legacy_images,
+        env.resolver,
+        thumbnail_scheduler=thumbs,
+        batch_size=batch_size,
+        interval_seconds=600,
+    )
+
+
+async def _legacy(
+    env: Env,
+    session: Session,
+    *,
+    image: dict,
+    data: bytes | None = PNG,
+    mime: str = "image/png",
+    error: str | None = None,
+    no_session: bool = False,
+) -> Notification:
+    """A notification recorded before attachments: an image row, no attachment."""
+    draft = NotificationDraft(kind="milestone", title="Latency chart", image=image)
+    candidate = env.service.burst_candidate(
+        session, dedupe_key=f"legacy:{uuid4()}", draft=draft, metadata={}
+    )
+    if no_session:
+        candidate = candidate.model_copy(update={"session_id": None})
+    [notification] = await env.store.feed.project([candidate])
+    _settle(env, notification, data=data, mime=mime, error=error)
+    return notification
+
+
+def _settle(
+    env: Env, notification: Notification, *, data: bytes | None, mime: str, error: str | None
+) -> None:
+    row = env.store.image_rows[notification.id]
+    if data is None:
+        row.state, row.error = NotificationImageState.FAILED, error or "HTTP 404"
+        return
+    row.state = NotificationImageState.READY
+    row.stored = ProcessedNotificationImage(
+        mime=mime,
+        width=2,
+        height=2,
+        content=data,
+        thumbnail_mime=mime,
+        thumbnail_width=1,
+        thumbnail_height=1,
+        thumbnail=b"thumb",
+    )
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> Env:
+    return Env(tmp_path / "presented")
+
+
+class TestMapping:
+    async def test_a_ready_file_image_becomes_its_primary_image_attachment(self, env):
+        session = await env.session()
+        file_id = await env.present(session, "chart.png", PNG)
+        legacy = await _legacy(env, session, image={"file_id": file_id, "alt": "p99 latency"})
+
+        assert await _backfill(env).run_pass() == 1
+
+        item = env.feed()[str(legacy.id)]
+        [attachment] = item["attachments"]
+        assert attachment["index"] == 0
+        assert attachment["role"] == "primary"
+        assert attachment["kind"] == "image"
+        assert attachment["name"] == "chart.png"  # the session's own presented copy
+        assert attachment["mime"] == "image/png"
+        assert attachment["size"] == len(PNG)
+        assert attachment["alt"] == "p99 latency"
+        assert attachment["state"] == "ready"
+        assert item["image"] is not None  # the legacy object stays for old readers
+        stored = await env.store.feed.get(legacy.id)
+        assert stored.attachments[0].file_id == file_id
+        assert stored.attachments[0].sha256 == hashlib.sha256(PNG).hexdigest()
+        assert stored.attachments[0].source_session_id == session.id
+        response = env.get(str(legacy.id), 0)
+        assert response.status_code == 200
+        assert response.content == PNG
+
+    async def test_a_url_image_is_kept_under_its_own_id_and_named_from_the_url(self, env):
+        session = await env.session()
+        legacy = await _legacy(
+            env,
+            session,
+            image={"url": "https://example.com/charts/p99%20latency.jpg"},
+            data=JPEG,
+            mime="image/jpeg",
+        )
+        await _backfill(env).run_pass()
+        stored = await env.store.feed.get(legacy.id)
+        [attachment] = stored.attachments
+        assert attachment.file_id == backfill_file_id(legacy.id)
+        assert attachment.name == "p99 latency.jpg"
+        assert attachment.mime == "image/jpeg"
+        assert env.get(str(legacy.id), 0).content == JPEG
+
+    async def test_the_bytes_outlive_the_session(self, env):
+        """The presented copy is gone (the session was deleted): the stored original
+        is kept and pinned, so it still opens after the session's copies go."""
+        session = await env.session()
+        file_id = await env.present(session, "chart.png", PNG)
+        await env.files.delete_session(session.id)
+        legacy = await _legacy(env, session, image={"file_id": file_id})
+
+        await _backfill(env).run_pass()
+        stored = await env.store.feed.get(legacy.id)
+        assert stored.attachments[0].file_id == backfill_file_id(legacy.id)
+        assert stored.attachments[0].name == "image.png"
+        await env.delete_session(session)
+        assert env.get(str(legacy.id), 0).content == PNG
+
+    async def test_a_presented_copy_with_other_bytes_is_not_attached(self, env):
+        session = await env.session()
+        file_id = await env.present(session, "chart.png", PNG + b"changed")
+        legacy = await _legacy(env, session, image={"file_id": file_id})
+        await _backfill(env).run_pass()
+        stored = await env.store.feed.get(legacy.id)
+        assert stored.attachments[0].file_id == backfill_file_id(legacy.id)
+        assert env.get(str(legacy.id), 0).content == PNG
+
+    async def test_a_notification_without_a_session(self, env):
+        session = await env.session()
+        legacy = await _legacy(
+            env, session, image={"url": "https://example.com/a.png"}, no_session=True
+        )
+        await _backfill(env).run_pass()
+        stored = await env.store.feed.get(legacy.id)
+        assert stored.attachments[0].source_session_id == NO_SESSION
+        assert env.get(str(legacy.id), 0).content == PNG
+
+    async def test_a_failed_image_becomes_a_missing_attachment_never_a_crash(self, env):
+        session = await env.session()
+        legacy = await _legacy(
+            env,
+            session,
+            image={"url": "https://example.com/gone.png"},
+            data=None,
+            error="example.com answered HTTP 404",
+        )
+        backfill = _backfill(env)
+        assert await backfill.run_pass() == 1
+        item = env.feed()[str(legacy.id)]
+        [attachment] = item["attachments"]
+        assert (attachment["state"], attachment["role"], attachment["kind"]) == (
+            "missing",
+            "primary",
+            "image",
+        )
+        assert attachment["thumb_url"] is None
+        stored = await env.store.feed.get(legacy.id)
+        assert "HTTP 404" in stored.attachments[0].error
+        assert env.get(str(legacy.id), 0).status_code == 404
+        assert backfill.stats.missing == 1
+
+    async def test_pending_images_and_notifications_with_attachments_are_left_alone(self, env):
+        session = await env.session()
+        file_id = await env.present(session, "chart.png", PNG)
+        sent = env.submit(session, image={"file_id": file_id})  # S1 maps it already
+        assert sent.status_code == 201
+        pending = await _legacy(env, session, image={"url": "https://example.com/p.png"})
+        env.store.image_rows[pending.id].state = NotificationImageState.PENDING
+        _settle(
+            env,
+            (await env.store.feed.get(UUID(sent.json()["id"]))),
+            data=PNG,
+            mime="image/png",
+            error=None,
+        )
+
+        assert await _backfill(env).run_pass() == 0
+        assert env.store.legacy_images.inserts == 0
+        assert (await env.store.feed.get(pending.id)).attachments == []
+
+
+class TestFeedShape:
+    async def test_a_backfilled_image_reads_like_a_new_image_notify(self, env):
+        session = await env.session()
+        file_id = await env.present(session, "chart.png", PNG)
+        new = env.submit(session, image={"file_id": file_id, "alt": "p99"}).json()
+        _settle(
+            env, await env.store.feed.get(UUID(new["id"])), data=PNG, mime="image/png", error=None
+        )
+        legacy = await _legacy(env, session, image={"file_id": file_id, "alt": "p99"})
+
+        await _backfill(env).run_pass()
+        feed = env.feed()
+        fresh, old = feed[new["id"]], feed[str(legacy.id)]
+
+        def shape(item: dict) -> tuple:
+            attachments = [
+                {k: v for k, v in a.items() if k != "content_url"} for a in item["attachments"]
+            ]
+            image = {k: v for k, v in item["image"].items() if not k.endswith("url")}
+            return attachments, image
+
+        assert shape(old) == shape(fresh)
+        assert old["attachments"][0]["content_url"] == fresh["attachments"][0][
+            "content_url"
+        ].replace(new["id"], str(legacy.id))
+
+
+class TestThumbnails:
+    async def test_ready_images_queue_a_thumbnail_and_wake_the_renderer(self, env):
+        session = await env.session()
+        legacy = await _legacy(env, session, image={"url": "https://example.com/a.png"})
+        gone = await _legacy(env, session, image={"url": "https://example.com/b.png"}, data=None)
+        thumbs = RecordingThumbnailScheduler()
+
+        await _backfill(env, thumbs=thumbs).run_pass()
+        assert env.store.thumb_rows[(legacy.id, 0)].state.value == "pending"
+        assert env.store.thumb_rows[(gone.id, 0)].state.value == "none"
+        assert thumbs.wakes == 1
+
+    async def test_without_the_renderer_none_is_queued(self, env):
+        session = await env.session()
+        legacy = await _legacy(env, session, image={"url": "https://example.com/a.png"})
+        await _backfill(env).run_pass()
+        assert env.store.thumb_rows[(legacy.id, 0)].state.value == "none"
+
+
+class TestIdempotence:
+    async def test_running_twice_records_the_same_rows_and_stores_nothing_more(self, env):
+        session = await env.session()
+        file_id = await env.present(session, "chart.png", PNG)
+        a = await _legacy(env, session, image={"file_id": file_id})
+        b = await _legacy(env, session, image={"url": "https://example.com/b.png"}, data=JPEG)
+        c = await _legacy(env, session, image={"url": "https://example.com/c.png"}, data=None)
+        backfill = _backfill(env)
+
+        assert await backfill.run_pass() == 3
+        rows = {n.id: (await env.store.feed.get(n.id)).attachments for n in (a, b, c)}
+        files = _files(env.files._root)
+        assert await backfill.run_pass() == 0
+        assert await _backfill(env).run_pass() == 0  # a restart: a new job, same answer
+        assert {n.id: (await env.store.feed.get(n.id)).attachments for n in (a, b, c)} == rows
+        assert _files(env.files._root) == files
+        assert env.store.legacy_images.inserts == 3
+
+    async def test_pages_through_every_row(self, env):
+        session = await env.session()
+        legacy = []
+        for n in range(5):
+            env.store.clock = lambda n=n: env_now(n)
+            legacy.append(
+                await _legacy(env, session, image={"url": f"https://example.com/{n}.png"})
+            )
+        assert await _backfill(env, batch_size=2).run_pass() == 5
+        for notification in legacy:
+            assert len((await env.store.feed.get(notification.id)).attachments) == 1
+
+
+def env_now(n: int):
+    from datetime import UTC, datetime
+
+    return datetime(2026, 12, 1, tzinfo=UTC) + timedelta(minutes=n)
+
+
+class TestStorageFull:
+    async def test_a_full_store_skips_the_row_and_the_next_pass_maps_it(self, tmp_path):
+        env = Env(tmp_path / "small", quota=len(PNG) + 8)
+        session = await env.session()
+        first = await _legacy(env, session, image={"url": "https://example.com/a.png"})
+        second = await _legacy(env, session, image={"url": "https://example.com/b.png"}, data=JPEG)
+        backfill = _backfill(env, batch_size=1)
+
+        assert await backfill.run_pass() == 1
+        assert backfill.stats.storage_full == 1
+        assert len((await env.store.feed.get(first.id)).attachments) == 1
+        assert (await env.store.feed.get(second.id)).attachments == []  # never "missing"
+        assert env.quota.refusals == 1
+
+        env.quota.max_total_bytes = len(PNG) + len(JPEG)  # the owner adds space
+        assert await backfill.run_pass() == 1
+        assert (await env.store.feed.get(second.id)).attachments[0].state.value == "ready"
+
+
+class TestRunLoop:
+    async def test_a_failed_pass_is_counted_and_the_next_one_runs(self, env):
+        backfill = _backfill(env)
+
+        async def broken(**_kwargs):
+            raise OSError("database down")
+
+        original = env.store.legacy_images.list_unmapped
+        env.store.legacy_images.list_unmapped = broken  # type: ignore[method-assign]
+        assert await backfill.run_once() is None
+        assert backfill.stats.pass_failures == 1
+        env.store.legacy_images.list_unmapped = original  # type: ignore[method-assign]
+        assert await backfill.run_once() == 0
+        assert backfill.health()["passes"] == 1
+
+    async def test_start_runs_a_pass_and_stop_ends_it(self, env):
+        session = await env.session()
+        legacy = await _legacy(env, session, image={"url": "https://example.com/a.png"})
+        backfill = _backfill(env)
+        await backfill.start()
+        await backfill.start()  # idempotent
+        for _ in range(100):
+            if backfill.stats.passes:
+                break
+            import asyncio
+
+            await asyncio.sleep(0.01)
+        await backfill.stop()
+        await backfill.stop()
+        assert len((await env.store.feed.get(legacy.id)).attachments) == 1
+
+    def test_settings_are_checked(self, env):
+        with pytest.raises(ValueError, match="batch_size"):
+            NotificationImageBackfill(
+                env.store.legacy_images,
+                env.resolver,
+                thumbnail_scheduler=None,
+                batch_size=0,
+                interval_seconds=1,
+            )
+        with pytest.raises(ValueError, match="interval_seconds"):
+            NotificationImageBackfill(
+                env.store.legacy_images,
+                env.resolver,
+                thumbnail_scheduler=None,
+                batch_size=1,
+                interval_seconds=0,
+            )

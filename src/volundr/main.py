@@ -215,12 +215,14 @@ from volundr.integration_definitions import load_integration_definition_configs
 from volundr.notification_composition import (
     NotificationDelivery,
     NotificationThumbnails,
+    create_image_backfill,
     create_notification_attachment_resolver,
     create_notification_delivery,
     create_notification_image_worker,
     create_notification_thumbnail_worker,
     create_push_channel,
     create_standby_image_links,
+    create_storage_watch,
 )
 from volundr.push_composition import create_push_gateway
 
@@ -1217,6 +1219,22 @@ def create_app(
                     interval_seconds=settings.notifications.attachments.sweep_interval_seconds,
                 )
             app.state.notification_attachment_sweeper = attachment_sweeper
+            # LEX-3065: the daily storage watch, and legacy images as attachments.
+            storage_watch = create_storage_watch(
+                settings,
+                pool,
+                store=presented_file_store,
+                quota=presented_file_quota,
+                notifications=notification_service,
+            )
+            app.state.storage_watch = storage_watch
+            image_backfill = create_image_backfill(
+                settings,
+                pool,
+                notifications=notification_service,
+                thumbnail_scheduler=notification_thumbnail_worker,
+            )
+            app.state.notification_image_backfill = image_backfill
             notification_delivery = _create_notification_delivery(
                 settings,
                 pool,
@@ -2129,6 +2147,10 @@ def create_app(
                 await notification_thumbnails.settle_left_pending()
             if attachment_sweeper is not None:
                 await attachment_sweeper.start()
+            if storage_watch is not None:
+                await storage_watch.start()
+            if image_backfill is not None:
+                await image_backfill.start()
             artifact_hold: ArtifactHold | None = None
             if artifact_service is not None:
                 artifact_hold = ArtifactHold(
@@ -2182,6 +2204,10 @@ def create_app(
                     await notification_thumbnail_worker.stop()
                 if attachment_sweeper is not None:
                     await attachment_sweeper.stop()
+                if storage_watch is not None:
+                    await storage_watch.stop()
+                if image_backfill is not None:
+                    await image_backfill.stop()
                 if artifact_hold is not None:
                     await artifact_hold.stop()
                 if push_gateway is not None:
@@ -2264,6 +2290,13 @@ def create_app(
             # rendered / failed / timed_out / none / too_large … and the tools found,
             # or {"enabled": false, "reason": …} when rendering is off.
             health["notification_thumbnails"] = thumbnails.health()
+        watch = getattr(app.state, "storage_watch", None)
+        if watch is not None:
+            # Last run, used / quota / percent, notices sent (LEX-3065).
+            health["storage_watch"] = watch.health()
+        backfill = getattr(app.state, "notification_image_backfill", None)
+        if backfill is not None:
+            health["notification_image_backfill"] = backfill.health()
         return health
 
     return app

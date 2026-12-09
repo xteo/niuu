@@ -453,3 +453,36 @@ def test_thumb_proxy_follows_instance_id_to_a_remote_node():
         ).status_code
         == 404
     )
+
+
+@respx.mock
+def test_a_text_only_submit_keeps_its_storage_full_detail_and_other_refusals_flatten():
+    """LEX-3065: the node sent the notification text-only (store full); the sender must
+    see storage_full and the id it was sent under, so it does not send it again."""
+    respx.get("http://remote/api/v1/forge/sessions/s9").mock(
+        return_value=httpx.Response(200, json={"id": "s9"})
+    )
+    detail = {
+        "code": "storage_full",
+        "message": "storage_full: … sent without its attachments",
+        "notification_id": "n1",
+        "sent_text_only": True,
+    }
+    submitted = respx.post("http://remote/api/v1/forge/sessions/s9/notifications").mock(
+        side_effect=[
+            httpx.Response(507, json={"detail": detail}),
+            httpx.Response(
+                413, json={"detail": {"code": "attachment_too_large", "message": "big"}}
+            ),
+        ]
+    )
+    client = _client([LOCAL, REMOTE], embedded_forge_app=_embedded())
+    body = {"kind": "info", "title": "x", "idempotency_key": "k"}
+    url = "/api/v1/forge/sessions/s9/notifications"
+    full = client.post(url, json=body, headers=_headers())
+    assert full.status_code == 507
+    assert full.json()["detail"] == detail
+    other = client.post(url, json=body, headers=_headers())
+    assert other.status_code == 413
+    assert isinstance(other.json()["detail"], str)  # as before: flattened
+    assert submitted.call_count == 2

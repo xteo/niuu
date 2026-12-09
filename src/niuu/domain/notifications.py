@@ -47,6 +47,11 @@ from pydantic import (
 # part of the wire contract shared by Skuld, Forge and clients, not tunables.
 MAX_TITLE_CHARS = 200
 MAX_BODY_CHARS = 4000
+#: What a notification says when its attachments were not stored because the
+#: presented-file store is full (design §10); it is sent text-only (LEX-3065).
+STORAGE_FULL_NOTE = "Attachment not stored (storage full)"
+#: The refusal code of a full presented-file store (HTTP 507, ``detail.code``).
+STORAGE_FULL_CODE = "storage_full"
 MAX_LINKS = 10
 MAX_LINK_LABEL_CHARS = 200
 MAX_LINK_URL_CHARS = 2048
@@ -840,6 +845,21 @@ class NotificationDraft(BaseModel):
                 "delivery": None,
                 "stream": None,
                 "supersedes": None,
+            }
+        )
+
+    def text_only_storage_full(self) -> NotificationDraft:
+        """This draft sent without its attachments because the store is full (design
+        §10): the body says so, so the reader knows a document was meant to come."""
+        body = self.body.rstrip()
+        room = MAX_BODY_CHARS - len(STORAGE_FULL_NOTE) - (2 if body else 0)
+        if len(body) > room:
+            # Marked, never silent: the note is what the reader must see.
+            body = body[: max(room - 1, 0)].rstrip() + "…"
+        return self.model_copy(
+            update={
+                "attachments": None,
+                "body": f"{body}\n\n{STORAGE_FULL_NOTE}" if body else STORAGE_FULL_NOTE,
             }
         )
 

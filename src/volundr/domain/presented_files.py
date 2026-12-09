@@ -16,6 +16,7 @@ import asyncio
 import ipaddress
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -79,6 +80,23 @@ class PresentedFileQuota:
         self.max_total_bytes = max_total_bytes
         self.refusals = 0
         self.lock = asyncio.Lock()
+        self._refusal_listeners: list[Callable[[PresentedFileQuotaError], None]] = []
+
+    def on_refusal(self, listener: Callable[[PresentedFileQuotaError], None]) -> None:
+        """Call ``listener`` with every refusal (the storage watch, LEX-3065).
+
+        Called synchronously, with :attr:`lock` possibly held: a listener must only
+        schedule its work, never await or take the lock.
+        """
+        self._refusal_listeners.append(listener)
+
+    def refuse(self, *, size: int, used: int) -> PresentedFileQuotaError:
+        """Count a refusal, tell the listeners, and return the error to raise."""
+        self.refusals += 1
+        error = PresentedFileQuotaError(size=size, used=used, limit=self.max_total_bytes)
+        for listener in self._refusal_listeners:
+            listener(error)
+        return error
 
     async def admit(
         self, store: PresentedFileStore, session_id: UUID, file_id: str, size: int
@@ -93,8 +111,7 @@ class PresentedFileQuota:
         used = await store.total_bytes()
         if used + size <= self.max_total_bytes:
             return
-        self.refusals += 1
-        raise PresentedFileQuotaError(size=size, used=used, limit=self.max_total_bytes)
+        raise self.refuse(size=size, used=used)
 
     async def usage(self, store: PresentedFileStore) -> dict[str, int]:
         return {
@@ -126,6 +143,9 @@ class PresentedFile:
 
 #: ``PresentedFile.origin`` of the copy Forge keeps of a url attachment.
 ORIGIN_NOTIFICATION_URL = "notification_url"
+#: ``PresentedFile.origin`` of the copy Forge keeps of a legacy notification image it
+#: mapped to an attachment (LEX-3065). Never swept: a notification references it.
+ORIGIN_NOTIFICATION_BACKFILL = "notification_backfill"
 
 
 class PresentedFileStore(ABC):

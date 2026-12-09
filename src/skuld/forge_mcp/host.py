@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any
 from niuu.build_identity import build_identity
 from niuu.domain.artifact_reports import ArtifactReport, build_report_turn
 from niuu.domain.notifications import (
+    STORAGE_FULL_CODE,
+    STORAGE_FULL_NOTE,
     NotificationAttachmentRef,
     NotificationDraft,
     build_notification_turn,
@@ -383,6 +385,8 @@ class BrokerForgeMcpHost(ForgeMcpHost):
         }
         if warning:
             result["attachments_warning"] = warning
+            if warning.startswith(f"{STORAGE_FULL_CODE}:"):
+                result["attachments_error_code"] = STORAGE_FULL_CODE
         if keyed:
             self._keyed_sends[turn_id] = _KeyedSend(
                 result=dict(result), receipt=receipt, stored=bool(stored)
@@ -421,6 +425,18 @@ class BrokerForgeMcpHost(ForgeMcpHost):
                 "smaller files or fewer url attachments",
                 status=504,
             ) from None
+        except ForgeApiError as exc:
+            if exc.code != STORAGE_FULL_CODE:
+                raise
+            # Design §10 (LEX-3065): a full store sends the notification text-only,
+            # saying so; the caller still learns storage_full from the warning.
+            return (
+                draft.text_only_storage_full(),
+                [],
+                f"{STORAGE_FULL_CODE}: the attachments were not stored ({exc.detail}). "
+                f'The notification was sent without them, marked "{STORAGE_FULL_NOTE}"; '
+                "do not send it again",
+            )
         if not staged.get("enabled"):
             return draft.model_copy(update={"attachments": None}), [], ATTACHMENTS_OFF_WARNING
         items = staged.get("attachments")
@@ -530,7 +546,9 @@ class BrokerForgeMcpHost(ForgeMcpHost):
                 timeout=timeout,
             )
         except PresentedFileQuotaRefusedError as exc:
-            raise ForgeApiError(f"storage_full: {exc}", status=507, code="storage_full") from exc
+            raise ForgeApiError(
+                f"{STORAGE_FULL_CODE}: {exc}", status=507, code=STORAGE_FULL_CODE
+            ) from exc
         if receipt is None:
             raise ForgeApiError(
                 f"could not hand presented file {file_id} to Forge yet; send the "

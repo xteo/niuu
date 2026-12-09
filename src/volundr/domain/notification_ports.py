@@ -15,7 +15,9 @@ from volundr.domain.notifications import (
     AttachmentThumbContent,
     ClaimedDelivery,
     FetchedImage,
+    LegacyNotificationImage,
     Notification,
+    NotificationAttachment,
     NotificationCandidate,
     NotificationDelivery,
     NotificationImageContent,
@@ -317,6 +319,24 @@ class NotificationImageRepository(ABC):
         self, notification_id: UUID, variant: NotificationImageVariant
     ) -> NotificationImageContent | None:
         """Return stored bytes for a ``ready`` image, else ``None``."""
+
+
+class LegacyImageBackfillRepository(ABC):
+    """The legacy image rows still to map to attachments (LEX-3065)."""
+
+    @abstractmethod
+    async def list_unmapped(
+        self, *, after: tuple[datetime, UUID] | None, limit: int
+    ) -> list[LegacyNotificationImage]:
+        """Up to ``limit`` settled image rows whose notification has no attachments,
+        oldest first, after the keyset ``after`` (``(created_at, notification_id)``)."""
+
+    @abstractmethod
+    async def insert_attachment(
+        self, notification_id: UUID, attachment: NotificationAttachment
+    ) -> bool:
+        """Record ``attachment`` unless the notification already has one at its index;
+        returns whether it was recorded now."""
 
 
 class NotificationImageFetcher(ABC):

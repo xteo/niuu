@@ -77,6 +77,7 @@ from volundr.domain.notifications import (
     NotificationRule,
     NotificationRuleSpec,
     NotificationScope,
+    NotificationSentTextOnlyError,
     NotificationSinkInfo,
     NotificationThumbState,
     NotificationValidationError,
@@ -98,6 +99,7 @@ from volundr.domain.questions import (
     QuestionState,
 )
 from volundr.domain.services.notification_attachments import (
+    CODE_STORAGE_FULL,
     CODE_UNAVAILABLE,
     NotificationAttachmentResolver,
     StagedAttachments,
@@ -631,8 +633,17 @@ class NotificationService(NotificationRecorder):
         if existing is not None:
             return existing, False
         staged: StagedAttachments | None = None
+        not_stored: NotificationAttachmentError | None = None
         if self._attachments_enabled and draft.attachments:
-            staged = await self.stage_attachments(session, draft.attachments)
+            try:
+                staged = await self.stage_attachments(session, draft.attachments)
+            except NotificationAttachmentError as exc:
+                if exc.code != CODE_STORAGE_FULL:
+                    raise
+                # Design §10: a full store sends the notification text-only, saying
+                # so, and the sender still gets storage_full (LEX-3065).
+                not_stored = exc
+                draft = draft.text_only_storage_full()
         candidate = self._candidate(
             context,
             attachments=self._attachments_enabled,
@@ -659,11 +670,46 @@ class NotificationService(NotificationRecorder):
             else:
                 await self._release(staged)  # a concurrent submit recorded it first
         if created:
+            if not_stored is not None:
+                raise NotificationSentTextOnlyError(not_stored, created[0])
             return created[0], True
         existing = await self._repository.get(candidate.id)
         if existing is None:
             raise RuntimeError(f"Deduplicated notification {candidate.id} is not readable")
         return existing, False
+
+    async def record_system_notice(
+        self,
+        *,
+        owner_id: str,
+        tenant_id: str | None,
+        draft: NotificationDraft,
+        dedupe_key: str,
+        sender_name: str,
+        metadata: dict | None = None,
+    ) -> bool:
+        """Record a ``system`` notice for ``owner_id`` that belongs to no session (the
+        storage watch, LEX-3065). ``dedupe_key`` makes it idempotent; returns whether
+        it was recorded now (``False``: already recorded under that key)."""
+        context = _SessionContext(
+            session_id=None,
+            session_name=sender_name,
+            owner_id=owner_id,
+            tenant_id=tenant_id,
+            project_id=None,
+            engine=None,
+            model=None,
+        )
+        candidate = self._candidate(
+            context,
+            attachments=self._attachments_enabled,
+            dedupe_key=dedupe_key,
+            draft=draft,
+            source=NotificationSource.SYSTEM,
+            session_seq=None,
+            metadata=dict(metadata or {}),
+        )
+        return bool(await self._record([candidate]))
 
     @property
     def attachments_enabled(self) -> bool:

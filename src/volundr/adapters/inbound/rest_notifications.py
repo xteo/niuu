@@ -79,6 +79,7 @@ from volundr.domain.notifications import (
     NotificationRule,
     NotificationRuleMatch,
     NotificationRuleSpec,
+    NotificationSentTextOnlyError,
     NotificationValidationError,
 )
 from volundr.domain.services.notifications import (
@@ -468,7 +469,12 @@ def _etag_matches(if_none_match: str | None, etag: str) -> bool:
 
 
 def _attachment_http_error(exc: NotificationAttachmentError) -> HTTPException:
-    return HTTPException(exc.status, {"code": exc.code, "message": str(exc)})
+    detail: dict[str, Any] = {"code": exc.code, "message": str(exc)}
+    if isinstance(exc, NotificationSentTextOnlyError):
+        # Sent anyway, text-only (design §10): the sender must not send it again.
+        detail["notification_id"] = str(exc.notification.id)
+        detail["sent_text_only"] = True
+    return HTTPException(exc.status, detail)
 
 
 class NotificationRuleResponse(BaseModel):
@@ -968,7 +974,13 @@ def create_notifications_router(
             422: {"description": "Invalid fields, or a url attachment Forge could not copy"},
             429: {"description": "attachment_rate_limited: the session's hourly budget"},
             503: {"description": "Attachments sent to a Forge with no presented-file store"},
-            507: {"description": "storage_full: the presented-file store is full"},
+            507: {
+                "description": (
+                    "storage_full: the presented-file store is full. The notification "
+                    "was still sent, text-only and marked 'Attachment not stored (storage "
+                    "full)': detail.sent_text_only and detail.notification_id say so"
+                )
+            },
         },
         tags=["Sessions"],
         dependencies=[Depends(require_scope(FORGE_NOTIFY_SCOPE))],
@@ -983,8 +995,10 @@ def create_notifications_router(
         recorded for this idempotency key (200). Feed-only: ``session_seq`` is null.
 
         ``attachments`` are checked, copied and pinned before anything is recorded: a
-        refused attachment fails the whole submit (404/413/422/503/507, ``detail.code``
-        names the reason) and nothing is kept.
+        refused attachment fails the whole submit (404/413/422/503, ``detail.code``
+        names the reason) and nothing is kept. A full store (507 ``storage_full``) is
+        the exception: the notification is sent without its attachments, saying so,
+        and the 507 carries its id (design §10).
 
         ``source`` is ``agent`` when the session submits for itself with its own
         session credential, ``operator`` otherwise."""

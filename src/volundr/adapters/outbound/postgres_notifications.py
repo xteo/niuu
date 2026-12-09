@@ -25,6 +25,7 @@ from niuu.domain.notifications import (
 )
 from volundr.adapters.outbound._jsonb import dumps_jsonb, scrub_text
 from volundr.domain.notification_ports import (
+    LegacyImageBackfillRepository,
     NotificationDeliveryRepository,
     NotificationImageRepository,
     NotificationRepository,
@@ -35,6 +36,7 @@ from volundr.domain.notifications import (
     AttachmentThumbContent,
     ClaimedDelivery,
     DeliveryStatus,
+    LegacyNotificationImage,
     Notification,
     NotificationAttachment,
     NotificationAttachmentState,
@@ -1174,3 +1176,56 @@ class PostgresNotificationThumbnailRepository(NotificationThumbnailRepository):
         return AttachmentThumbContent(
             mime=row["thumb_mime"], sha256=row["thumb_sha256"], content=bytes(row["thumb"])
         )
+
+
+# Legacy images to map to attachments (LEX-3065): settled rows whose notification has
+# no attachment yet, keyset-paged oldest first. Read only: the legacy table is kept.
+SELECT_UNMAPPED_IMAGES_SQL = """SELECT i.notification_id, n.session_id, i.source_kind,
+    i.source_ref, i.alt, i.state, i.mime, i.error, i.content, i.created_at
+FROM forge_notification_images i
+JOIN forge_notifications n ON n.id = i.notification_id
+WHERE i.state IN ('ready', 'failed')
+  AND ($1::timestamptz IS NULL OR (i.created_at, i.notification_id) > ($1, $2::uuid))
+  AND NOT EXISTS (
+      SELECT 1 FROM forge_notification_attachments a WHERE a.notification_id = i.notification_id
+  )
+ORDER BY i.created_at, i.notification_id
+LIMIT $3"""
+
+
+class PostgresLegacyImageBackfillRepository(LegacyImageBackfillRepository):
+    """Reads ``forge_notification_images`` and records attachments (LEX-3065)."""
+
+    def __init__(self, pool: asyncpg.Pool, **_extra: object) -> None:
+        self._pool = pool
+
+    async def list_unmapped(
+        self, *, after: tuple[datetime, UUID] | None, limit: int
+    ) -> list[LegacyNotificationImage]:
+        created_at, notification_id = after if after is not None else (None, None)
+        rows = await self._pool.fetch(
+            SELECT_UNMAPPED_IMAGES_SQL, created_at, notification_id, limit
+        )
+        return [
+            LegacyNotificationImage(
+                notification_id=row["notification_id"],
+                session_id=row["session_id"],
+                source_kind=row["source_kind"],
+                source_ref=row["source_ref"],
+                alt=row["alt"],
+                state=NotificationImageState(row["state"]),
+                mime=row["mime"],
+                error=row["error"],
+                content=bytes(row["content"]) if row["content"] is not None else None,
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+    async def insert_attachment(
+        self, notification_id: UUID, attachment: NotificationAttachment
+    ) -> bool:
+        result = await self._pool.execute(
+            INSERT_ATTACHMENT_SQL, *_attachment_args(notification_id, attachment)
+        )
+        return result.rsplit(" ", 1)[-1] == "1"

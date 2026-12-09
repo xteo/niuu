@@ -122,19 +122,56 @@ class TestNotifyWithAttachments:
     async def test_a_refusal_fails_the_call_and_writes_no_turn(self, flushing, forge) -> None:
         _stage(flushing, MD_ID, b"# digest", name="digest.md", durable=True)
         forge.routes[("POST", STAGE)] = lambda r: httpx.Response(
-            507,
+            413,
             json={
                 "detail": {
-                    "code": "storage_full",
-                    "message": "raise presented_files.max_total_bytes",
+                    "code": "attachment_too_large",
+                    "message": "one attachment may be at most 52428800 bytes",
                 }
             },
         )
         result = await _call(flushing, "notify", {**NOTIFY, "attachments": [{"file_id": MD_ID}]})
         assert result["isError"] is True
         text = result["content"][0]["text"]
-        assert "507" in text and "storage_full: raise presented_files.max_total_bytes" in text
+        assert "413" in text and "at most 52428800 bytes" in text
         assert _turns(forge) == []
+
+    @pytest.mark.parametrize("where", ["stage", "upload"])
+    async def test_a_full_store_sends_the_notification_text_only(
+        self, flushing, forge, where
+    ) -> None:
+        """Design §10 (LEX-3065): Forge's store is full (its staging check, or the
+        durable upload before it, answers 507). The notification still goes out,
+        without attachments and saying so; the caller learns storage_full."""
+        _stage(flushing, MD_ID, b"# digest", name="digest.md", durable=where == "stage")
+        full = httpx.Response(
+            507,
+            json={
+                "detail": {
+                    "code": "storage_full" if where == "stage" else "presented_files_quota",
+                    "message": "raise presented_files.max_total_bytes",
+                }
+            },
+        )
+        if where == "stage":
+            forge.routes[("POST", STAGE)] = lambda r: full
+        else:
+            forge.routes[("PUT", f"{PRESENTED}/{MD_ID}")] = lambda r: full
+        result = await _call(
+            flushing,
+            "notify",
+            {**NOTIFY, "body": "Digest ready", "attachments": [{"file_id": MD_ID}]},
+        )
+        assert result["isError"] is False, result
+        payload = result["structuredContent"]
+        assert payload["attachments"] == []
+        assert payload["attachments_error_code"] == "storage_full"
+        assert payload["attachments_warning"].startswith("storage_full:")
+        assert "do not send it again" in payload["attachments_warning"]
+        [entry] = _turns(forge)
+        draft = draft_from_log_payload(entry["payload"])[1]
+        assert draft.attachments is None
+        assert draft.body == "Digest ready\n\nAttachment not stored (storage full)"
 
     async def test_an_unknown_file_is_refused_before_forge_is_asked(self, flushing, forge) -> None:
         result = await _call(flushing, "notify", {**NOTIFY, "attachments": [{"file_id": MD_ID}]})
@@ -148,14 +185,6 @@ class TestNotifyWithAttachments:
         [
             ("refused.json", None, "refused to keep"),
             (None, httpx.Response(503, json={"detail": "busy"}), "send the notification again"),
-            (
-                None,
-                httpx.Response(
-                    507,
-                    json={"detail": {"code": "presented_files_quota", "message": "quota full"}},
-                ),
-                "storage_full",
-            ),
             ("no-record", None, "present the file again"),
         ],
     )

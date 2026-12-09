@@ -63,6 +63,7 @@ from volundr.domain.notifications import (
     NotificationImageTooLargeError,
 )
 from volundr.domain.presented_files import (
+    ORIGIN_NOTIFICATION_BACKFILL,
     ORIGIN_NOTIFICATION_URL,
     PinCopyRequiredError,
     PresentedFile,
@@ -313,10 +314,7 @@ class NotificationAttachmentResolver:
             async with self._quota.lock:
                 used = await self._store.total_bytes()
                 if used + needed.size > self._quota.max_total_bytes:
-                    self._quota.refusals += 1
-                    raise PresentedFileQuotaError(
-                        size=needed.size, used=used, limit=self._quota.max_total_bytes
-                    ) from needed
+                    raise self._quota.refuse(size=needed.size, used=used) from needed
                 return await self._store.pin(session_id, file_id, allow_copy=True)
 
     # -- holds, release, budget, sweep -----------------------------------------
@@ -564,10 +562,7 @@ class NotificationAttachmentResolver:
             async with self._quota.lock:
                 used = await self._store.total_bytes()
                 if used + size > self._quota.max_total_bytes:
-                    self._quota.refusals += 1
-                    raise PresentedFileQuotaError(
-                        size=size, used=used, limit=self._quota.max_total_bytes
-                    )
+                    raise self._quota.refuse(size=size, used=used)
                 for index, item in fetched.items():
                     stored[index] = await self._store.put(
                         session_id,
@@ -687,6 +682,54 @@ class NotificationAttachmentResolver:
             error=reason,
         )
 
+    # -- legacy images (LEX-3065) ------------------------------------------------
+
+    async def stored_sha256(self, session_id: UUID, file_id: str) -> str | None:
+        """The digest of the stored ``(session_id, file_id)``, or ``None`` when absent."""
+        found = await self._store.get(session_id, file_id)
+        return found[0].sha256 if found is not None else None
+
+    async def adopt(
+        self,
+        session_id: UUID,
+        file_id: str,
+        ref: NotificationAttachmentRef,
+        *,
+        index: int,
+        name: str,
+        mime: str,
+        data: bytes,
+        holds: list[str],
+    ) -> NotificationAttachment:
+        """Keep bytes Forge already holds elsewhere (a legacy notification image) as an
+        attachment: stored under ``(session_id, file_id)`` when that is not stored yet
+        (admitted under the quota), then pinned like any attachment.
+
+        The digest is held (appended to ``holds``) until the caller records the row and
+        calls :meth:`unhold`. Raises :class:`PresentedFileQuotaError` (counted) when the
+        store is full; nothing is recorded then.
+        """
+        if await self._store.get(session_id, file_id) is None:
+            async with self._quota.lock:
+                await self._quota.admit(self._store, session_id, file_id, len(data))
+                await self._store.put(
+                    session_id,
+                    file_id,
+                    name=name,
+                    mime=mime,
+                    data=data,
+                    origin=ORIGIN_NOTIFICATION_BACKFILL,
+                )
+        found = await self._store.get(session_id, file_id)
+        if found is None:
+            raise RuntimeError(f"{file_id} vanished right after it was stored")
+        digest = found[0].sha256
+        async with self._guard(digest):
+            self._held[digest] += 1
+            holds.append(digest)
+            record = await self._pin(session_id, file_id, batch=None)
+            return await self._attachment(index, ref, record)
+
     # -- both -----------------------------------------------------------------
 
     async def _attachment(
@@ -718,6 +761,11 @@ def _sniff_bytes(path: Path) -> bytes:
         if not head.startswith(_ZIP_MAGIC):
             return head
         return head + handle.read()
+
+
+def attachment_url_name(url: str) -> str:
+    """A display name from a URL's last path segment (what a url attachment is named)."""
+    return _url_name(url)
 
 
 def _url_name(url: str) -> str:

@@ -250,6 +250,9 @@ class TestToolList:
         assert 'says only "New document' not in guidance
         assert "push alerts do not hide anything yet" in guidance
         assert "push alerts do not act on" in guidance
+        # LEX-3065: a full store sends the notification text-only; say what comes back.
+        assert "Attachment not stored (storage full)" in guidance
+        assert 'attachments_error_code: "storage_full"' in guidance
 
     def test_schema_properties_match_argument_models(self) -> None:
         from niuu.forge_mcp.tools import TOOL_SPECS
