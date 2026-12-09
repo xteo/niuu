@@ -156,6 +156,8 @@ async def test_an_uncertain_generic_card_is_replaced_by_the_menu_on_screen(tmp_p
         assert await s.transport.sweep_native_controls() == [old]
         [receipt] = s.resolved()
         assert receipt["request_id"] == old and receipt["dismiss_reason"] == DISMISS_MENU_NOT_SHOWN
+        # The next check opens the menu on screen its own card (after the hook guard).
+        await s.transport.sweep_native_controls()
         [(new, pending)] = s.transport._pending_tty_prompts.items()
         assert new != old and pending["generic"] is True
         assert pending["questions"][0]["question"] == SIZE

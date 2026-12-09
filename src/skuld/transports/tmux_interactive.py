@@ -3437,7 +3437,7 @@ class TmuxInteractiveTransport(CLITransport):
             if outcome == _RECOVERY_REPLACED:
                 raise ValueError(
                     "Claude's terminal now shows a different menu; this card was closed and "
-                    "the menu on screen has its own card. No keys were sent"
+                    "the menu on screen gets its own card. No keys were sent"
                 )
             if outcome != _RECOVERY_LIVE:
                 raise ControlRecoveryError(
@@ -3756,19 +3756,22 @@ class TmuxInteractiveTransport(CLITransport):
     ) -> str:
         """The screen decides an uncertain card built from the screen: its own menu
         reopens it, the empty composer hands it to the absent checks, and another menu
-        that two captures agree on replaces it (the stale card closes, the menu on
-        screen gets its own card), so answers and messages are not refused for good."""
+        that two captures agree on replaces it (the stale card closes, and the next
+        check opens the menu on screen its own card), so answers and messages are not
+        refused for good."""
         text = await self._capture_pane_text(self._target_pane(pane_id))
         menu = self._generic_menu(text)
-        if menu is not None and menu["signature"] == pending.get("menu_signature"):
+        if menu is not None and self._same_menu(menu["signature"], pending.get("menu_signature")):
             return await self._reopen_uncertain(request_id, pending, _RECOVERY_LIVE)
         if self._native_menu_state(text) == MENU_GONE:
             return await self._reopen_uncertain(request_id, pending, _RECOVERY_GONE)
         if menu is None:
             return _RECOVERY_UNKNOWN
         await asyncio.sleep(self._menu_poll_step_s)
+        if self._pending_tty_prompts.get(request_id) is not pending:
+            return _RECOVERY_UNKNOWN  # A hook closed the card meanwhile (LEX-3081 r2).
         again = self._generic_menu(await self._capture_pane_text(self._target_pane(pane_id)))
-        if again is None or again["signature"] != menu["signature"]:
+        if again is None or not self._same_menu(again["signature"], menu["signature"]):
             return _RECOVERY_UNKNOWN
         self._native_control_counts[f"uncertain.{_RECOVERY_REPLACED}"] += 1
         await self._dismiss_tty_prompt(
@@ -3777,7 +3780,9 @@ class TmuxInteractiveTransport(CLITransport):
             trigger=trigger,
             detail="its answer was uncertain and a different menu replaced it",
         )
-        await self._open_generic_card(again, trigger=f"recovery:{trigger}")
+        # The menu on screen gets its card from the next check, which waits for a hook
+        # card that may still be opening; two captures have already agreed on it.
+        self._untracked_menu = again["signature"]
         return _RECOVERY_REPLACED
 
     async def _reopen_uncertain(
@@ -4226,7 +4231,12 @@ class TmuxInteractiveTransport(CLITransport):
 
     async def _capture_question_screen(self, *, pane_id: str | None = None) -> str:
         capture = await self._run_tmux("capture-pane", "-t", self._target_pane(pane_id), "-p")
-        lines = _ANSI_RE.sub("", capture.stdout).splitlines()
+        return self._question_screen_of(capture.stdout)
+
+    @staticmethod
+    def _question_screen_of(text: str) -> str:
+        """A captured pane cut to its question menu: from the last tab line down."""
+        lines = _ANSI_RE.sub("", text).splitlines()
         starts = [i for i, line in enumerate(lines) if "☐" in line or "☒" in line]
         return "\n".join(lines[starts[-1] :]) if starts else ""
 
@@ -5269,9 +5279,12 @@ class TmuxInteractiveTransport(CLITransport):
         if cls._native_menu_state(text) != MENU_LIVE:
             return None
         lines = cls._normalize_terminal_rows(text)
-        if not cls._real_menu_shape(lines, cls._menu_rows("\n".join(lines))):
+        all_rows = cls._menu_rows("\n".join(lines))
+        if not cls._real_menu_shape(lines, all_rows):
             return None
-        permission = cls._permission_menu_shape(cls._menu_rows("\n".join(lines)))
+        # A question page's own markers win over option labels that read like a
+        # permission menu's (a Yes/No question keeps its custom row out of the options).
+        permission = cls._permission_menu_shape(all_rows) and not cls._question_page_shape(lines)
         starts = [i for i, line in enumerate(lines) if "☐" in line or "☒" in line]
         if starts and not permission:
             lines = lines[starts[-1] :]
@@ -5299,10 +5312,12 @@ class TmuxInteractiveTransport(CLITransport):
         labels = [label for digit, label in options if digit != custom]
         if not labels or len(set(labels)) != len(labels):
             return None
-        question = (
+        shown = (
             "\n".join(" ".join(line.split()) for line in above)
-            or "Claude is waiting on a menu in the terminal"
+            if permission
+            else " ".join(" ".join(above).split())
         )
+        question = shown or "Claude is waiting on a menu in the terminal"
         return {
             "question": {
                 "question": question,
@@ -5310,8 +5325,53 @@ class TmuxInteractiveTransport(CLITransport):
                 "multiSelect": multi,
                 "options": [{"label": label, "description": ""} for label in labels],
             },
-            "signature": [question, *labels],
+            # The text as wrapped on screen; `_same_menu` lets its line breaks move.
+            "signature": ["\n".join(above) or question, *labels],
         }
+
+    @classmethod
+    def _question_page_shape(cls, lines: list[str]) -> bool:
+        """A question page's own markers: its key-help footer or its tab bar."""
+        return bool(lines) and (
+            bool(_QUESTION_MENU_FOOTER_RE.match(lines[-1]))
+            or any(_QUESTION_TAB_BAR_RE.match(line) for line in lines)
+        )
+
+    @classmethod
+    def _same_menu(cls, first: list[str] | None, second: list[str] | None) -> bool:
+        """Whether two screen-built menu signatures stand for the same menu.
+
+        A pane resize re-wraps the dialog (LEX-3081 r2), so a line break in one may
+        stand for a space or for nothing in the other. A space within a line that the
+        other has no space at all for is a different text ("rm -r a" is not "rm -ra").
+        """
+        if not first or not second or first[1:] != second[1:]:
+            return False
+        first_chars, first_gaps = cls._wrap_gaps(first[0])
+        second_chars, second_gaps = cls._wrap_gaps(second[0])
+        return first_chars == second_chars and all(
+            {one, other} != {"space", "none"} for one, other in zip(first_gaps, second_gaps)
+        )
+
+    @staticmethod
+    def _wrap_gaps(text: str) -> tuple[str, list[str]]:
+        """The text's visible characters and what lies between each pair: a
+        ``space``, a line ``break`` (a wrap: a space or nothing), or ``none``."""
+        chars: list[str] = []
+        gaps: list[str] = []
+        gap: str | None = None
+        for index, line in enumerate(text.split("\n")):
+            if index and chars and gap is None:
+                gap = "break"
+            for char in line.strip():
+                if char.isspace():
+                    gap = "space"
+                    continue
+                if chars:
+                    gaps.append(gap or "none")
+                chars.append(char)
+                gap = None
+        return "".join(chars), gaps
 
     @staticmethod
     def _question_block_lines(lines: list[str]) -> list[str]:
@@ -5324,7 +5384,7 @@ class TmuxInteractiveTransport(CLITransport):
                     break
                 continue
             above.insert(0, stripped)
-        return [" ".join(above)] if above else []
+        return above
 
     @staticmethod
     def _permission_dialog_lines(lines: list[str]) -> list[str]:
@@ -5361,7 +5421,7 @@ class TmuxInteractiveTransport(CLITransport):
     @classmethod
     def _generic_menu_matches(cls, pending: dict[str, Any], text: str) -> bool:
         menu = cls._generic_menu(text)
-        return menu is not None and menu["signature"] == pending.get("menu_signature")
+        return menu is not None and cls._same_menu(menu["signature"], pending.get("menu_signature"))
 
     async def _open_generic_card(self, menu: dict[str, Any], *, trigger: str) -> str:
         request_id = self._next_tty_request_id()
@@ -5394,7 +5454,7 @@ class TmuxInteractiveTransport(CLITransport):
         if menu is None:
             self._untracked_menu = None
             return
-        if self._untracked_menu != menu["signature"]:
+        if not self._same_menu(self._untracked_menu, menu["signature"]):
             # A menu draws a beat before its hook card: wait one check for the hook.
             self._untracked_menu = menu["signature"]
             return
@@ -5451,7 +5511,7 @@ class TmuxInteractiveTransport(CLITransport):
     ) -> None:
         text = await self._capture_pane_text(self._target_pane(pane_id))
         menu = self._generic_menu(text)
-        if menu is None or menu["signature"] != pending["menu_signature"]:
+        if menu is None or not self._same_menu(menu["signature"], pending["menu_signature"]):
             raise ValueError("The terminal no longer shows this menu; no keys were sent")
         if self._pending_tty_prompts.get(request_id) is not pending:
             raise ValueError("This card was closed while its answer started; no keys were sent")
@@ -5519,7 +5579,9 @@ class TmuxInteractiveTransport(CLITransport):
         if cls._native_menu_state(text) == MENU_GONE:
             return True
         menu = cls._generic_menu(text)
-        return menu is not None and menu["signature"] != pending.get("menu_signature")
+        return menu is not None and not cls._same_menu(
+            menu["signature"], pending.get("menu_signature")
+        )
 
     async def _escape_question_menu(
         self, request_id: str, pending: dict[str, Any], dismissed_by: str
@@ -5562,14 +5624,14 @@ class TmuxInteractiveTransport(CLITransport):
                 if proof:
                     if await self._settle_closing_question(request_id, pending, trigger="operator"):
                         return pending.get("dismissed_fields")
-                elif not await self._dismissed_menu_live(pending):
+                elif await self._dismissed_menu_frame(pending) == MENU_GONE:
                     return await self._dismiss_tty_prompt(
                         request_id, DISMISS_BY_OPERATOR, trigger="operator", detail=detail
                     )
                 if time.monotonic() >= deadline:
                     break
                 await asyncio.sleep(self._menu_poll_step_s)
-            if await self._dismissed_menu_live(pending):
+            if await self._dismissed_menu_frame(pending) == MENU_LIVE:
                 for key in ("closing_for_message", "closing_monotonic"):
                     pending.pop(key, None)
                 for key in ("closing_reason", "closing_detail"):
@@ -5595,26 +5657,46 @@ class TmuxInteractiveTransport(CLITransport):
         running turn (LEX-3081 review). Their key shows on screen, or in Claude's record,
         within the render window, so the menu must be seen unchanged for that long, and
         a card with native proof must have no recorded result, before Esc is pressed.
+
+        Only readable evidence means they answered first: Claude's record, the empty
+        composer or another menu. An unreadable capture proves nothing and the hold
+        goes on; if the window ends on one, nothing is pressed and the dismissal is
+        refused with the card still open (LEX-3081 r2).
         """
         deadline = time.monotonic() + max(self._menu_render_wait_s, 0.0)
         while True:
             if proof and await self._native_question_result(pending) is not None:
                 self._native_control_counts["operator_dismiss.answered_first"] += 1
                 return False
-            if not await self._dismissed_menu_live(pending):
+            frame = await self._dismissed_menu_frame(pending)
+            if frame == MENU_GONE:
                 self._native_control_counts["operator_dismiss.answered_first"] += 1
                 return False
             if time.monotonic() >= deadline:
-                return True
+                if frame == MENU_LIVE:
+                    return True
+                self._native_control_counts["operator_dismiss.unreadable"] += 1
+                raise NativeControlDismissError(
+                    "Claude's screen could not be read before Esc, so no key was pressed and "
+                    "the card stays open. Dismiss it again"
+                )
             await asyncio.sleep(self._menu_poll_step_s)
 
-    async def _dismissed_menu_live(self, pending: dict[str, Any]) -> bool:
+    async def _dismissed_menu_frame(self, pending: dict[str, Any]) -> str:
+        """What one capture shows of a dismissed card's menu: ``live`` (still up),
+        ``gone`` (readable proof it left: the empty composer or another menu) or
+        ``unknown`` (an unreadable or partial screen, which proves nothing)."""
+        text = await self._capture_pane_text(self._target_pane())
         if pending.get("generic"):
-            return self._generic_menu_matches(
-                pending, await self._capture_pane_text(self._target_pane())
-            )
-        screen = await self._capture_question_screen()
-        return self._question_menu_page(screen, pending.get("questions")) is not None
+            if self._generic_menu_matches(pending, text):
+                return MENU_LIVE
+            return MENU_GONE if self._generic_menu_left(pending, text) else MENU_UNKNOWN
+        page = self._question_menu_page(self._question_screen_of(text), pending.get("questions"))
+        if page is not None:
+            return MENU_LIVE
+        if self._native_menu_state(text) == MENU_GONE or self._generic_menu(text) is not None:
+            return MENU_GONE
+        return MENU_UNKNOWN
 
     async def _close_questions_for_message_locked(self) -> None:
         """Close the live question so a message can be typed. Callers hold the input lock.

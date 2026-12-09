@@ -278,7 +278,8 @@ Claude Code's own question menu never traps a person, and the bridge does not ei
   by going back to the first page with ←; the empty composer hands the card to the absent
   checks, and keeps the answer Skuld drove, so Claude's record arriving later settles the card
   as that answer. A card built from the screen whose menu was replaced by another menu (two
-  captures agree) closes as `menu_not_shown` and the menu on screen gets its own card. A
+  captures agree) closes as `menu_not_shown`, and the next check gives the menu on screen its
+  own card (after the same wait for a hook card as any untracked menu). A
   receipt that could not be sent is sent again. Only an unreadable screen keeps the card
   unanswerable, and Dismiss still closes it. Counters: `uncertain.settled`,
   `uncertain.settled_late`, `uncertain.live`, `uncertain.gone`, `uncertain.replaced`,
@@ -291,10 +292,16 @@ Claude Code's own question menu never traps a person, and the bridge does not ei
   between the composer's two rules) is never a menu, even when it reads `❯ 1. …`.
   - A permission menu's question is its whole dialog (the tool, the command or target, and
     "Do you want to proceed?"), so the card shows what it approves; a different command is a
-    different menu, so an answer meant for the old one is refused with no key.
+    different menu, so an answer meant for the old one is refused with no key. A pane resize
+    that only re-wraps the dialog is the same menu: a line break may stand for a space or for
+    nothing, but a space moved or dropped within a line is another command.
+  - A question page (its footer or tab bar) is a question even when its options read like a
+    permission menu's (Yes / No).
   - A question page's question is the text above its rows, and its rows are the options. Its
     custom-answer row (the last row above the rule, whether it shows "Type something" or text
-    typed in it) is left out, and checkboxes make it multi-select.
+    typed in it) is left out, and checkboxes make it multi-select. Answering a multi-select
+    card clears text typed into that row in the terminal, which the card never showed: the
+    card's answer is the whole answer.
 
   A message that meets such a menu opens the card at once and is refused naming it; the sweep
   opens one when two checks in a row see the same menu (a hook card may be a beat behind its
@@ -309,7 +316,12 @@ Claude Code's own question menu never traps a person, and the bridge does not ei
   screen unchanged, and a card with Claude's record behind it must have no recorded result,
   for the whole render window (`SKULD__TMUX_MENU_RENDER_WAIT_SECONDS`). A question answered in
   the terminal a moment earlier closes with no key, so no Esc lands in Claude's running turn
-  (counted as `operator_dismiss.answered_first`). On Claude Code 2.1.331 Esc declines the whole
+  (counted as `operator_dismiss.answered_first`). Only a readable screen counts as that answer
+  (the empty composer or another menu) or Claude's record; a capture that cannot be read
+  proves nothing and the wait goes on. If the window ends on an unreadable capture, no key is
+  pressed and the dismissal is refused (409, the card stays; `operator_dismiss.unreadable`).
+  After Esc, likewise, only a readable screen closes a card built from the screen. On Claude
+  Code 2.1.331 Esc declines the whole
   question even with the focus in a custom row's editor holding text, so one Dismiss closes it.
 
 ## A message while a permission card is open: 409 `native_control_pending`
