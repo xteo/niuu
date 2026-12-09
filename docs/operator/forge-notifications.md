@@ -678,14 +678,19 @@ The rule is a short, bounded hold:
    Left unset, it is 20 s or half of `max_age_seconds`, whichever is smaller, so an
    older config with a small `max_age_seconds` still starts.
 2. When the hold ends (and for any notification with `speak`, held or not), the gateway
-   reads the item again from its node just before it decides. Read by then: no alert.
+   reads the item again from its node right before its own decision (one item at a
+   time per node: read, decide, send, then the next). One already past
+   `max_age_seconds` is settled stale without a read. Read by then: no alert.
    Spoken: the alert goes **passive**. Not spoken: it alerts as usual, and
    `speak_holds_timed_out` counts it (once per held alert, only one that was really
    held). If the node does not answer that read, the alert is retried with the usual
    backoff, and no sooner than the node's `node_retry_seconds`, never decided blind.
    One failed read sets the node aside (`speak_reread_failures` counts failed reads),
-   so its other alerts are not read one by one; nodes are read side by side, so a slow
-   node does not hold back another node's alerts by more than one read.
+   so its other alerts are not read one by one. A node that no longer has a
+   notifications feed cannot report: its held alerts are decided at once. Nodes run
+   side by side, next to the alerts that need no read, so a slow node delays only its
+   own held alerts, by at most one re-read each before each decision. The decisions
+   themselves (rate limit, stream cap, send) run one at a time.
 3. A report that arrives after the alert went out is stored and shown (`spoken_at`);
    nothing is pushed again.
 4. A notification without `speak`, or with `priority: next_window`, is never held.

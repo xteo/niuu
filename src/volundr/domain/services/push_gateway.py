@@ -48,6 +48,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -142,6 +143,8 @@ class _Reread(StrEnum):
     OK = "ok"
     GONE = "gone"
     FAILED = "failed"
+    #: The node no longer has a notifications feed: it cannot report, decide now (r3).
+    NO_REPORT = "no_report"
 
 
 @dataclass(frozen=True)
@@ -557,8 +560,14 @@ class PushGateway:
         #: instead of at the next poll (a restart falls back to the poll interval).
         self._hold_ends: set[datetime] = set()
         #: LEX-3067 r2: the (node, id) of each alert this process held for a spoken
-        #: report, so a hold that ends unspoken is counted once, and only a real one.
-        self._held_keys: set[tuple[str, str]] = set()
+        #: report, with when it was held, so a hold that ends unspoken is counted once,
+        #: and only a real one. A key whose delivery another worker settled is pruned
+        #: once it is past hold + max_age (r3): by then its alert is settled or stale.
+        self._held_keys: dict[tuple[str, str], datetime] = {}
+        #: LEX-3067 r3: deliveries of different nodes run side by side; their decision,
+        #: send and settle run one at a time, since the rate limit and the stream cap
+        #: count the sent rows.
+        self._decide_lock = asyncio.Lock()
 
     # -- Lifecycle ---------------------------------------------------------
 
@@ -696,6 +705,7 @@ class PushGateway:
         await self._send_owed_pushes(tick)
         self._retry_owners |= tick.retry_owners
         await self._prune(now)
+        self._prune_held_keys(now)
         self.stats.ticks += 1
         self.stats.ingested += len(fresh)
         self.stats.last_tick_at = now
@@ -874,7 +884,7 @@ class PushGateway:
                 if end is not None:
                     self.stats.speak_holds += 1
                     self._hold_ends.add(end)
-                    self._held_keys.add((item.instance_id, item.id))
+                    self._held_keys[(item.instance_id, item.id)] = now
             fresh.extend(recorded)
             positions.update(advanced)
             # A full page may have more behind it: read those nodes again.
@@ -952,13 +962,44 @@ class PushGateway:
             batch = await self._deliveries.claim_due(
                 limit=alerts.batch_size, lease_seconds=alerts.lease_seconds
             )
-            rereads = await self._reread_spoken(batch)
-            for delivery in batch:
-                await self._deliver_alert(delivery, rereads.get(_delivery_key(delivery)))
+            await self._deliver_batch(batch)
             if len(batch) < alerts.batch_size:
                 return
 
-    async def _deliver_alert(self, delivery: PushDelivery, reread: _SpokenRead | None) -> None:
+    async def _deliver_batch(self, batch: list[PushDelivery]) -> None:
+        """Deliver ``batch``: alerts that need no re-read at once, the others per node.
+
+        An alert whose spoken time is read again (:meth:`_needs_reread`) is read right
+        before its own decision (LEX-3067 r3): each node's are taken in order, read
+        then decided and sent, then the next, so a report that arrives while an
+        earlier alert is sent still counts. Nodes run side by side, beside the alerts
+        that need no read, so a slow node delays only its own alerts, by one read
+        each. The decisions themselves run one at a time (``_decide_lock``).
+        """
+        ready: list[PushDelivery] = []
+        by_node: dict[str, list[PushDelivery]] = {}
+        for delivery in batch:
+            if self._needs_reread(delivery):
+                by_node.setdefault(delivery.notification.instance_id, []).append(delivery)
+                continue
+            ready.append(delivery)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self._deliver_in_order(ready, reread=False))
+            for deliveries in by_node.values():
+                group.create_task(self._deliver_in_order(deliveries, reread=True))
+
+    async def _deliver_in_order(self, deliveries: list[PushDelivery], *, reread: bool) -> None:
+        for delivery in deliveries:
+            read = partial(self._reread_one, delivery) if reread else None
+            await self._deliver_alert(delivery, read)
+
+    async def _deliver_alert(
+        self,
+        delivery: PushDelivery,
+        read: Callable[[], Awaitable[_SpokenRead]] | None,
+    ) -> None:
+        """Settle, retry or send one alert. ``read`` re-reads its spoken time from its
+        node, only once the policy has not held it back (never for a stale one)."""
         alerts, notification = self._settings.alerts, delivery.notification
         now = self._clock()
         if delivery.attempts > alerts.max_attempts:
@@ -987,22 +1028,34 @@ class PushGateway:
         if not devices:
             await self._settle(delivery, PushDeliveryStatus.SKIPPED, NO_ALERT_DEVICE)
             return
-        if reread is not None:
+        if read is not None:
+            reread = await read()
             if reread.outcome is _Reread.FAILED:
                 await self._retry_reread(delivery, reread)
                 return
-            if reread.outcome is _Reread.GONE or reread.current is None:
+            if reread.outcome is _Reread.GONE:
                 await self._settle(delivery, PushDeliveryStatus.SUPPRESSED, GONE_FROM_FEED)
                 return
             current = reread.current
-            if current.read:
+            if current is not None and current.read:
                 # Read during the hold: the policy above saw the state at ingest (r2).
                 await self._settle(delivery, PushDeliveryStatus.SUPPRESSED, READ_DURING_HOLD)
                 return
-            if current.spoken_at is None and _delivery_key(delivery) in self._held_keys:
-                self.stats.speak_holds_timed_out += 1
-                self._held_keys.discard(_delivery_key(delivery))
-            notification = replace(notification, spoken_at=current.spoken_at)
+            if current is not None and current.spoken_at is None:
+                if self._held_keys.pop(_delivery_key(delivery), None) is not None:
+                    self.stats.speak_holds_timed_out += 1
+            if current is not None:
+                notification = replace(notification, spoken_at=current.spoken_at)
+        async with self._decide_lock:
+            await self._decide_and_send(delivery, notification, devices)
+
+    async def _decide_and_send(
+        self,
+        delivery: PushDelivery,
+        notification: GuildNotification,
+        devices: list[DeviceToken],
+    ) -> None:
+        alerts, now = self._settings.alerts, self._clock()
         decision = await self._decide(notification, now)
         if decision.level is None:
             self.stats.alerts_rate_silent += 1
@@ -1252,59 +1305,36 @@ class PushGateway:
             and delivery.attempts <= self._settings.alerts.max_attempts
         )
 
-    async def _reread_spoken(self, batch: list[PushDelivery]) -> dict[tuple[str, str], _SpokenRead]:
-        """Read each alert of ``batch`` that needs it again from its node (LEX-3067).
+    async def _reread_one(self, delivery: PushDelivery) -> _SpokenRead:
+        """Read the alert's notification again from its node (LEX-3067).
 
-        Nodes are read at once, each on its own, so a slow or failing node does not
-        hold back another node's alerts (r2). A node's items are read one by one;
-        the first failure sets the node aside with the same per-node retry time as
-        ingest (``node_retry_seconds``), and its other alerts are not read: like
-        alerts of a node already set aside, they wait for its retry time, never
-        decided without knowing. ``GONE``: the node's feed no longer has it.
+        A node already set aside is not read: the alert waits for its retry time,
+        never decided without knowing. The first failure sets the node aside with the
+        same per-node retry time as ingest (``node_retry_seconds``), so its other
+        alerts are not read one by one. A node that no longer has a notifications
+        feed cannot report a spoken time: ``NO_REPORT``, decided at once (r3), and
+        not set aside for the feedless recheck. ``GONE``: the feed no longer has it.
         """
-        now = self._clock()
-        by_node: dict[str, list[PushDelivery]] = {}
-        for delivery in batch:
-            if self._needs_reread(delivery):
-                by_node.setdefault(delivery.notification.instance_id, []).append(delivery)
-        results: dict[tuple[str, str], _SpokenRead] = {}
-        readable = set(self._readable(list(by_node), now))
-        for node in set(by_node) - readable:
-            set_aside = _SpokenRead(
-                _Reread.FAILED,
-                error=self._node_errors.get(node) or self._feedless.get(node) or "not answering",
-                retry_at=self._node_retry_at[node],
-            )
-            results.update({_delivery_key(delivery): set_aside for delivery in by_node[node]})
-        reads = await asyncio.gather(
-            *(self._reread_node(node, by_node[node], now) for node in sorted(readable))
-        )
-        for node_results in reads:
-            results.update(node_results)
-        return results
-
-    async def _reread_node(
-        self, node: str, deliveries: list[PushDelivery], now: datetime
-    ) -> dict[tuple[str, str], _SpokenRead]:
-        results: dict[tuple[str, str], _SpokenRead] = {}
-        for index, delivery in enumerate(deliveries):
-            notification = delivery.notification
-            try:
-                page = await self._feed.after(node, notification.seq - 1, limit=1)
-            except GuildFeedError as exc:
-                self.stats.speak_reread_failures += 1
-                self._node_failed(node, exc, now)
-                failed = _SpokenRead(
-                    _Reread.FAILED, error=str(exc), retry_at=self._node_retry_at[node]
-                )
-                results.update({_delivery_key(rest): failed for rest in deliveries[index:]})
-                return results
-            self._node_answered(node)
-            current = next((item for item in page.items if item.id == notification.id), None)
-            results[_delivery_key(delivery)] = (
-                _SpokenRead(_Reread.GONE) if current is None else _SpokenRead(_Reread.OK, current)
-            )
-        return results
+        notification, now = delivery.notification, self._clock()
+        node = notification.instance_id
+        if node in self._feedless:
+            return _SpokenRead(_Reread.NO_REPORT)
+        if not self._readable([node], now):
+            error = self._node_errors.get(node) or "not answering"
+            return _SpokenRead(_Reread.FAILED, error=error, retry_at=self._node_retry_at[node])
+        try:
+            page = await self._feed.after(node, notification.seq - 1, limit=1)
+        except GuildNodeHasNoFeedError:
+            return _SpokenRead(_Reread.NO_REPORT)
+        except GuildFeedError as exc:
+            self.stats.speak_reread_failures += 1
+            self._node_failed(node, exc, now)
+            return _SpokenRead(_Reread.FAILED, error=str(exc), retry_at=self._node_retry_at[node])
+        self._node_answered(node)
+        current = next((item for item in page.items if item.id == notification.id), None)
+        if current is None:
+            return _SpokenRead(_Reread.GONE)
+        return _SpokenRead(_Reread.OK, current)
 
     async def _retry_reread(self, delivery: PushDelivery, reread: _SpokenRead) -> None:
         """Put the alert back: its node could not say whether it was spoken."""
@@ -1317,6 +1347,7 @@ class PushGateway:
             self.stats.alerts_retried += 1
             return
         self.stats.stale_settles += 1
+        self._held_keys.pop(_delivery_key(delivery), None)
 
     async def _decide(self, notification: GuildNotification, now: datetime) -> _Decision:
         """How the alert goes out (LEX-3067, design §8), after the hold-back policy.
@@ -1524,10 +1555,10 @@ class PushGateway:
         *,
         level: InterruptionLevel | None = None,
     ) -> None:
+        self._held_keys.pop(_delivery_key(delivery), None)
         if not await self._deliveries.settle(delivery, status, detail, level=level):
             self.stats.stale_settles += 1
             return
-        self._held_keys.discard(_delivery_key(delivery))
         match status:
             case PushDeliveryStatus.SENT:
                 self.stats.alerts_sent += 1
@@ -2295,6 +2326,13 @@ class PushGateway:
             result.describe(),
         )
         return result
+
+    def _prune_held_keys(self, now: datetime) -> None:
+        """Forget holds past hold + ``max_age_seconds``: their alert was settled by now,
+        here or by another worker sharing the outbox, or is stale (LEX-3067 r3)."""
+        alerts = self._settings.alerts
+        cutoff = now - timedelta(seconds=alerts.speak_hold_seconds + alerts.max_age_seconds)
+        self._held_keys = {key: at for key, at in self._held_keys.items() if at >= cutoff}
 
     async def _prune(self, now: datetime) -> None:
         """Delete settled alerts past the retention, once per discovery interval."""

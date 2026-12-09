@@ -7,6 +7,8 @@ an alert with ``speak.priority=now`` waits a bounded time for the spoken report)
 
 from __future__ import annotations
 
+import asyncio
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta
 
@@ -27,7 +29,7 @@ from tests.support.push_fakes import (
 )
 from volundr.domain.notifications import NotificationQuietHours, NotificationRateLimit
 from volundr.domain.push import ApnsResult, GuildNotification, InterruptionLevel, PushTokenKind
-from volundr.domain.push_ports import GuildFeedError, PushDeliveryStatus
+from volundr.domain.push_ports import GuildFeedError, GuildNodeHasNoFeedError, PushDeliveryStatus
 from volundr.domain.services.push_gateway import GONE_FROM_FEED, READ_DURING_HOLD, PushGateway
 
 HOUR = NotificationRateLimit(max_count=30, window_seconds=3600)
@@ -559,6 +561,156 @@ class TestSpeakR2:
 
 async def _no_ingest(positions, now):
     return []
+
+
+def _slow_rereads(h: Harness, *, latency: float = 0.0, advance: float = 0.0, error=None):
+    """Thor's re-reads (``after(seq - 1, limit=1)``) take ``latency`` real seconds,
+    move the clock on by ``advance`` seconds, or raise ``error``."""
+    real_after = h.feed.after
+
+    async def after(node, position, *, limit):
+        if node == THOR and limit == 1:
+            if error is not None:
+                h.feed.after_calls.append((node, position))
+                raise error
+            await asyncio.sleep(latency)
+            h.clock.advance(advance)
+        return await real_after(node, position, limit=limit)
+
+    h.feed.after = after
+
+
+class TestSpeakR3:
+    """LEX-3067 r2 review: each re-read sits next to its decision; holds are bounded."""
+
+    async def test_a_report_during_an_earlier_send_counts_for_the_next_alert(self):
+        # Codex P2 #1: n-2 is spoken while n-1's alert is being sent.
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now"), h.note(speak_priority="now"))
+        h.clock.advance(HOLD)
+        real_send = h.apns.send
+
+        async def send(push):
+            if push.payload.get("notification_id") == "n-1":
+                h.spoken("n-2", h.clock.now)
+            return await real_send(push)
+
+        h.apns.send = send
+        await h.gateway.run_once()
+
+        assert h.levels() == ["active", "passive"]
+        assert h.gateway.stats.alerts_spoken_passive == 1
+
+    async def test_a_slow_node_does_not_hold_back_a_healthy_nodes_alert(self):
+        # Opus r2 probe: 4 held on Thor, each re-read slow; Mini's held one is not.
+        latency = 0.2
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(*(h.note(speak_priority="now") for _ in range(4)))
+        h.feed.add(
+            replace(
+                guild_notification("m-1", instance_id=MINI, seq=1, created_at=h.clock.now),
+                speak_priority="now",
+                reports_spoken=True,
+            )
+        )
+        await h.gateway.run_once()
+        h.clock.advance(HOLD)
+        _slow_rereads(h, latency=latency)
+        sent_at: dict[str, float] = {}
+        real_send = h.apns.send
+
+        async def send(push):
+            sent_at.setdefault(push.payload["notification_id"], time.monotonic())
+            return await real_send(push)
+
+        h.apns.send = send
+        start = time.monotonic()
+        await h.gateway.run_once()
+
+        assert sent_at["m-1"] - start < latency
+        assert len(h.levels()) == 5
+
+    async def test_a_fresh_alert_is_not_made_stale_by_another_nodes_rereads(self):
+        # Codex P2 #2: three 4 s re-reads on Thor, max_age 10 s; Mini's fresh alert
+        # (no speak, first in the batch) still goes out. Thor's third is stale by its
+        # turn and is settled without a read (Opus nit 1).
+        h = await Harness(speak_hold_seconds=5.0, max_age_seconds=10.0).started()
+        await h.send(*(h.note(speak_priority="now") for _ in range(3)))
+        h.clock.advance(5)
+        h.feed.add(guild_notification("m-1", instance_id=MINI, seq=1, created_at=h.clock.now))
+        _slow_rereads(h, latency=0.01, advance=4.0)
+
+        await h.gateway.run_once()
+
+        assert h.deliveries.row("m-1", MINI).status is PushDeliveryStatus.SENT
+        assert h.status("n-1") is PushDeliveryStatus.SENT
+        assert h.status("n-2") is PushDeliveryStatus.SENT
+        assert h.status("n-3") is PushDeliveryStatus.SUPPRESSED
+        assert h.deliveries.row("n-3").detail.startswith("Older than 10s")
+        assert (THOR, 2) not in h.feed.after_calls  # n-3 was never read again
+
+    async def test_a_stale_held_alert_is_not_read_again(self):
+        # Opus nit 1: past max_age when claimed: settled stale, no request.
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now"))
+        h.clock.advance(901)
+        h.feed.after_calls.clear()
+
+        await h.gateway.run_once()
+
+        assert h.status("n-1") is PushDeliveryStatus.SUPPRESSED
+        assert h.deliveries.row("n-1").detail.startswith("Older than 900s")
+        assert (THOR, 0) not in h.feed.after_calls
+
+    async def test_a_node_without_a_feed_on_re_read_alerts_at_once(self):
+        # Opus nit 2: it can no longer report: decide now, do not set the node aside.
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now"))
+        h.clock.advance(HOLD)
+        _slow_rereads(h, error=GuildNodeHasNoFeedError("no notifications feed"))
+
+        await h.gateway.run_once()
+
+        assert h.levels() == ["active"]
+        assert THOR not in h.gateway._node_retry_at
+        assert h.gateway.stats.speak_reread_failures == 0
+
+    async def test_a_node_set_aside_as_feedless_alerts_at_once(self):
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now"))
+        h.clock.advance(HOLD)
+        h.feed.down[THOR] = GuildNodeHasNoFeedError("no notifications feed")
+
+        await h.gateway.run_once()  # ingest finds it feedless (rechecked in an hour)
+
+        assert h.levels() == ["active"]
+
+    async def test_a_hold_settled_by_another_worker_is_forgotten(self):
+        # Codex P2 #3: worker A holds n-1, worker B settles it; A's key is pruned.
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now"))
+        assert set(h.gateway._held_keys) == {(THOR, "n-1")}
+        other = PushGateway(
+            h.feed,
+            h.devices,
+            h.deliveries,
+            h.apns,
+            gateway_settings(alerts=alert_settings(speak_hold_seconds=HOLD)),
+            clock=h.clock,
+        )
+        h.clock.advance(HOLD)
+        await other._deliver_alerts()
+        assert h.status("n-1") is PushDeliveryStatus.SENT
+
+        h.clock.advance(900)  # hold + max_age after it was held
+        await h.gateway.run_once()
+        assert (THOR, "n-1") in h.gateway._held_keys
+        h.clock.advance(1)
+        await h.gateway.run_once()
+
+        assert h.gateway._held_keys == {}
+        timed_out = h.gateway.stats.speak_holds_timed_out + other.stats.speak_holds_timed_out
+        assert timed_out <= 1
 
 
 class TestStatus:
