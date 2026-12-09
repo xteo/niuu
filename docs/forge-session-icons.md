@@ -32,6 +32,8 @@ Every session record (`GET /sessions`, `GET /sessions?fields=summary`,
 `GET /sessions/{id}`) and every `session_updated` frame on the fleet SSE stream carries
 `icon_etag` (`null` when none). Clients fetch the icon only when the etag changes and
 cache by `(host, session, etag)`; there is no reason to poll the icon route.
+The readable name shown beside the icon (`display_name`, LEX-3096) rides on the same
+records and frames: see [forge-session-display-name.md](forge-session-display-name.md).
 
 A change of etag (set, replace, clear) bumps the session's `updated_at` and publishes one
 `session_updated` frame. Writing the icon that is already stored moves nothing.

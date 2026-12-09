@@ -287,6 +287,9 @@ class InMemoryEventBroadcaster(EventBroadcaster):
                 "description_updated_at": _iso(session.description_updated_at),
                 # The registered icon's ETag (null when none): refetch the icon on change.
                 "icon_etag": session.icon_etag,
+                # The readable name (null when none: show `name`). Always present, like the
+                # descriptions: a present null means cleared.
+                "display_name": session.display_name,
                 # G10 (F12d): the inputs every reader needs to derive "working" alike.
                 "last_work_at": _iso(session.last_work_at),
                 "tool_open": session.tool_open,

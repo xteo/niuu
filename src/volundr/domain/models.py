@@ -625,6 +625,14 @@ class Session(BaseModel):
             "none. Written only by the targeted icon update."
         ),
     )
+    display_name: str | None = Field(
+        default=None,
+        description=(
+            "Readable name the apps show for the session (e.g. 'Trainer'), or None to show "
+            "its `name`. Free text, trimmed, 1-40 characters, one line. Written only by the "
+            "targeted description update; `name` stays the RFC 1123 handle."
+        ),
+    )
 
     last_work_at: datetime | None = Field(
         default=None,

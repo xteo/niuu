@@ -241,6 +241,16 @@ class RestForgeClient(ForgeClient):
             "PUT", f"/sessions/{quote(session_id)}/description", json=dict(changes)
         )
 
+    async def set_display_name(
+        self, session_id: str, display_name: str | None, *, instance_id: str | None
+    ) -> dict[str, Any]:
+        return await self._object(
+            "PUT",
+            f"/sessions/{quote(session_id)}/display-name",
+            params=self._instance_params(instance_id),
+            json={"display_name": display_name},
+        )
+
     async def set_icon(self, session_id: str, data: bytes) -> dict[str, Any]:
         response = await self._raw(
             "PUT",

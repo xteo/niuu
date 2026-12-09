@@ -86,6 +86,8 @@ every session list without interrupting anyone. Set `short_description` — one 
 current step and the goal — when you start, whenever the phase changes, when blocked
 ("Blocked on …") and when done ("Done: …"). Put the fuller status someone opening the session
 would want in `description` (markdown). Send only what changed; `null` clears a field.
+`display_name` (`forge-describe --display-name "..."`) is the readable name the apps show for
+the session instead of its handle (1-40 characters, one line); set it only when asked to.
 
 ## Session icon (once, not every turn)
 

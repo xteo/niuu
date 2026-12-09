@@ -212,3 +212,60 @@ def test_forge_icon_shim_is_installed_and_validates_its_arguments(tmp_path: Path
     unavailable = run("icon.png")
     assert unavailable.returncode == 3 and "not available" in unavailable.stderr
     assert run("--clear").returncode == 3
+
+
+def test_forge_describe_shim_sends_the_display_name(tmp_path: Path) -> None:
+    """LEX-3096: ``--display-name`` travels as ``display_name`` to describe_session."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    received: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 - http.server API
+            body = self.rfile.read(int(self.headers["content-length"]))
+            received.append(json.loads(body))
+            answer = json.dumps({"structuredContent": {"display_name": "Trainer"}}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        bin_dir, _ = ensure_codex_tool_shims(str(tmp_path / "ws"))
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "FORGE_DESCRIBE_URL": f"http://127.0.0.1:{server.server_address[1]}/describe",
+        }
+        for args in (["--display-name", "Trainer"], ["--display-name=Trainer"]):
+            result = subprocess.run(
+                [str(bin_dir / "forge-describe"), *args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert result.returncode == 0, result.stderr
+            assert '"display_name": "Trainer"' in result.stdout
+        assert run_missing_value(bin_dir).returncode == 2
+    finally:
+        server.shutdown()
+    assert received == [{"display_name": "Trainer"}, {"display_name": "Trainer"}]
+
+
+def run_missing_value(bin_dir: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(bin_dir / "forge-describe"), "--display-name"],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )

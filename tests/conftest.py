@@ -212,6 +212,7 @@ class InMemorySessionRepository(SessionRepository):
                 "description_updated_at": current.description_updated_at,
                 "session_usage": current.session_usage,
                 "icon_etag": current.icon_etag,
+                "display_name": current.display_name,
             }
         )
         self._sessions[session.id] = updated
@@ -225,7 +226,8 @@ class InMemorySessionRepository(SessionRepository):
         for name, value in changes.items():
             if getattr(current, name) != value:
                 updates[name] = value
-                updates[f"{name}_updated_at"] = now
+                if name != "display_name":  # the descriptions carry a stamp; it does not
+                    updates[f"{name}_updated_at"] = now
         if updates:
             updates["updated_at"] = now
         updated = current.model_copy(update=updates)

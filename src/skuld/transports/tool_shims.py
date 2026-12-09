@@ -61,10 +61,13 @@ def _install_forge_notify_shim(bin_dir: Path) -> None:
 # FORGE_DESCRIBE_URL, exported only when the broker serves the Forge MCP), so the broker's
 # session token — never anything the agent holds — authorizes the Forge write.
 _FORGE_DESCRIBE_SHIM = '''#!/usr/bin/env python3
-"""forge-describe --short "..." [--long "..." | --long-file <path>] — say what this session does."""
+"""forge-describe --short "..." [--long "..." | --long-file <path>] [--display-name "..."]."""
 import json, os, sys, urllib.request, urllib.error
 
-USAGE = 'usage: forge-describe [--short "..."] [--long "..." | --long-file <path|->]'
+USAGE = (
+    'usage: forge-describe [--short "..."] [--long "..." | --long-file <path|->]'
+    ' [--display-name "..."]'
+)
 
 
 def _value(args, i, flag):
@@ -82,7 +85,7 @@ def main() -> None:
     while i < len(args):
         a = args[i]
         if a in ("-h", "--help"):
-            print(USAGE + "\\nAn empty value clears that description.")
+            print(USAGE + "\\nAn empty value clears that field.")
             return
         if a == "--short":
             payload["short_description"] = _value(args, i, a); i += 2
@@ -90,12 +93,16 @@ def main() -> None:
             payload["description"] = _value(args, i, a); i += 2
         elif a == "--long-file":
             long_file = _value(args, i, a); i += 2
+        elif a == "--display-name":
+            payload["display_name"] = _value(args, i, a); i += 2
         elif a.startswith("--short="):
             payload["short_description"] = a.split("=", 1)[1]; i += 1
         elif a.startswith("--long="):
             payload["description"] = a.split("=", 1)[1]; i += 1
         elif a.startswith("--long-file="):
             long_file = a.split("=", 1)[1]; i += 1
+        elif a.startswith("--display-name="):
+            payload["display_name"] = a.split("=", 1)[1]; i += 1
         else:
             print("forge-describe: unexpected argument " + repr(a) + "\\n" + USAGE, file=sys.stderr)
             sys.exit(2)

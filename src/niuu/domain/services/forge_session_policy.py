@@ -118,8 +118,12 @@ ROUTE_POLICIES: tuple[RoutePolicy, ...] = (
     RoutePolicy("POST", f"{_S}/log", FORGE_NOTIFY_SCOPE, Binding.OWN),
     RoutePolicy("POST", f"{_S}/activity", FORGE_NOTIFY_SCOPE, Binding.OWN),
     RoutePolicy("POST", f"{_S}/usage", FORGE_NOTIFY_SCOPE, Binding.OWN),
-    # The agent keeps its own session's descriptions current; PUT {_S} stays denied.
+    # The agent keeps its own session's descriptions (and display name) current;
+    # PUT {_S} stays denied.
     RoutePolicy("PUT", f"{_S}/description", FORGE_NOTIFY_SCOPE, Binding.OWN),
+    # Naming another session (LEX-3096) is a change to its record, like starting or
+    # stopping it: the `lifecycle` grant, never the session itself (it uses /description).
+    RoutePolicy("PUT", f"{_S}/display-name", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.PEER),
     # The broker's durable copy of a file its own session presented (F2).
     RoutePolicy("PUT", f"{_S}/files/presented/{{file_id}}", FORGE_NOTIFY_SCOPE, Binding.OWN),
     # Session icons (LEX-2629): the agent sets its own icon (set_session_icon, forge-icon);

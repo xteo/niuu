@@ -86,6 +86,12 @@ class ForgeClient(ABC):
         """``PUT /sessions/{id}/description``: sent keys replace, ``None`` clears."""
 
     @abstractmethod
+    async def set_display_name(
+        self, session_id: str, display_name: str | None, *, instance_id: str | None
+    ) -> dict[str, Any]:
+        """``PUT /sessions/{id}/display-name`` (another session; ``None`` clears)."""
+
+    @abstractmethod
     async def set_icon(self, session_id: str, data: bytes) -> dict[str, Any]:
         """``PUT /sessions/{id}/icon`` with the image bytes; returns ``{icon_etag, size}``."""
 

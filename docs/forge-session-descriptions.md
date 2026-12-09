@@ -5,6 +5,8 @@ do many things, and the session list alone does not say which. Every Forge sessi
 carries two text fields that its agent keeps current and that every client shows.
 Feature flag: `session_descriptions: true` on `GET /api/v1/forge/feature-flags`.
 The session icon (LEX-2629) is built the same way: see [forge-session-icons.md](forge-session-icons.md).
+The session display name (LEX-3096) uses the same targeted write: see
+[forge-session-display-name.md](forge-session-display-name.md).
 
 ## Fields
 

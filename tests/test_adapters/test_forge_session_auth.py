@@ -84,6 +84,7 @@ class TestPolicyTable:
             ("POST", "/sessions/S/activity", FORGE_NOTIFY_SCOPE, Binding.OWN),
             ("POST", "/sessions/S/usage", FORGE_NOTIFY_SCOPE, Binding.OWN),
             ("PUT", "/sessions/S/description", FORGE_NOTIFY_SCOPE, Binding.OWN),
+            ("PUT", "/sessions/S/display-name", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.PEER),
             ("PUT", f"/sessions/S/files/presented/pf_{'a' * 32}", FORGE_NOTIFY_SCOPE, Binding.OWN),
             ("PUT", "/sessions/S/icon", FORGE_NOTIFY_SCOPE, Binding.OWN),
             ("DELETE", "/sessions/S/icon", FORGE_NOTIFY_SCOPE, Binding.OWN),

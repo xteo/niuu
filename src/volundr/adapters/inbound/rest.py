@@ -51,8 +51,10 @@ from niuu.domain.services.token_scope import (
 )
 from niuu.domain.session_description import (
     DESCRIPTION_MAX_CHARS,
+    DISPLAY_NAME_MAX_CHARS,
     SHORT_DESCRIPTION_MAX_CHARS,
     SessionDescriptionPatch,
+    normalize_display_name,
 )
 from niuu.domain.session_endpoint import BROKER_UNAVAILABLE_HEADER, public_session_endpoint
 from niuu.domain.session_icon import (
@@ -275,6 +277,7 @@ def _session_summary(item: Any, node: str | None) -> dict[str, Any]:
         "activity_state": getattr(item, "activity_state", None),
         "short_description": getattr(item, "short_description", None),
         "icon_etag": getattr(item, "icon_etag", None),
+        "display_name": getattr(item, "display_name", None),
         "project": (
             {"id": str(coordination.project_id), "role": coordination.role}
             if coordination is not None
@@ -926,6 +929,20 @@ class SessionUpdate(BaseModel):
         default=None,
         description="Issue tracker identifier to link",
     )
+    display_name: str | None = Field(
+        default=None,
+        description=(
+            "Readable name the apps show for the session (e.g. 'Trainer'), separate from "
+            f"the RFC 1123 `name`. Free text, trimmed, 1-{DISPLAY_NAME_MAX_CHARS} characters, "
+            "no control characters or newlines (422 otherwise). Omit to keep it; null, an "
+            "empty or a whitespace-only value clears it."
+        ),
+    )
+
+    @field_validator("display_name")
+    @classmethod
+    def validate_display_name(cls, v: str | None) -> str | None:
+        return normalize_display_name(v)
 
     model_config = {
         "json_schema_extra": {
@@ -952,7 +969,9 @@ class SessionDescriptionUpdate(SessionDescriptionPatch):
     Partial: a key that is sent replaces the stored value and ``null`` clears it;
     an omitted key is left unchanged. ``short_description`` is folded to one line
     and truncated to 140 characters, ``description`` stripped and truncated to
-    4,000; a blank value is stored as ``null``.
+    4,000; a blank value is stored as ``null``. ``display_name`` (LEX-3096) is
+    trimmed and never cut: over 40 characters or with a control character it is
+    refused with 422.
     """
 
     model_config = {
@@ -964,6 +983,31 @@ class SessionDescriptionUpdate(SessionDescriptionPatch):
             },
         },
     }
+
+
+class SessionDisplayNameUpdate(BaseModel):
+    """Request body for ``PUT /sessions/{id}/display-name`` (LEX-3096).
+
+    The key is required: a string sets the readable name, ``null`` or a blank value
+    clears it. Same rules as ``display_name`` on ``PUT /sessions/{id}``.
+    """
+
+    model_config = {
+        "extra": "forbid",
+        "json_schema_extra": {"example": {"display_name": "Trainer"}},
+    }
+
+    display_name: str | None = Field(
+        description=(
+            f"Readable name, trimmed, 1-{DISPLAY_NAME_MAX_CHARS} characters, one line; "
+            "null or blank clears it."
+        ),
+    )
+
+    @field_validator("display_name")
+    @classmethod
+    def validate_display_name(cls, v: str | None) -> str | None:
+        return normalize_display_name(v)
 
 
 class SessionStart(BaseModel):
@@ -1485,6 +1529,13 @@ class SessionResponse(BaseModel):
             "has none. Refetch the icon only when this changes."
         ),
     )
+    display_name: str | None = Field(
+        default=None,
+        description=(
+            "Readable name to show for the session (e.g. 'Trainer'); null when none, then "
+            "show `name`. Set with PUT /sessions/{id} or describe_session."
+        ),
+    )
     last_work_at: str | None = Field(
         default=None,
         description=(
@@ -1628,6 +1679,7 @@ class SessionResponse(BaseModel):
                 else None
             ),
             icon_etag=session.icon_etag,
+            display_name=session.display_name,
             last_work_at=(session.last_work_at.isoformat() if session.last_work_at else None),
             tool_open=session.tool_open,
             open_controls=session.open_controls,
@@ -2472,6 +2524,8 @@ def create_router(
             "session_descriptions": True,
             # PUT/DELETE/GET /sessions/{id}/icon + icon_etag on session records.
             "session_icons": True,
+            # display_name on session records, set via PUT /sessions/{id} (LEX-3096).
+            "session_display_name": True,
         }
 
     @router.get("/repos/branches", response_model=list[str], tags=["Repositories"])
@@ -2587,7 +2641,8 @@ def create_router(
         fields: Literal["full", "summary"] = Query(
             default="full",
             description="'summary' returns {id, name, status, activity_state, "
-            "short_description, icon_etag, project, last_activity_at, unread, node} per session, "
+            "short_description, icon_etag, display_name, project, last_activity_at, unread, "
+            "node} per session, "
             "newest activity first.",
         ),
     ) -> list[SessionResponse | SessionRoomSummary] | list[dict]:
@@ -3211,19 +3266,32 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
         data: SessionUpdate = ...,
     ) -> SessionResponse:
-        """Update a session."""
+        """Update a session.
+
+        ``display_name`` goes through the targeted description write (it is never
+        saved by the generic update), so a body carrying only it changes nothing else.
+        """
         principal = await _optional_principal(request)
+        sent = data.model_fields_set
         try:
-            session = await forge.update_session(
-                session_id=session_id,
-                name=data.name,
-                model=data.model,
-                reasoning_effort=data.reasoning_effort,
-                launch_env=data.launch_env,
-                branch=data.branch,
-                tracker_issue_id=data.tracker_issue_id,
-                principal=principal,
-            )
+            session = None
+            if sent - {"display_name"} or not sent:
+                session = await forge.update_session(
+                    session_id=session_id,
+                    name=data.name,
+                    model=data.model,
+                    reasoning_effort=data.reasoning_effort,
+                    launch_env=data.launch_env,
+                    branch=data.branch,
+                    tracker_issue_id=data.tracker_issue_id,
+                    principal=principal,
+                )
+            if "display_name" in sent:
+                session = await forge.update_description(
+                    session_id,
+                    SessionDescriptionPatch(display_name=data.display_name),
+                    principal=principal,
+                )
             return _session_response(session)
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -3260,6 +3328,41 @@ def create_router(
         principal = await _optional_principal(request)
         try:
             session = await forge.update_description(session_id, data, principal=principal)
+        except SessionAccessDeniedError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied to session {session_id}",
+            )
+        except SessionNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session not found: {session_id}",
+            )
+        return _session_response(session)
+
+    @router.put(
+        "/sessions/{session_id}/display-name",
+        dependencies=[Depends(require_scope(FORGE_SESSION_LIFECYCLE_SCOPE))],
+        response_model=SessionResponse,
+        responses={403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+        tags=["Sessions"],
+    )
+    async def update_session_display_name(
+        request: Request,
+        data: SessionDisplayNameUpdate,
+        session_id: UUID = Path(description="Unique session identifier"),
+    ) -> SessionResponse:
+        """Set or clear another session's readable name (LEX-3096).
+
+        For operators and for a session holding the ``lifecycle`` grant (the Forge MCP
+        ``set_session_display_name`` tool); a session names itself through
+        ``PUT /sessions/{id}/description``. Changes reach clients as
+        ``session_updated`` (``display_name``) on the fleet stream.
+        """
+        principal = await _optional_principal(request)
+        patch = SessionDescriptionPatch(display_name=data.display_name)
+        try:
+            session = await forge.update_description(session_id, patch, principal=principal)
         except SessionAccessDeniedError:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

@@ -65,9 +65,11 @@ from niuu.domain.notifications import (
     SpeakPriority,
 )
 from niuu.domain.session_description import (
-    DESCRIPTION_FIELDS,
     DESCRIPTION_MAX_CHARS,
+    DISPLAY_NAME_MAX_CHARS,
+    PATCH_FIELDS,
     SHORT_DESCRIPTION_MAX_CHARS,
+    normalize_display_name,
 )
 from niuu.domain.session_icon import (
     ICON_INPUT_TYPES_TEXT,
@@ -242,13 +244,24 @@ class _CreateSessionArgs(_Args):
 class _DescribeSessionArgs(_Args):
     short_description: str | None = None
     description: str | None = None
+    display_name: str | None = None
+
+    @field_validator("display_name")
+    @classmethod
+    def _display_name(cls, value: str | None) -> str | None:
+        return normalize_display_name(value)
 
     def changes(self) -> dict[str, str | None]:
-        return {
-            name: getattr(self, name)
-            for name in DESCRIPTION_FIELDS
-            if name in self.model_fields_set
-        }
+        return {name: getattr(self, name) for name in PATCH_FIELDS if name in self.model_fields_set}
+
+
+class _SetDisplayNameArgs(_SessionRef):
+    display_name: str | None
+
+    @field_validator("display_name")
+    @classmethod
+    def _display_name(cls, value: str | None) -> str | None:
+        return normalize_display_name(value)
 
 
 class _SetSessionIconArgs(_Args):
@@ -758,7 +771,9 @@ _DESCRIBE_SESSION_DESCRIPTION = (
     "Use `description` for the fuller status someone opening the session would want "
     f"(markdown, up to {DESCRIPTION_MAX_CHARS} characters). Send only the keys you are "
     "changing: an omitted key is kept, null clears it. Setting the same text again is "
-    "harmless. This is not a notification and interrupts no one."
+    "harmless. This is not a notification and interrupts no one. `display_name` is the "
+    "readable name the apps show for your session instead of its handle (e.g. 'Trainer'); "
+    "set it only when you were asked to or the session has a clear identity."
 )
 
 _DESCRIBE_SESSION_SCHEMA = _object(
@@ -775,7 +790,21 @@ _DESCRIBE_SESSION_SCHEMA = _object(
             "description": "Fuller status in markdown: progress, decisions, next steps. "
             "null clears it.",
         },
+        "display_name": {
+            "type": ["string", "null"],
+            "description": (
+                f"Readable name for this session, 1-{DISPLAY_NAME_MAX_CHARS} characters on "
+                "one line, e.g. 'Trainer'. It is refused, not cut, when longer or with a "
+                "newline. null or empty clears it (the apps then show the session's name)."
+            ),
+        },
     }
+)
+
+_SET_SESSION_DISPLAY_NAME_DESCRIPTION = (
+    "Set or clear another Forge session's display name: the readable name the apps show "
+    "for it instead of its handle (e.g. 'Trainer', 'Health'). Use describe_session for "
+    "your own session. Setting the same name again changes nothing."
 )
 
 
@@ -1082,6 +1111,26 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         grant=ForgeMcpGrant.LIFECYCLE,
     ),
     ToolSpec(
+        name="set_session_display_name",
+        description=_SET_SESSION_DISPLAY_NAME_DESCRIPTION,
+        input_schema=_object(
+            {
+                "session_id": _SESSION_ID_SCHEMA,
+                "display_name": {
+                    "type": ["string", "null"],
+                    "description": (
+                        f"1-{DISPLAY_NAME_MAX_CHARS} characters on one line; null or empty "
+                        "clears it."
+                    ),
+                },
+                "instance_id": _INSTANCE_ID_SCHEMA,
+            },
+            required=("session_id", "display_name"),
+        ),
+        args_model=_SetDisplayNameArgs,
+        grant=ForgeMcpGrant.LIFECYCLE,
+    ),
+    ToolSpec(
         name="stop_session",
         description="Stop another Forge session. Its workspace and transcript are kept.",
         input_schema=_object(
@@ -1155,6 +1204,7 @@ def _session_summary(raw: dict[str, Any]) -> dict[str, Any]:
         "last_active": raw.get("last_active"),
         "message_count": raw.get("message_count"),
         "error": raw.get("error"),
+        "display_name": raw.get("display_name"),
         "short_description": raw.get("short_description"),
         "description": raw.get("description"),
         "short_description_updated_at": raw.get("short_description_updated_at"),
@@ -1297,6 +1347,7 @@ class ForgeMcpToolbox:
             "create_session": self._create_session,
             "start_session": self._start_session,
             "stop_session": self._stop_session,
+            "set_session_display_name": self._set_session_display_name,
         }
 
     @property
@@ -1430,7 +1481,8 @@ class ForgeMcpToolbox:
         changes = args.changes()
         if not changes:
             return ToolResult.error(
-                "describe_session needs short_description, description, or both (null clears one)."
+                "describe_session needs short_description, description, display_name, or "
+                "several (null clears one)."
             )
         stored = await self._client.update_description(session_id, changes)
         return self._ok(
@@ -1443,6 +1495,7 @@ class ForgeMcpToolbox:
                         "description",
                         "short_description_updated_at",
                         "description_updated_at",
+                        "display_name",
                     )
                 },
             }
@@ -1658,3 +1711,14 @@ class ForgeMcpToolbox:
             return refused
         stopped = await self._client.stop_session(args.session_id, instance_id=args.instance_id)
         return self._ok({"session": _session_summary(stopped)})
+
+    async def _set_session_display_name(self, args: _SetDisplayNameArgs) -> ToolResult:
+        if self._host.session_id and args.session_id == self._host.session_id:
+            return ToolResult.error(
+                "set_session_display_name names another session; set your own with "
+                "describe_session(display_name=...)."
+            )
+        stored = await self._client.set_display_name(
+            args.session_id, args.display_name, instance_id=args.instance_id
+        )
+        return self._ok({"session_id": args.session_id, "display_name": stored.get("display_name")})

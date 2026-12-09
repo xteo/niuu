@@ -126,7 +126,12 @@ class FakeClient(ForgeClient):
             description=changes.get("description"),
             short_description_updated_at=stamp if "short_description" in changes else None,
             description_updated_at=stamp if "description" in changes else None,
+            display_name=changes.get("display_name"),
         )
+
+    async def set_display_name(self, session_id, display_name, *, instance_id):
+        self._record("set_display_name", (session_id, display_name, instance_id))
+        return _session(session_id, display_name=display_name)
 
     async def set_icon(self, session_id, data):
         self._record("set_icon", (session_id, data))
@@ -181,6 +186,7 @@ class TestToolList:
             "create_session",
             "start_session",
             "stop_session",
+            "set_session_display_name",
         }
         for tool in tools:
             assert tool["inputSchema"]["type"] == "object"
@@ -405,6 +411,11 @@ class TestGrants:
             ("create_session", {"name": "x"}, "lifecycle"),
             ("start_session", {"session_id": PEER}, "lifecycle"),
             ("stop_session", {"session_id": PEER}, "lifecycle"),
+            (
+                "set_session_display_name",
+                {"session_id": PEER, "display_name": "Trainer"},
+                "lifecycle",
+            ),
         ],
     )
     async def test_missing_grant_is_an_explained_error(self, tool, arguments, grant) -> None:
@@ -760,6 +771,88 @@ class TestDescribeSession:
         assert session["short_description"] == "Reviewing PR"
         assert session["short_description_updated_at"] == "2026-10-16T12:00:00+00:00"
         assert "description" not in session  # unset fields are omitted from summaries
+
+
+class TestDisplayName:
+    """LEX-3096: a session names itself; another session needs the lifecycle grant."""
+
+    async def test_own_session_sets_its_display_name_through_describe_session(self) -> None:
+        toolbox, client, _ = _toolbox()
+        result = await toolbox.call("describe_session", {"display_name": "  Trainer  "})
+        assert not result.is_error, result.text
+        assert client.calls == [("update_description", (SELF, {"display_name": "Trainer"}))]
+        assert result.structured["display_name"] == "Trainer"
+
+    @pytest.mark.parametrize("cleared", [None, "", "   "])
+    async def test_own_session_clears_it(self, cleared) -> None:
+        toolbox, client, _ = _toolbox()
+        result = await toolbox.call("describe_session", {"display_name": cleared})
+        assert not result.is_error, result.text
+        assert client.calls == [("update_description", (SELF, {"display_name": None}))]
+        assert result.structured["display_name"] is None
+
+    @pytest.mark.parametrize(
+        ("value", "reason"),
+        [("x" * 41, "at most 40"), ("Two\nlines", "control characters"), ("Tab\there", "control")],
+    )
+    async def test_invalid_names_are_refused_before_any_write(self, value, reason) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        own = await toolbox.call("describe_session", {"display_name": value})
+        peer = await toolbox.call(
+            "set_session_display_name", {"session_id": PEER, "display_name": value}
+        )
+        for result in (own, peer):
+            assert result.is_error and reason in result.text
+        assert client.calls == []
+
+    async def test_schema_offers_it(self) -> None:
+        toolbox, _, _ = _toolbox()
+        tools = {tool["name"]: tool for tool in toolbox.list_tools()}
+        assert "display_name" in tools["describe_session"]["inputSchema"]["properties"]
+        peer = tools["set_session_display_name"]
+        assert peer["inputSchema"]["required"] == ["session_id", "display_name"]
+        assert "'lifecycle' grant" in peer["description"]
+
+    async def test_another_session_with_the_grant(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        result = await toolbox.call(
+            "set_session_display_name",
+            {"session_id": PEER, "display_name": "Health", "instance_id": "node-a"},
+        )
+        assert not result.is_error, result.text
+        assert client.calls == [("set_display_name", (PEER, "Health", "node-a"))]
+        assert result.structured == {"session_id": PEER, "display_name": "Health"}
+        cleared = await toolbox.call(
+            "set_session_display_name", {"session_id": PEER, "display_name": ""}
+        )
+        assert cleared.structured["display_name"] is None
+        assert client.calls[-1] == ("set_display_name", (PEER, None, None))
+
+    async def test_another_session_without_the_grant_is_refused(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.MESSAGE)
+        result = await toolbox.call(
+            "set_session_display_name", {"session_id": PEER, "display_name": "Health"}
+        )
+        assert result.is_error and "'lifecycle' grant" in result.text
+        assert client.calls == []
+
+    async def test_the_peer_tool_points_the_own_session_at_describe_session(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        result = await toolbox.call(
+            "set_session_display_name", {"session_id": SELF, "display_name": "Me"}
+        )
+        assert result.is_error and "describe_session" in result.text
+        assert client.calls == []
+
+    async def test_session_summaries_carry_it(self) -> None:
+        toolbox, client, _ = _toolbox()
+
+        async def get_session(session_id, *, instance_id):
+            return _session(session_id, display_name="Trainer")
+
+        client.get_session = get_session
+        result = await toolbox.call("get_session", {"session_id": PEER})
+        assert result.structured["session"]["display_name"] == "Trainer"
 
 
 class _IconHost(FakeHost):

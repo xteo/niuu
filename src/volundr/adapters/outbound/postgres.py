@@ -180,7 +180,8 @@ class PostgresSessionRepository(SessionRepository):
                       turn_started_at, last_active,
                       short_description, description,
                       short_description_updated_at, description_updated_at,
-                      last_work_at, open_tool_count, session_usage, icon_etag
+                      last_work_at, open_tool_count, session_usage, icon_etag,
+                      display_name
             """,
             session.id,
             session.name,
@@ -230,6 +231,8 @@ class PostgresSessionRepository(SessionRepository):
                 **self._description_fields(row),
                 # Never written here either: only set_icon moves the icon's etag.
                 "icon_etag": row.get("icon_etag"),
+                # Only update_description writes the display name.
+                "display_name": row.get("display_name"),
                 # Folded at log ingest (F12d), never by this update: the stored facts win.
                 **self._work_fact_fields(row),
                 # Projection-owned: an unrelated stale update must preserve newer usage.
@@ -273,9 +276,11 @@ class PostgresSessionRepository(SessionRepository):
                    description_updated_at = CASE
                        WHEN $4 AND $5::text IS DISTINCT FROM description
                        THEN $6 ELSE description_updated_at END,
+                   display_name = CASE WHEN $7 THEN $8 ELSE display_name END,
                    updated_at = CASE
                        WHEN ($2 AND $3::text IS DISTINCT FROM short_description)
                          OR ($4 AND $5::text IS DISTINCT FROM description)
+                         OR ($7 AND $8::text IS DISTINCT FROM display_name)
                        THEN $6 ELSE updated_at END
                WHERE id = $1
                RETURNING *""",
@@ -285,6 +290,8 @@ class PostgresSessionRepository(SessionRepository):
             "description" in changes,
             changes.get("description"),
             now,
+            "display_name" in changes,
+            changes.get("display_name"),
         )
         return self._row_to_session(row) if row is not None else None
 
@@ -511,6 +518,7 @@ class PostgresSessionRepository(SessionRepository):
             **self._description_fields(row),
             **self._work_fact_fields(row),
             icon_etag=row.get("icon_etag"),
+            display_name=row.get("display_name"),
         )
 
     @staticmethod

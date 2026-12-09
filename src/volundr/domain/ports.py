@@ -170,8 +170,9 @@ class SessionRepository(ABC):
     ) -> Session | None:
         """Write only the given description keys (normalized; ``None`` clears).
 
-        A key's ``*_updated_at`` stamp (and ``updated_at``) moves to ``now`` only
-        when its stored value actually changes. Returns the stored session, or
+        The keys are ``short_description``, ``description`` and ``display_name``.
+        A description's ``*_updated_at`` stamp (and, for any key, ``updated_at``)
+        moves to ``now`` only when its stored value actually changes. Returns the stored session, or
         ``None`` when it no longer exists. Ordinary updates never write these columns.
         """
 

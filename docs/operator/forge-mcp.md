@@ -97,7 +97,7 @@ cannot be created there); set `forgeMcp.session_tokens.enabled` to override.
 |---|---|---|
 | none | `forge:notify`, `forge:session:read` | `environment`, `notify`, `describe_session`, `list_notifications`, `list_sessions`, `get_session`, `session_transcript` |
 | `message` | `forge:session:message` | `send_message`, `message_status` |
-| `lifecycle` | `forge:session:lifecycle` | `create_session`, `start_session`, `stop_session` (never delete or archive) |
+| `lifecycle` | `forge:session:lifecycle` | `create_session`, `start_session`, `stop_session`, `set_session_display_name` (never delete or archive) |
 
 A session's grants are the union of four sources:
 
