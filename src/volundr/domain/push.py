@@ -266,6 +266,13 @@ def _optional_text(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _speak_priority(value: Any) -> str | None:
+    """The ``speak`` object's priority; ``None`` without one (LEX-3067)."""
+    if not isinstance(value, Mapping):
+        return None
+    return _optional_text(value.get("priority"))
+
+
 def _positive_int(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
 
@@ -390,6 +397,11 @@ class GuildNotification:
     #: The ``apns-collapse-id`` the gateway chose when it recorded the notification
     #: (a superseding one reuses the one it replaces); ``None`` before that.
     apns_collapse_id: str | None = None
+    #: LEX-3067: the ``speak`` priority (``now``, ``next_window``) when it carries one.
+    #: Only the priority: the gateway never sees or stores the words.
+    speak_priority: str | None = None
+    #: When a voice client reported it spoke it; its alert then goes out passive.
+    spoken_at: datetime | None = None
 
     @property
     def private(self) -> bool:
@@ -483,6 +495,8 @@ class GuildNotification:
             supersedes=_optional_text(item.get("supersedes")),
             attachments=_attachments(notification_id, item.get("attachments")),
             apns_collapse_id=_optional_text(item.get("apns_collapse_id")),
+            speak_priority=_speak_priority(item.get("speak")),
+            spoken_at=_parse_time(item.get("spoken_at")),
         )
 
     def stored(self) -> dict[str, Any]:
@@ -514,6 +528,9 @@ class GuildNotification:
             "supersedes": self.supersedes,
             "attachments": [attachment.stored() for attachment in self.attachments],
             "apns_collapse_id": self.apns_collapse_id,
+            # The priority only: the speak text is never kept by the gateway.
+            "speak": {"priority": self.speak_priority} if self.speak_priority else None,
+            "spoken_at": self.spoken_at.isoformat() if self.spoken_at else None,
         }
         if self.image_url:
             data["image"] = {

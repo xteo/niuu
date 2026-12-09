@@ -8,7 +8,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
-from volundr.domain.push import ApnsPush, ApnsResult, GuildNotification, GuildQuestionEvent
+from volundr.domain.push import (
+    ApnsPush,
+    ApnsResult,
+    GuildNotification,
+    GuildQuestionEvent,
+    InterruptionLevel,
+)
 from volundr.domain.standby import AgentIdentity
 
 
@@ -143,18 +149,35 @@ class PushDeliveryRepository(ABC):
 
     @abstractmethod
     async def record(
-        self, notifications: list[GuildNotification], positions: Mapping[str, int]
+        self,
+        notifications: list[GuildNotification],
+        positions: Mapping[str, int],
+        *,
+        due_at: Mapping[tuple[str, str], datetime] | None = None,
     ) -> list[GuildNotification]:
         """Store newly read notifications as pending alerts and advance the
-        positions, in one transaction. Returns the ones not seen before."""
+        positions, in one transaction. Returns the ones not seen before.
+
+        ``due_at`` (keyed ``(instance_id, notification id)``) holds an alert back until
+        that time (LEX-3067: a speak hold); every other one is due at once."""
 
     @abstractmethod
     async def claim_due(self, *, limit: int, lease_seconds: float) -> list[PushDelivery]:
         """Lease up to ``limit`` pending alerts whose next attempt is due."""
 
     @abstractmethod
-    async def settle(self, delivery: PushDelivery, status: PushDeliveryStatus, detail: str) -> bool:
-        """Close a claimed alert. False when the claim was lost to another worker."""
+    async def settle(
+        self,
+        delivery: PushDelivery,
+        status: PushDeliveryStatus,
+        detail: str,
+        *,
+        level: InterruptionLevel | None = None,
+    ) -> bool:
+        """Close a claimed alert. False when the claim was lost to another worker.
+
+        ``level`` is how a sent alert interrupted (LEX-3067: the rate limit and the
+        stream cap count by it); ``None`` for every other status."""
 
     @abstractmethod
     async def retry(self, delivery: PushDelivery, *, detail: str, retry_at: datetime) -> bool:
@@ -175,8 +198,17 @@ class PushDeliveryRepository(ABC):
         not be re-sent over the newer one); ``None`` when there is none."""
 
     @abstractmethod
-    async def count_sent_since(self, owner_id: str, since: datetime) -> int:
-        """How many alerts were sent to ``owner_id`` since ``since`` (rate limit)."""
+    async def rate_usage_since(
+        self, owner_id: str, since: datetime, *, passive_weight: float
+    ) -> float:
+        """The alerts sent to ``owner_id`` since ``since``, a passive one counting
+        ``passive_weight`` and every other one 1 (LEX-3067 rate limit). A row sent
+        before levels were stored counts as passive when its detail says so."""
+
+    @abstractmethod
+    async def sounding_in_stream_since(self, owner_id: str, stream: str, since: datetime) -> int:
+        """How many sounding (not passive) alerts were sent to ``owner_id`` in
+        ``stream`` (the sender's named stream) since ``since`` (LEX-3067 stream cap)."""
 
     @abstractmethod
     async def prune_settled(self, before: datetime) -> int:

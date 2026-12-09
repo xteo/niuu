@@ -2416,6 +2416,45 @@ def test_resolve_notification_is_forwarded_and_tagged() -> None:
 
 
 @respx.mock
+def test_spoken_report_is_forwarded_to_the_named_node_and_tagged() -> None:
+    client = _client(
+        [
+            _instance("alpha", base_url="http://alpha", is_default=True),
+            _instance("beta", base_url="http://beta"),
+        ]
+    )
+    nid = "11111111-1111-1111-1111-111111111111"
+    route = respx.put(f"http://beta/api/v1/forge/notifications/{nid}/spoken").mock(
+        return_value=Response(200, json={"id": nid, "spoken_at": "2026-12-09T14:02:00Z"})
+    )
+
+    response = client.put(
+        f"/api/v1/forge/notifications/{nid}/spoken?instance_id=beta",
+        headers=_headers(),
+        json={"spoken_at": "2026-12-09T14:02:00Z"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["spoken_at"] == "2026-12-09T14:02:00Z"
+    assert response.json()["instance_id"] == "beta"
+    assert json.loads(route.calls.last.request.content) == {"spoken_at": "2026-12-09T14:02:00Z"}
+
+
+@respx.mock
+def test_spoken_report_refusals_pass_through() -> None:
+    client = _client([_instance("alpha", base_url="http://alpha", is_default=True)])
+    nid = "11111111-1111-1111-1111-111111111111"
+    respx.put(f"http://alpha/api/v1/forge/notifications/{nid}/spoken").mock(
+        return_value=Response(409, json={"detail": "carries no speak"})
+    )
+
+    response = client.put(f"/api/v1/forge/notifications/{nid}/spoken", headers=_headers())
+
+    assert response.status_code == 409
+    assert "carries no speak" in response.text
+
+
+@respx.mock
 def test_forge_health_is_forwarded_with_presented_file_usage() -> None:
     client = _client([_instance("alpha", base_url="http://alpha", is_default=True)])
     health = {

@@ -186,6 +186,25 @@ class TestHealthCheck:
         assert body["storage_watch"] == {"used_bytes": 85, "quota_bytes": 100, "percent": 85.0}
         assert body["notification_image_backfill"] == {"enabled": True, "mapped": 2}
 
+    def test_health_reports_speak_and_push_delivery_counters(self):
+        """LEX-3067: spoken reports and the push delivery rules are monitored."""
+        from types import SimpleNamespace
+
+        from fastapi.testclient import TestClient
+
+        from volundr.domain.services.notifications import SpeakReportStats
+
+        app = create_app()
+        app.state.notification_service = SimpleNamespace(
+            attachment_resolver=None, speak_stats=SpeakReportStats(reports=2, refused=1)
+        )
+        app.state.push_gateway = SimpleNamespace(
+            delivery_health=lambda: {"alerts_rate_silent": 3, "speak_holds_timed_out": 1}
+        )
+        body = TestClient(app).get("/health").json()
+        assert body["notification_speak"] == {"reports": 2, "duplicates": 0, "refused": 1}
+        assert body["push_delivery"] == {"alerts_rate_silent": 3, "speak_holds_timed_out": 1}
+
     def test_health_says_why_thumbnails_are_off(self):
         """LEX-3062 r1: a workspace that cannot be made turns rendering off, visibly."""
         from fastapi.testclient import TestClient

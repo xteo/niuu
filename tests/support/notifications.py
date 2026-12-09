@@ -354,6 +354,14 @@ class InMemoryNotificationRepository(NotificationRepository):
             rows, resolved_at=resolved_at, resolved_by=resolved_by, resolution=resolution
         )
 
+    async def mark_spoken(self, owner_id, notification_id, *, spoken_at) -> Notification | None:
+        for key, row in self.store.notifications.items():
+            if row.id == notification_id and row.owner_id == owner_id and row.spoken_at is None:
+                updated = row.model_copy(update={"spoken_at": spoken_at})
+                self.store.notifications[key] = updated
+                return updated
+        return None
+
     def _supersede(self, by: Notification) -> None:
         """As the projection transaction does: same owner, same stream, earlier seq."""
         for row in list(self.store.notifications.values()):

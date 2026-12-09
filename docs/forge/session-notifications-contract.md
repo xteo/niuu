@@ -487,6 +487,12 @@ that repeats the rules above.
 `session_notification` live event (§5); `null` when the notification has none. The
 MCP `list_notifications` summary includes it when set.
 
+**Spoken (LEX-3067).** A voice client that spoke it reports
+`PUT /notifications/{id}/spoken` (owner only, idempotent, first report wins; contract in
+`docs/operator/forge-notifications.md`, "Spoken reports"). The item then carries
+`spoken_at` (ISO-8601, `null` until reported; one of the rich keys of §14, absent while
+they are off) and the phone alert goes out passive.
+
 ## 14. Documents: attachments and the rich fields (shared, LEX-3057)
 
 The document is the notification: an agent attaches the file it made and one tap opens
@@ -599,7 +605,7 @@ refusals stay text only. The submit response is the item plus
 `attachment_receipts` in that shape.
 
 **Read.** Every item (feed, session list, submit, live event) carries `details`,
-`sensitivity`, `delivery`, `stream`, `supersedes`, `superseded_by` and
+`sensitivity`, `delivery`, `stream`, `supersedes`, `superseded_by`, `spoken_at` (§13) and
 `attachments: [{index, role, kind, name, mime, size, label, alt, content_url,
 thumb_url, poster, state, expires_at}]`. `thumb_url` and `poster` (`{w, h}`, the
 thumbnail's pixel size) are null until the attachment's thumbnail is rendered, and stay

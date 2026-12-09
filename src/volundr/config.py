@@ -943,7 +943,35 @@ class PushAlertsConfig(BaseModel):
     )
     rate_limit: NotificationRateLimit | None = Field(
         default_factory=lambda: NotificationRateLimit(max_count=30, window_seconds=3600),
-        description="At most max_count alerts per owner in any window_seconds; null disables.",
+        description=(
+            "At most max_count alerts per owner in any window_seconds, a passive one "
+            "weighing rate_passive_weight; an alert over it is downgraded to silent "
+            "(in the feed, no alert) and counted. null disables."
+        ),
+    )
+    rate_passive_weight: float = Field(
+        default=0.5,
+        gt=0,
+        le=1,
+        description="What a passive alert weighs against rate_limit (an alert weighs 1).",
+    )
+    stream_cap: NotificationRateLimit | None = Field(
+        default_factory=lambda: NotificationRateLimit(max_count=1, window_seconds=1800),
+        description=(
+            "At most max_count sounding alerts per sender-named stream (and owner) in any "
+            "window_seconds; the extras go passive. Critical severity and notifications "
+            "without a named stream are not capped. null disables."
+        ),
+    )
+    speak_hold_seconds: float = Field(
+        default=20.0,
+        ge=0,
+        description=(
+            "An alert whose speak priority is now waits this long after its creation for "
+            "the voice client's spoken report (PUT /notifications/{id}/spoken): spoken, "
+            "it goes out passive; no report, it alerts as usual. Must be below "
+            "max_age_seconds. 0: no hold. Notifications without speak are never held."
+        ),
     )
     quiet_hours: NotificationQuietHours | None = Field(
         default=None,
@@ -1013,6 +1041,11 @@ class PushAlertsConfig(BaseModel):
     def _ordered_backoff(self) -> "PushAlertsConfig":
         if self.backoff_base_seconds > self.backoff_max_seconds:
             raise ValueError("alerts.backoff_base_seconds must not exceed backoff_max_seconds")
+        if self.speak_hold_seconds >= self.max_age_seconds:
+            raise ValueError(
+                "alerts.speak_hold_seconds must be below max_age_seconds: a held alert "
+                "must be decided before the stale cut-off"
+            )
         return self
 
 
@@ -2200,6 +2233,21 @@ class PresentedFilesConfig(BaseModel):
         return self
 
 
+class NotificationSpeakConfig(BaseModel):
+    """Spoken reports from voice clients (LEX-3067, ``PUT /notifications/{id}/spoken``)."""
+
+    spoken_max_skew_seconds: float = Field(
+        default=60.0,
+        ge=0,
+        description=(
+            "A reported spoken_at must lie between the notification's creation and now, "
+            "give or take this many seconds (clock skew between the voice client's host "
+            "and Forge's). Outside it the report is refused with 422; a report without "
+            "spoken_at uses the time it arrives."
+        ),
+    )
+
+
 class NotificationsConfig(BaseModel):
     """Forge session notifications: the feed, the projection and external delivery.
 
@@ -2248,6 +2296,10 @@ class NotificationsConfig(BaseModel):
     images: NotificationImagesConfig = Field(default_factory=NotificationImagesConfig)
     attachments: NotificationAttachmentsConfig = Field(
         default_factory=NotificationAttachmentsConfig
+    )
+    speak: NotificationSpeakConfig = Field(
+        default_factory=NotificationSpeakConfig,
+        description="Spoken reports from voice clients (LEX-3067).",
     )
     storage_watch: NotificationStorageWatchConfig = Field(
         default_factory=NotificationStorageWatchConfig,

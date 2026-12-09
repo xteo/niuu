@@ -197,6 +197,8 @@ def row_to_notification(row: asyncpg.Record | dict) -> Notification:
         resolution=row.get("resolution"),
         # .get: rows from the migrated table always carry it (000099).
         superseded_by=row.get("superseded_by_notification_id"),
+        # .get: rows from the migrated table always carry it (000102).
+        spoken_at=row.get("spoken_at"),
     )
 
 
@@ -634,6 +636,21 @@ class PostgresNotificationRepository(NotificationRepository):
             scrub_text(resolution) if resolution is not None else None,
         )
         return await self._reread([row["id"] for row in rows])
+
+    async def mark_spoken(
+        self, owner_id: str, notification_id: UUID, *, spoken_at: datetime
+    ) -> Notification | None:
+        row = await self._pool.fetchrow(
+            "UPDATE forge_notifications SET spoken_at = $3 "
+            "WHERE owner_id = $1 AND id = $2 AND spoken_at IS NULL RETURNING id",
+            owner_id,
+            notification_id,
+            spoken_at,
+        )
+        if row is None:
+            return None
+        changed = await self._reread([row["id"]])
+        return changed[0] if changed else None
 
     async def resolve_correlated(
         self,

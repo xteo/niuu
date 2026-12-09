@@ -17,7 +17,7 @@ from typing import Any
 import asyncpg
 
 from volundr.adapters.outbound._jsonb import dumps_jsonb, scrub_text
-from volundr.domain.push import GuildNotification
+from volundr.domain.push import GuildNotification, InterruptionLevel
 from volundr.domain.push_ports import PushDelivery, PushDeliveryRepository, PushDeliveryStatus
 
 #: The single state row: this gateway reads one Guild.
@@ -33,8 +33,8 @@ ON CONFLICT (id) DO UPDATE
         updated_at = now()"""
 
 INSERT_DELIVERY_SQL = """INSERT INTO forge_push_deliveries
-    (instance_id, notification_id, owner_id, notified_at, payload)
-VALUES ($1, $2, $3, $4, $5::jsonb)
+    (instance_id, notification_id, owner_id, notified_at, payload, next_attempt_at)
+VALUES ($1, $2, $3, $4, $5::jsonb, COALESCE($6, now()))
 ON CONFLICT (instance_id, notification_id) DO NOTHING
 RETURNING notification_id"""
 
@@ -58,15 +58,25 @@ _CLAIM_GUARD = (
 )
 
 SETTLE_SQL = f"""UPDATE forge_push_deliveries
-SET status = $4, detail = $5, settled_at = now(), updated_at = now()
+SET status = $4, detail = $5, level = $6, settled_at = now(), updated_at = now()
 {_CLAIM_GUARD}"""
 
 RETRY_SQL = f"""UPDATE forge_push_deliveries
 SET next_attempt_at = $4, detail = $5, updated_at = now()
 {_CLAIM_GUARD}"""
 
-COUNT_SENT_SQL = """SELECT COUNT(*) FROM forge_push_deliveries
+# LEX-3067: a passive alert weighs $3, any other 1. Rows sent before 000102 have no
+# level; their detail ends in "(passive)" when they were passive.
+_PASSIVE_ROW = "(level = 'passive' OR (level IS NULL AND detail LIKE '%(passive)'))"
+
+RATE_USAGE_SQL = f"""SELECT COALESCE(
+    SUM(CASE WHEN {_PASSIVE_ROW} THEN $3::double precision ELSE 1.0 END), 0.0
+) FROM forge_push_deliveries
 WHERE owner_id = $1 AND status = 'sent' AND settled_at >= $2"""
+
+SOUNDING_IN_STREAM_SQL = f"""SELECT COUNT(*) FROM forge_push_deliveries
+WHERE owner_id = $1 AND status = 'sent' AND settled_at >= $3
+  AND payload->>'stream' = $2 AND NOT {_PASSIVE_ROW}"""
 
 # LEX-3059: the collapse id a superseding alert reuses. Rows recorded before the
 # gateway kept one collapsed under their question ref, else their own id.
@@ -122,8 +132,13 @@ class PostgresPushDeliveryRepository(PushDeliveryRepository):
         await self._pool.execute(SAVE_POSITIONS_SQL, STATE_ID, json.dumps(dict(positions)))
 
     async def record(
-        self, notifications: list[GuildNotification], positions: Mapping[str, int]
+        self,
+        notifications: list[GuildNotification],
+        positions: Mapping[str, int],
+        *,
+        due_at: Mapping[tuple[str, str], datetime] | None = None,
     ) -> list[GuildNotification]:
+        holds = due_at or {}
         fresh: list[GuildNotification] = []
         async with self._pool.acquire() as conn:
             async with conn.transaction():
@@ -135,6 +150,7 @@ class PostgresPushDeliveryRepository(PushDeliveryRepository):
                         notification.owner_id,
                         notification.created_at,
                         dumps_jsonb(notification.stored()),
+                        holds.get((notification.instance_id, notification.id)),
                     )
                     if inserted is not None:
                         fresh.append(notification)
@@ -162,9 +178,18 @@ class PostgresPushDeliveryRepository(PushDeliveryRepository):
     def _detail(self, detail: str) -> str:
         return str(scrub_text(detail[: self._max_detail_chars]))
 
-    async def settle(self, delivery: PushDelivery, status: PushDeliveryStatus, detail: str) -> bool:
+    async def settle(
+        self,
+        delivery: PushDelivery,
+        status: PushDeliveryStatus,
+        detail: str,
+        *,
+        level: InterruptionLevel | None = None,
+    ) -> bool:
         if status is PushDeliveryStatus.PENDING:
             raise ValueError("A delivery is settled as sent, suppressed, skipped or failed")
+        if (level is None) == (status is PushDeliveryStatus.SENT):
+            raise ValueError("A sent alert is settled with its level, and only a sent one")
         result = await self._pool.execute(
             SETTLE_SQL,
             delivery.notification.instance_id,
@@ -172,6 +197,7 @@ class PostgresPushDeliveryRepository(PushDeliveryRepository):
             delivery.attempts,
             status.value,
             self._detail(detail),
+            level.value if level is not None else None,
         )
         return result == "UPDATE 1"
 
@@ -209,8 +235,14 @@ class PostgresPushDeliveryRepository(PushDeliveryRepository):
         )
         return str(value) if value else None
 
-    async def count_sent_since(self, owner_id: str, since: datetime) -> int:
-        return int(await self._pool.fetchval(COUNT_SENT_SQL, owner_id, since) or 0)
+    async def rate_usage_since(
+        self, owner_id: str, since: datetime, *, passive_weight: float
+    ) -> float:
+        value = await self._pool.fetchval(RATE_USAGE_SQL, owner_id, since, float(passive_weight))
+        return float(value or 0)
+
+    async def sounding_in_stream_since(self, owner_id: str, stream: str, since: datetime) -> int:
+        return int(await self._pool.fetchval(SOUNDING_IN_STREAM_SQL, owner_id, stream, since) or 0)
 
     async def prune_settled(self, before: datetime) -> int:
         result = await self._pool.execute(PRUNE_SQL, before)

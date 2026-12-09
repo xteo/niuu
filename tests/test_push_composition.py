@@ -78,6 +78,14 @@ class TestDefaults:
         assert gateway.alerts.rate_limit.max_count == 30
         assert gateway.alerts.rate_limit.window_seconds == 3600
         assert gateway.alerts.quiet_hours is None
+        # LEX-3067 (design §8): passive at ½, 1 sounding alert per stream per 30 min,
+        # a 20 s speak hold.
+        assert gateway.alerts.rate_passive_weight == 0.5
+        assert (gateway.alerts.stream_cap.max_count, gateway.alerts.stream_cap.window_seconds) == (
+            1,
+            1800,
+        )
+        assert gateway.alerts.speak_hold_seconds == 20.0
         assert gateway.alerts.category == "FORGE_ACTIVITY"
         assert gateway.alerts.deep_link_base == "lexichat://activity"
         assert gateway.live_activity.stale_seconds == 28800
@@ -126,6 +134,11 @@ class TestValidation:
     def test_the_gateway_replaces_the_per_node_channel(self, tmp_path, extra):
         with pytest.raises(ValidationError, match="which the gateway replaces"):
             PushNotificationConfig(**push_config(write_p8(tmp_path)), **extra)
+
+    def test_the_speak_hold_must_end_before_the_stale_cut_off(self):
+        with pytest.raises(ValueError, match="speak_hold_seconds must be below max_age_seconds"):
+            PushAlertsConfig(speak_hold_seconds=900, max_age_seconds=900)
+        assert PushAlertsConfig(stream_cap=None, speak_hold_seconds=0).stream_cap is None
 
     def test_backoff_order(self):
         with pytest.raises(ValidationError, match="backoff_base_seconds must not exceed"):
@@ -208,6 +221,9 @@ class TestComposition:
         assert settings.alerts.low_priority_kinds == frozenset({"info"})
         assert settings.alerts.attention_kinds == frozenset({"error"})
         assert settings.alerts.rate_limit.max_count == 30
+        assert settings.alerts.rate_passive_weight == 0.5
+        assert settings.alerts.stream_cap.max_count == 1
+        assert settings.alerts.speak_hold_seconds == 20.0
         assert settings.live_activity.priority == 5
         assert settings.live_activity.start_enabled is True
         assert settings.live_activity.start_min_interval_seconds == 60

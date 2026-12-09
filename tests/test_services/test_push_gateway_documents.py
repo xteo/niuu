@@ -473,7 +473,7 @@ class TestDelivery:
         ).started()
         await h.push(note("n-a", seq=1, attachments=(doc(),)))
         assert await h.push(note("n-b", seq=2, delivery="passive", attachments=(doc(),))) == []
-        assert "Rate limit" in h.deliveries.row("n-b").detail
+        assert "Downgraded to silent by the rate limit" in h.deliveries.row("n-b").detail
         old = note("n-c", seq=3, created_at=h.clock.now - timedelta(seconds=901))
         assert await h.push(replace(old, attachments=(doc(),))) == []
         assert "Older than 900s" in h.deliveries.row("n-c").detail

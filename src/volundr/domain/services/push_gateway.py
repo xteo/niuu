@@ -47,10 +47,11 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from niuu.domain.notifications import NotificationSeverity, severity_rank
+from niuu.domain.notifications import NotificationSeverity, SpeakPriority, severity_rank
 from volundr.domain.models import DevicePlatform, DeviceToken, EventType
 from volundr.domain.notifications import NotificationQuietHours, NotificationRateLimit
 from volundr.domain.ports import EventBroadcaster, PushTokenRegistry
@@ -127,6 +128,29 @@ ALERTS_DISABLED = "Alerts are switched off (push.gateway.alerts.enabled)"
 ALREADY_READ = "Already read when the gateway picked it up"
 SILENT_DELIVERY = "Sent with delivery=silent: in the feed only, no alert"
 
+GONE_FROM_FEED = "No longer in its node's feed when its alert was decided"
+#: LEX-3067: why a sounding alert went passive (``_Decision.passive_by``).
+_PASSIVE_SPOKEN = "spoken"
+_PASSIVE_STREAM = "stream"
+
+
+class _Reread(StrEnum):
+    """What reading a notification again for its spoken time found (LEX-3067)."""
+
+    OK = "ok"
+    GONE = "gone"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class _Decision:
+    """How one alert goes out (LEX-3067): ``level`` ``None`` is silent (rate limit)."""
+
+    level: InterruptionLevel | None
+    passive_by: str
+    reason: str
+
+
 #: Tokens pushed on every new notification, whatever its kind. The alert token is
 #: among them for the silent background push.
 _SURFACE_KINDS = (
@@ -175,6 +199,15 @@ class AlertSettings:
     #: Ticket prefixes (``LEX``) whose key in a session name (``lex-3048-notify``)
     #: names the sender of an alert when no registered agent runs the session.
     ticket_prefixes: tuple[str, ...] = ("LEX",)
+    #: LEX-3067 (design §8): what a passive alert weighs against ``rate_limit`` (an
+    #: alert weighs 1). Over the limit an alert is downgraded to silent, not dropped.
+    rate_passive_weight: float = 0.5
+    #: At most ``max_count`` sounding alerts per sender-named stream in any
+    #: ``window_seconds``; the extras go passive. ``None``: no stream cap.
+    stream_cap: NotificationRateLimit | None = None
+    #: How long an alert whose ``speak`` priority is ``now`` waits, from its creation,
+    #: for the voice client's spoken report before it is decided. 0: no hold.
+    speak_hold_seconds: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.artifact_deep_link_base:
@@ -189,6 +222,13 @@ class AlertSettings:
             raise ValueError("alerts backoff_base_seconds must not exceed backoff_max_seconds")
         if not self.deep_link_base:
             raise ValueError("alerts deep_link_base must not be empty")
+        if not 0 < self.rate_passive_weight <= 1:
+            raise ValueError("alerts rate_passive_weight must be above 0 and at most 1")
+        if not 0 <= self.speak_hold_seconds < self.max_age_seconds:
+            raise ValueError(
+                "alerts speak_hold_seconds must be >= 0 and below max_age_seconds, so a "
+                "held alert is never decided after the stale cut-off"
+            )
 
 
 #: Kinds that still get the immediate Live Activity update while the show runs.
@@ -370,6 +410,16 @@ class PushGatewayStats:
     #: and new-shape alerts sent passive inside quiet hours instead of held back.
     alerts_superseded: int = 0
     alerts_quiet_passive: int = 0
+    #: LEX-3067 (design §8): alerts downgraded to silent by the rate limit, sent
+    #: passive by the stream cap, sent passive because a voice client spoke them,
+    #: alerts held for a spoken report, holds that ended with no report, and spoken
+    #: re-reads that failed (the alert was retried).
+    alerts_rate_silent: int = 0
+    alerts_stream_passive: int = 0
+    alerts_spoken_passive: int = 0
+    speak_holds: int = 0
+    speak_holds_timed_out: int = 0
+    speak_reread_failures: int = 0
     standby_links_too_old: int = 0
     last_tick_at: datetime | None = None
     last_error: str = ""
@@ -490,6 +540,9 @@ class PushGateway:
         self._restored_nodes: set[str] = set()
         #: Ticks that failed in a row: the loop backs off (LEX-3052 r2).
         self._failed_ticks = 0
+        #: LEX-3067: when each speak hold of this process ends, so the loop wakes then
+        #: instead of at the next poll (a restart falls back to the poll interval).
+        self._hold_ends: set[datetime] = set()
 
     # -- Lifecycle ---------------------------------------------------------
 
@@ -567,7 +620,8 @@ class PushGateway:
         if self._failed_ticks:
             return min(wait, self._backoff(self._failed_ticks))
         now = self._clock()
-        for due in self._show_due_times(now):
+        self._hold_ends = {end for end in self._hold_ends if end > now}
+        for due in [*self._show_due_times(now), *self._hold_ends]:
             wait = min(wait, max(0.0, (due - now).total_seconds()))
         return wait
 
@@ -797,11 +851,41 @@ class PushGateway:
             if not items and not advanced:
                 break
             items = await self._with_collapse_ids(items)
-            fresh.extend(await self._deliveries.record(items, advanced))
+            holds = self._speak_holds(items, now)
+            recorded = await self._deliveries.record(items, advanced, due_at=holds)
+            for item in recorded:
+                end = holds.get((item.instance_id, item.id))
+                if end is not None:
+                    self.stats.speak_holds += 1
+                    self._hold_ends.add(end)
+            fresh.extend(recorded)
             positions.update(advanced)
             # A full page may have more behind it: read those nodes again.
             nodes = [node for node, page in pages.items() if len(page.items) >= limit]
         return fresh
+
+    def _speak_holds(
+        self, items: list[GuildNotification], now: datetime
+    ) -> dict[tuple[str, str], datetime]:
+        """When each alert held for a spoken report is due (LEX-3067, design §8).
+
+        Only a notification whose ``speak`` priority is ``now`` and that is not spoken
+        yet is held: until ``speak_hold_seconds`` after its creation (after now when
+        the node sent no creation time), and not at all once that has passed. Since
+        the hold is shorter than ``max_age_seconds``, it never outlives the stale
+        cut-off. A notification without ``speak`` is never held.
+        """
+        hold = self._settings.alerts.speak_hold_seconds
+        if hold <= 0:
+            return {}
+        holds: dict[tuple[str, str], datetime] = {}
+        for item in items:
+            if item.speak_priority != SpeakPriority.NOW.value or item.spoken_at is not None:
+                continue
+            end = (item.created_at or now) + timedelta(seconds=hold)
+            if end > now:
+                holds[(item.instance_id, item.id)] = end
+        return holds
 
     async def _with_collapse_ids(self, items: list[GuildNotification]) -> list[GuildNotification]:
         """``items`` (in recorded order) with the ``apns-collapse-id`` each alert uses.
@@ -878,20 +962,24 @@ class PushGateway:
         if not devices:
             await self._settle(delivery, PushDeliveryStatus.SKIPPED, NO_ALERT_DEVICE)
             return
-        limit = alerts.rate_limit
-        if limit is not None:
-            since = now - timedelta(seconds=limit.window_seconds)
-            sent = await self._deliveries.count_sent_since(notification.owner_id, since)
-            if sent >= limit.max_count:
-                await self._settle(
-                    delivery,
-                    PushDeliveryStatus.SUPPRESSED,
-                    f"Rate limit: at most {limit.max_count} alerts per {limit.window_seconds}s",
-                )
-                return
+        reread, spoken_at = await self._spoken_now(delivery)
+        if reread is _Reread.FAILED:
+            return
+        if reread is _Reread.GONE:
+            await self._settle(delivery, PushDeliveryStatus.SUPPRESSED, GONE_FROM_FEED)
+            return
+        notification = replace(notification, spoken_at=spoken_at)
+        decision = await self._decide(notification, now)
+        if decision.level is None:
+            self.stats.alerts_rate_silent += 1
+            await self._settle(delivery, PushDeliveryStatus.SUPPRESSED, decision.reason)
+            return
+        level = decision.level
         thumbnail = None if notification.private else self._standby_thumbnail(notification)
         results = [
-            await self._send(device, self._alert_push(notification, device, now, thumbnail))
+            await self._send(
+                device, self._alert_push(notification, device, now, thumbnail, level=level)
+            )
             for device in devices
         ]
         accepted = sum(1 for result in results if result.accepted)
@@ -900,18 +988,23 @@ class PushGateway:
             self._media_sent.add(notification.id)
             self.stats.standby_thumbnails_attached += 1
         if accepted:
-            level = self._alert_level(notification, now)
             if level is InterruptionLevel.PASSIVE:
                 self.stats.alerts_passive += 1
             if self._quiet_passive(notification, now):
                 self.stats.alerts_quiet_passive += 1
+            if decision.passive_by == _PASSIVE_SPOKEN:
+                self.stats.alerts_spoken_passive += 1
+            elif decision.passive_by == _PASSIVE_STREAM:
+                self.stats.alerts_stream_passive += 1
             if notification.private:
                 self.stats.alerts_private += 1
             passive = " (passive)" if level is InterruptionLevel.PASSIVE else ""
+            why = f": {decision.reason}" if decision.reason else ""
             await self._settle(
                 delivery,
                 PushDeliveryStatus.SENT,
-                f"APNs accepted {accepted} of {len(results)} devices{passive}",
+                f"APNs accepted {accepted} of {len(results)} devices{passive}{why}",
+                level=level,
             )
             return
         detail = "APNs: " + "; ".join(sorted({result.describe() for result in results}))
@@ -1110,6 +1203,110 @@ class PushGateway:
             return InterruptionLevel.TIME_SENSITIVE
         return InterruptionLevel.ACTIVE
 
+    async def _spoken_now(self, delivery: PushDelivery) -> tuple[_Reread, datetime | None]:
+        """When the notification was spoken, read again from its node (LEX-3067).
+
+        A notification with ``speak`` that was not spoken when the gateway read it is
+        read again just before its alert is decided, since the voice client reports
+        after the gateway ingested it (above all after a speak hold). ``OK`` with the
+        spoken time (``None``: not spoken, or no ``speak``); ``GONE``: the node's feed
+        no longer has it; ``FAILED``: the node did not answer, and the alert was put
+        back for a retry with the usual backoff (never decided without knowing).
+        """
+        notification = delivery.notification
+        if notification.spoken_at is not None or notification.speak_priority is None:
+            return _Reread.OK, notification.spoken_at
+        node = notification.instance_id
+        try:
+            page = await self._feed.after(node, notification.seq - 1, limit=1)
+        except GuildFeedError as exc:
+            self.stats.speak_reread_failures += 1
+            detail = f"Could not read whether it was spoken: {exc}"
+            logger.warning("Push alert for notification %s: %s", notification.id, detail)
+            retry_at = self._clock() + timedelta(seconds=self._backoff(delivery.attempts))
+            if await self._deliveries.retry(delivery, detail=detail, retry_at=retry_at):
+                self.stats.alerts_retried += 1
+            else:
+                self.stats.stale_settles += 1
+            return _Reread.FAILED, None
+        current = next((item for item in page.items if item.id == notification.id), None)
+        if current is None:
+            return _Reread.GONE, None
+        if current.spoken_at is None and self._held(notification):
+            self.stats.speak_holds_timed_out += 1
+        return _Reread.OK, current.spoken_at
+
+    def _held(self, notification: GuildNotification) -> bool:
+        """Whether this notification's alert waited for a spoken report."""
+        return (
+            self._settings.alerts.speak_hold_seconds > 0
+            and notification.speak_priority == SpeakPriority.NOW.value
+        )
+
+    async def _decide(self, notification: GuildNotification, now: datetime) -> _Decision:
+        """How the alert goes out (LEX-3067, design §8), after the hold-back policy.
+
+        1. The notification's own level (:meth:`_alert_level`: delivery, kind, quiet
+           hours).
+        2. A sounding alert goes passive when a voice client already spoke it (no
+           double ding), else when its sender-named stream already sounded
+           ``stream_cap.max_count`` times in ``stream_cap.window_seconds`` (critical
+           severity is not capped; a notification without a named stream neither).
+        3. Rate limit: the owner's sent alerts in the window, a passive one weighing
+           ``rate_passive_weight``; when this one would take them over
+           ``rate_limit.max_count`` it is downgraded to silent (level ``None``): it
+           stays in the feed and the list, and the surfaces still refresh.
+        """
+        alerts = self._settings.alerts
+        level = self._alert_level(notification, now)
+        if level is None:
+            raise ValueError(f"Notification {notification.id} is delivered silently: no alert")
+        passive_by, reason = "", ""
+        if level is not InterruptionLevel.PASSIVE:
+            if notification.spoken_at is not None:
+                passive_by = _PASSIVE_SPOKEN
+                reason = f"spoken at {notification.spoken_at.isoformat()}"
+            elif alerts.stream_cap is not None and await self._stream_capped(notification, now):
+                cap = alerts.stream_cap
+                passive_by = _PASSIVE_STREAM
+                reason = (
+                    f"stream {notification.explicit_stream!r} already sounded "
+                    f"{cap.max_count} in {cap.window_seconds}s (push.gateway.alerts.stream_cap)"
+                )
+            if passive_by:
+                level = InterruptionLevel.PASSIVE
+        limit = alerts.rate_limit
+        if limit is None:
+            return _Decision(level, passive_by, reason)
+        since = now - timedelta(seconds=limit.window_seconds)
+        weight = alerts.rate_passive_weight
+        used = await self._deliveries.rate_usage_since(
+            notification.owner_id, since, passive_weight=weight
+        )
+        cost = weight if level is InterruptionLevel.PASSIVE else 1.0
+        if used + cost > limit.max_count:
+            return _Decision(
+                None,
+                "",
+                f"Downgraded to silent by the rate limit: {used:g} of {limit.max_count} alerts "
+                f"in {limit.window_seconds}s used, this one weighs {cost:g} (a passive one "
+                f"{weight:g}; push.gateway.alerts.rate_limit). It stays in the feed.",
+            )
+        return _Decision(level, passive_by, reason)
+
+    async def _stream_capped(self, notification: GuildNotification, now: datetime) -> bool:
+        cap = self._settings.alerts.stream_cap
+        stream = notification.explicit_stream
+        if cap is None or stream is None:
+            return False
+        if _severity(notification) is NotificationSeverity.CRITICAL:
+            return False
+        since = now - timedelta(seconds=cap.window_seconds)
+        sounded = await self._deliveries.sounding_in_stream_since(
+            notification.owner_id, stream, since
+        )
+        return sounded >= cap.max_count
+
     def sender_name(self, notification: GuildNotification) -> str | None:
         """Who an alert says it is from (LEX-3059): the registered agent's first alias,
         else a ticket key in the session name (``LEX-3048``, ``alerts.ticket_prefixes``),
@@ -1135,10 +1332,15 @@ class PushGateway:
         device: DeviceToken,
         now: datetime,
         thumbnail: dict[str, str] | None = None,
+        *,
+        level: InterruptionLevel | None = None,
     ) -> ApnsPush:
+        """The alert push; ``level`` is the gateway's decision (LEX-3067), else the
+        notification's own level (:meth:`_alert_level`)."""
         alerts = self._settings.alerts
         attention = notification.kind in alerts.attention_kinds
-        level = self._alert_level(notification, now)
+        if level is None:
+            level = self._alert_level(notification, now)
         if level is None:
             raise ValueError(f"Notification {notification.id} is delivered silently: no alert")
         passive = level is InterruptionLevel.PASSIVE
@@ -1240,9 +1442,14 @@ class PushGateway:
         )
 
     async def _settle(
-        self, delivery: PushDelivery, status: PushDeliveryStatus, detail: str
+        self,
+        delivery: PushDelivery,
+        status: PushDeliveryStatus,
+        detail: str,
+        *,
+        level: InterruptionLevel | None = None,
     ) -> None:
-        if not await self._deliveries.settle(delivery, status, detail):
+        if not await self._deliveries.settle(delivery, status, detail, level=level):
             self.stats.stale_settles += 1
             return
         match status:
@@ -2136,6 +2343,24 @@ class PushGateway:
     async def tokens_by_environment(self) -> dict[str, dict[str, int]]:
         """Registered tokens per APNs environment and kind: {"sandbox": {"alert": 1}}."""
         return await self._devices.count_by_environment()
+
+    def delivery_health(self) -> dict[str, int]:
+        """How alerts went out since start (``/health``): S3's passive, silent, private
+        and quiet-hours counters with LEX-3067's delivery-rule counters."""
+        stats = self.stats
+        return {
+            "alerts_sent": stats.alerts_sent,
+            "alerts_passive": stats.alerts_passive,
+            "alerts_silent": stats.alerts_silent,
+            "alerts_private": stats.alerts_private,
+            "alerts_quiet_passive": stats.alerts_quiet_passive,
+            "alerts_rate_silent": stats.alerts_rate_silent,
+            "alerts_stream_passive": stats.alerts_stream_passive,
+            "alerts_spoken_passive": stats.alerts_spoken_passive,
+            "speak_holds": stats.speak_holds,
+            "speak_holds_timed_out": stats.speak_holds_timed_out,
+            "speak_reread_failures": stats.speak_reread_failures,
+        }
 
     def status(self) -> dict[str, Any]:
         """What the gateway has done since it started (no tokens, no secrets)."""

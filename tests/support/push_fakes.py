@@ -17,6 +17,7 @@ from volundr.domain.push import (
     ApnsResult,
     GuildNotification,
     GuildQuestionEvent,
+    InterruptionLevel,
     PushEnvironment,
     PushTokenKind,
 )
@@ -359,6 +360,7 @@ class _Row:
     attempts: int = 0
     next_attempt_at: datetime = START
     settled_at: datetime | None = None
+    level: InterruptionLevel | None = None
 
 
 class FakePushDeliveryRepository(PushDeliveryRepository):
@@ -383,7 +385,11 @@ class FakePushDeliveryRepository(PushDeliveryRepository):
         self.positions.update(positions)
 
     async def record(
-        self, notifications: list[GuildNotification], positions: Mapping[str, int]
+        self,
+        notifications: list[GuildNotification],
+        positions: Mapping[str, int],
+        *,
+        due_at: Mapping[tuple[str, str], datetime] | None = None,
     ) -> list[GuildNotification]:
         fresh = []
         for notification in notifications:
@@ -391,7 +397,8 @@ class FakePushDeliveryRepository(PushDeliveryRepository):
             if key in self.rows:
                 continue
             now = self._clock()
-            self.rows[key] = _Row(notification=notification, created_at=now, next_attempt_at=now)
+            due = (due_at or {}).get(key, now)
+            self.rows[key] = _Row(notification=notification, created_at=now, next_attempt_at=due)
             fresh.append(notification)
         self.positions.update(positions)
         return fresh
@@ -455,11 +462,21 @@ class FakePushDeliveryRepository(PushDeliveryRepository):
             return None
         return row if row.attempts == delivery.attempts else None
 
-    async def settle(self, delivery: PushDelivery, status: PushDeliveryStatus, detail: str) -> bool:
+    async def settle(
+        self,
+        delivery: PushDelivery,
+        status: PushDeliveryStatus,
+        detail: str,
+        *,
+        level: InterruptionLevel | None = None,
+    ) -> bool:
+        if (level is None) == (status is PushDeliveryStatus.SENT):
+            raise ValueError("A sent alert is settled with its level, and only a sent one")
         row = self._claimed(delivery)
         if row is None:
             return False
         row.status, row.detail, row.settled_at = status, detail, self._clock()
+        row.level = level
         return True
 
     async def retry(self, delivery: PushDelivery, *, detail: str, retry_at: datetime) -> bool:
@@ -469,14 +486,29 @@ class FakePushDeliveryRepository(PushDeliveryRepository):
         row.detail, row.next_attempt_at = detail, retry_at
         return True
 
-    async def count_sent_since(self, owner_id: str, since: datetime) -> int:
-        return sum(
-            1
+    def _sent_since(self, owner_id: str, since: datetime) -> list[_Row]:
+        return [
+            row
             for row in self.rows.values()
             if row.notification.owner_id == owner_id
             and row.status is PushDeliveryStatus.SENT
             and row.settled_at is not None
             and row.settled_at >= since
+        ]
+
+    async def rate_usage_since(
+        self, owner_id: str, since: datetime, *, passive_weight: float
+    ) -> float:
+        return sum(
+            passive_weight if row.level is InterruptionLevel.PASSIVE else 1.0
+            for row in self._sent_since(owner_id, since)
+        )
+
+    async def sounding_in_stream_since(self, owner_id: str, stream: str, since: datetime) -> int:
+        return sum(
+            1
+            for row in self._sent_since(owner_id, since)
+            if row.notification.stream == stream and row.level is not InterruptionLevel.PASSIVE
         )
 
     async def prune_settled(self, before: datetime) -> int:

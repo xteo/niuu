@@ -1,0 +1,459 @@
+"""LEX-3067 (rich notifications S11, design §8): the push gateway's delivery rules.
+
+Rate limit with passive at a weight and a downgrade to silent, the per-stream cap,
+quiet hours, and the speak interplay (a spoken notification's alert goes passive;
+an alert with ``speak.priority=now`` waits a bounded time for the spoken report).
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta
+
+import pytest
+
+from tests.support.push_fakes import (
+    MINI,
+    THOR,
+    Clock,
+    FakeApns,
+    FakeDeviceRepository,
+    FakeGuildFeed,
+    FakePushDeliveryRepository,
+    alert_settings,
+    device,
+    gateway_settings,
+    guild_notification,
+)
+from volundr.domain.notifications import NotificationQuietHours, NotificationRateLimit
+from volundr.domain.push import GuildNotification, InterruptionLevel, PushTokenKind
+from volundr.domain.push_ports import GuildFeedError, PushDeliveryStatus
+from volundr.domain.services.push_gateway import GONE_FROM_FEED, PushGateway
+
+HOUR = NotificationRateLimit(max_count=30, window_seconds=3600)
+STREAM_CAP = NotificationRateLimit(max_count=1, window_seconds=1800)
+HOLD = 20.0
+
+
+class Harness:
+    def __init__(self, **alert_overrides) -> None:
+        self.clock = Clock()
+        self.feed = FakeGuildFeed()
+        self.devices = FakeDeviceRepository(self.clock)
+        self.deliveries = FakePushDeliveryRepository(self.clock)
+        self.apns = FakeApns()
+        self.gateway = PushGateway(
+            self.feed,
+            self.devices,
+            self.deliveries,
+            self.apns,
+            gateway_settings(alerts=alert_settings(**alert_overrides)),
+            clock=self.clock,
+        )
+        self._seq = 0
+
+    async def started(self) -> Harness:
+        self.feed.add_node(THOR)
+        self.feed.add_node(MINI)
+        await self.gateway.run_once()
+        self.devices.add(device("alert-1"))
+        return self
+
+    def note(self, **fields) -> GuildNotification:
+        """A fresh notification on Thor, created now, with the next seq."""
+        self._seq += 1
+        speak_priority = fields.pop("speak_priority", None)
+        spoken_at = fields.pop("spoken_at", None)
+        item = guild_notification(
+            f"n-{self._seq}", seq=self._seq, created_at=self.clock.now, **fields
+        )
+        return replace(item, speak_priority=speak_priority, spoken_at=spoken_at)
+
+    async def send(self, *items: GuildNotification) -> None:
+        self.feed.add(*items)
+        await self.gateway.run_once()
+
+    def spoken(self, notification_id: str, at: datetime) -> None:
+        """The voice client's report reached the node: its feed item now says so."""
+        items = self.feed.feeds[THOR]
+        for index, item in enumerate(items):
+            if item.id == notification_id:
+                items[index] = replace(item, spoken_at=at)
+
+    def levels(self) -> list[str]:
+        return [push.payload["aps"]["interruption-level"] for push in self.apns.of_type("alert")]
+
+    def status(self, notification_id: str) -> PushDeliveryStatus:
+        return self.deliveries.row(notification_id).status
+
+
+# -- Rate: 30 per hour, passive at ½, over the limit silent ----------------------------
+
+
+class TestRate:
+    async def test_the_31st_alert_is_downgraded_to_silent(self):
+        h = await Harness(rate_limit=HOUR).started()
+        await h.send(*(h.note() for _ in range(31)))
+
+        assert h.levels() == ["active"] * 30
+        row = h.deliveries.row("n-31")
+        assert row.status is PushDeliveryStatus.SUPPRESSED
+        assert row.detail.startswith("Downgraded to silent by the rate limit: 30 of 30")
+        assert "It stays in the feed" in row.detail
+        assert h.gateway.stats.alerts_rate_silent == 1
+        # Still in the feed and still refreshing the surfaces (widgets here).
+        assert any(item.id == "n-31" for item in h.feed.feeds[THOR])
+
+    async def test_the_silent_one_still_refreshes_the_surfaces(self):
+        h = await Harness(
+            rate_limit=NotificationRateLimit(max_count=1, window_seconds=3600)
+        ).started()
+        h.devices.add(device("widget-1", PushTokenKind.WIDGET))
+        await h.send(h.note())
+        h.clock.advance(301)  # past the widget throttle
+        widgets = len(h.apns.of_type("widgets"))
+
+        await h.send(h.note())
+
+        assert h.status("n-2") is PushDeliveryStatus.SUPPRESSED
+        assert len(h.apns.of_type("alert")) == 1
+        assert len(h.apns.of_type("widgets")) == widgets + 1
+
+    async def test_sixty_passive_alerts_fit_in_the_hour(self):
+        h = await Harness(rate_limit=HOUR).started()
+        await h.send(*(h.note(delivery="passive") for _ in range(61)))
+
+        assert h.levels() == ["passive"] * 60
+        assert h.status("n-61") is PushDeliveryStatus.SUPPRESSED
+        assert h.gateway.stats.alerts_rate_silent == 1
+
+    async def test_mixed_counts_weigh_passive_at_half(self):
+        h = await Harness(rate_limit=HOUR).started()
+        # 29 alerts + 1 passive = 29.5 of 30.
+        await h.send(*(h.note() for _ in range(29)), h.note(delivery="passive"))
+        assert len(h.levels()) == 30
+
+        # An alert would make 30.5: silent. A passive one makes 30.0: it fits.
+        await h.send(h.note())
+        assert h.status("n-31") is PushDeliveryStatus.SUPPRESSED
+        await h.send(h.note(delivery="passive"))
+        assert h.status("n-32") is PushDeliveryStatus.SENT
+        # Now full: even a passive one is silent.
+        await h.send(h.note(delivery="passive"))
+        assert h.status("n-33") is PushDeliveryStatus.SUPPRESSED
+        assert h.gateway.stats.alerts_rate_silent == 2
+
+    async def test_the_window_slides(self):
+        h = await Harness(
+            rate_limit=NotificationRateLimit(max_count=2, window_seconds=3600)
+        ).started()
+        await h.send(h.note())
+        h.clock.advance(1800)
+        await h.send(h.note(), h.note())
+        assert [h.status(f"n-{i}") for i in (1, 2, 3)] == [
+            PushDeliveryStatus.SENT,
+            PushDeliveryStatus.SENT,
+            PushDeliveryStatus.SUPPRESSED,
+        ]
+
+        # n-1 leaves the window: one alert fits again, a second does not.
+        h.clock.advance(1801)
+        await h.send(h.note(), h.note())
+        assert h.status("n-4") is PushDeliveryStatus.SENT
+        assert h.status("n-5") is PushDeliveryStatus.SUPPRESSED
+
+    async def test_the_limit_is_per_owner(self):
+        h = await Harness(
+            rate_limit=NotificationRateLimit(max_count=1, window_seconds=3600)
+        ).started()
+        h.devices.add(device("alert-other", owner_id="other"))
+        await h.send(h.note(), h.note(owner_id="other"))
+        assert h.status("n-1") is PushDeliveryStatus.SENT
+        assert h.status("n-2") is PushDeliveryStatus.SENT
+
+    async def test_no_rate_limit_never_downgrades(self):
+        h = await Harness(rate_limit=None).started()
+        await h.send(*(h.note() for _ in range(40)))
+        assert len(h.levels()) == 40
+
+    @pytest.mark.parametrize("weight", [0.0, 1.5])
+    def test_the_passive_weight_is_checked(self, weight):
+        with pytest.raises(ValueError, match="rate_passive_weight"):
+            alert_settings(rate_passive_weight=weight)
+
+
+# -- Per-stream cap: 1 sounding alert per stream per 30 min ------------------------------
+
+
+class TestStreamCap:
+    async def test_a_second_alert_in_the_stream_goes_passive(self):
+        h = await Harness(stream_cap=STREAM_CAP).started()
+        await h.send(h.note(stream="digests"))
+        h.clock.advance(600)
+        await h.send(h.note(stream="digests"))
+
+        assert h.levels() == ["active", "passive"]
+        (_, second) = h.apns.of_type("alert")
+        assert "sound" not in second.payload["aps"]
+        assert "stream 'digests' already sounded 1 in 1800s" in h.deliveries.row("n-2").detail
+        assert h.deliveries.row("n-2").level is InterruptionLevel.PASSIVE
+        assert h.gateway.stats.alerts_stream_passive == 1
+
+    async def test_different_streams_both_alert(self):
+        h = await Harness(stream_cap=STREAM_CAP).started()
+        await h.send(h.note(stream="digests"), h.note(stream="morning-brief"))
+        assert h.levels() == ["active", "active"]
+
+    async def test_after_the_window_it_alerts_again(self):
+        h = await Harness(stream_cap=STREAM_CAP).started()
+        await h.send(h.note(stream="digests"))
+        h.clock.advance(1801)
+        await h.send(h.note(stream="digests"))
+        assert h.levels() == ["active", "active"]
+
+    async def test_without_a_named_stream_it_is_not_capped(self):
+        h = await Harness(stream_cap=STREAM_CAP).started()
+        # The session default stream (stream = session id) is not a named stream.
+        await h.send(h.note(), h.note(), h.note(session_id=None))
+        assert h.levels() == ["active"] * 3
+        assert h.gateway.stats.alerts_stream_passive == 0
+
+    async def test_a_passive_alert_does_not_use_the_cap(self):
+        h = await Harness(stream_cap=STREAM_CAP).started()
+        await h.send(h.note(stream="digests", delivery="passive"), h.note(stream="digests"))
+        assert h.levels() == ["passive", "active"]
+
+    async def test_critical_breaks_through_the_cap(self):
+        h = await Harness(stream_cap=STREAM_CAP).started()
+        await h.send(h.note(stream="ops"), h.note(stream="ops", severity="critical"))
+        assert h.levels() == ["active", "active"]
+
+    async def test_the_cap_is_per_owner(self):
+        h = await Harness(stream_cap=STREAM_CAP).started()
+        h.devices.add(device("alert-other", owner_id="other"))
+        await h.send(h.note(stream="digests"), h.note(stream="digests", owner_id="other"))
+        assert h.levels() == ["active", "active"]
+
+    async def test_capped_passive_alerts_are_cheaper_for_the_rate(self):
+        h = await Harness(
+            stream_cap=STREAM_CAP,
+            rate_limit=NotificationRateLimit(max_count=2, window_seconds=3600),
+        ).started()
+        # 1 + ½ + ½ = 2: the third fits only because the cap made two passive.
+        await h.send(*(h.note(stream="digests") for _ in range(3)))
+        assert h.levels() == ["active", "passive", "passive"]
+
+    async def test_no_stream_cap_when_off(self):
+        h = await Harness(stream_cap=None).started()
+        await h.send(h.note(stream="digests"), h.note(stream="digests"))
+        assert h.levels() == ["active", "active"]
+
+
+# -- Quiet hours: alert → passive unless critical (S3 behaviour, confirmed) ----------------
+
+
+QUIET = NotificationQuietHours(start="06:00", end="07:00", timezone="UTC")
+
+
+class TestQuietHours:
+    async def test_an_explicit_alert_goes_passive(self):
+        h = await Harness(quiet_hours=QUIET).started()
+        await h.send(h.note(delivery="alert"))
+        assert h.levels() == ["passive"]
+        assert h.gateway.stats.alerts_quiet_passive == 1
+
+    async def test_critical_still_alerts(self):
+        h = await Harness(quiet_hours=QUIET).started()
+        await h.send(h.note(delivery="alert", severity="critical"))
+        assert h.levels() == ["active"]
+
+    async def test_the_old_shape_is_still_held_back(self):
+        # S3 r2 decision kept: an auto notification without documents is held back in
+        # quiet hours, as before rich notifications.
+        h = await Harness(quiet_hours=QUIET).started()
+        await h.send(h.note())
+        assert h.levels() == []
+        assert h.deliveries.row("n-1").detail.startswith("Quiet hours")
+
+    async def test_the_stale_cut_off_is_unchanged(self):
+        h = await Harness().started()
+        await h.send(replace(h.note(), created_at=h.clock.now - timedelta(seconds=901)))
+        assert h.levels() == []
+        assert "Older than 900s" in h.deliveries.row("n-1").detail
+
+
+# -- Speak: spoken → passive, a bounded hold for speak.priority=now ----------------------
+
+
+class TestSpeak:
+    async def test_spoken_before_the_push_goes_passive(self):
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now"))
+        assert h.levels() == []  # held for the spoken report
+        assert h.status("n-1") is PushDeliveryStatus.PENDING
+        assert h.gateway.stats.speak_holds == 1
+
+        h.clock.advance(5)
+        h.spoken("n-1", h.clock.now)
+        h.clock.advance(HOLD)
+        await h.gateway.run_once()
+
+        assert h.levels() == ["passive"]
+        (push,) = h.apns.of_type("alert")
+        assert "sound" not in push.payload["aps"]
+        row = h.deliveries.row("n-1")
+        assert row.level is InterruptionLevel.PASSIVE
+        assert "spoken at" in row.detail
+        assert h.gateway.stats.alerts_spoken_passive == 1
+        assert h.gateway.stats.speak_holds_timed_out == 0
+
+    async def test_no_report_within_the_hold_alerts(self):
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now", kind="decision"))
+        h.clock.advance(HOLD - 1)
+        await h.gateway.run_once()
+        assert h.levels() == []
+
+        h.clock.advance(1)
+        await h.gateway.run_once()
+
+        assert h.levels() == ["time-sensitive"]
+        assert h.gateway.stats.speak_holds_timed_out == 1
+        assert h.gateway.stats.alerts_spoken_passive == 0
+
+    async def test_a_report_after_the_push_sends_nothing_more(self):
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now"))
+        h.clock.advance(HOLD)
+        await h.gateway.run_once()
+        assert h.levels() == ["active"]
+
+        h.spoken("n-1", h.clock.now)
+        h.clock.advance(60)
+        await h.gateway.run_once()
+
+        assert h.levels() == ["active"]
+
+    async def test_a_notification_without_speak_is_never_held(self):
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note())
+        assert h.levels() == ["active"]
+        assert h.gateway.stats.speak_holds == 0
+
+    async def test_next_window_is_not_held_but_a_spoken_one_is_passive(self):
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="next_window"))
+        assert h.levels() == ["active"]
+        assert h.gateway.stats.speak_holds == 0
+
+        await h.send(h.note(speak_priority="next_window", spoken_at=h.clock.now))
+        assert h.levels() == ["active", "passive"]
+
+    async def test_already_spoken_when_read_is_not_held(self):
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now", spoken_at=h.clock.now))
+        assert h.levels() == ["passive"]
+        assert h.gateway.stats.speak_holds == 0
+
+    async def test_the_hold_counts_from_creation_so_a_late_read_is_not_held(self):
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        late = replace(h.note(speak_priority="now"), created_at=h.clock.now - timedelta(seconds=30))
+        await h.send(late)
+        assert h.levels() == ["active"]
+        assert h.gateway.stats.speak_holds == 0
+
+    async def test_a_hold_off_never_holds(self):
+        h = await Harness(speak_hold_seconds=0.0).started()
+        await h.send(h.note(speak_priority="now"))
+        assert h.levels() == ["active"]
+
+    async def test_the_loop_wakes_when_a_hold_ends(self):
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now"))
+        assert h.gateway._wait_seconds() == pytest.approx(HOLD)
+        h.clock.advance(HOLD + 1)
+        assert h.gateway._wait_seconds() == 30.0  # back to the poll interval
+
+    @pytest.mark.parametrize("hold", [900.0, 1200.0, -1.0])
+    def test_the_hold_must_end_before_the_stale_cut_off(self, hold):
+        with pytest.raises(ValueError, match="speak_hold_seconds"):
+            alert_settings(speak_hold_seconds=hold)
+
+    async def test_an_unreadable_node_retries_instead_of_guessing(self):
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now"))
+        h.clock.advance(HOLD)
+        h.feed.down[THOR] = GuildFeedError("node asleep")
+        await h.gateway.run_once()
+
+        assert h.levels() == []
+        assert h.status("n-1") is PushDeliveryStatus.PENDING
+        assert h.gateway.stats.speak_reread_failures == 1
+        assert "Could not read whether it was spoken" in h.deliveries.row("n-1").detail
+
+        del h.feed.down[THOR]
+        h.spoken("n-1", h.clock.now)
+        h.clock.advance(15)
+        await h.gateway.run_once()
+        assert h.levels() == ["passive"]
+
+    async def test_a_notification_gone_from_its_feed_is_not_alerted(self):
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now"))
+        h.feed.feeds[THOR].clear()
+        h.clock.advance(HOLD)
+        await h.gateway.run_once()
+        assert h.levels() == []
+        assert h.deliveries.row("n-1").detail == GONE_FROM_FEED
+
+    async def test_spoken_wins_over_the_rate_and_the_cap(self):
+        h = await Harness(
+            speak_hold_seconds=HOLD,
+            stream_cap=STREAM_CAP,
+            rate_limit=NotificationRateLimit(max_count=1, window_seconds=3600),
+        ).started()
+        await h.send(h.note(delivery="passive"))  # ½ used
+        await h.send(h.note(stream="digests", speak_priority="next_window", spoken_at=h.clock.now))
+        # Spoken makes it passive, so it costs ½ and fits.
+        assert h.levels() == ["passive", "passive"]
+        assert h.gateway.stats.alerts_spoken_passive == 1
+        assert h.gateway.stats.alerts_stream_passive == 0
+
+    def test_the_gateway_never_keeps_the_speak_text(self):
+        item = guild_notification("n-1")
+        parsed = GuildNotification.from_feed_item(
+            {
+                **item.stored(),
+                "speak": {"text": "Synthetic words to say", "priority": "now"},
+                "details": "Synthetic long details",
+                "spoken_at": "2026-10-02T06:41:00Z",
+            }
+        )
+        assert parsed.speak_priority == "now"
+        assert parsed.spoken_at is not None
+        stored = parsed.stored()
+        assert stored["speak"] == {"priority": "now"}
+        assert "Synthetic words" not in str(stored) and "Synthetic long" not in str(stored)
+        assert GuildNotification.from_feed_item(stored) == parsed
+
+
+class TestStatus:
+    async def test_the_counters_are_on_the_status(self):
+        h = await Harness().started()
+        status = h.gateway.status()
+        for key in (
+            "alerts_rate_silent",
+            "alerts_stream_passive",
+            "alerts_spoken_passive",
+            "speak_holds",
+            "speak_holds_timed_out",
+            "speak_reread_failures",
+        ):
+            assert status[key] == 0
+        assert set(h.gateway.delivery_health()) >= {
+            "alerts_passive",
+            "alerts_rate_silent",
+            "alerts_stream_passive",
+            "alerts_spoken_passive",
+            "speak_holds_timed_out",
+        }

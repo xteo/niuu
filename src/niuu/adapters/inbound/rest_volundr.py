@@ -3052,6 +3052,28 @@ def create_volundr_router(
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Invalid notification response")
         return _tag_notification(payload, instance)
 
+    @router.put("/notifications/{notification_id}/spoken")
+    async def report_notification_spoken(
+        request: Request,
+        notification_id: UUID,
+        body: dict[str, Any] | None = Body(default=None),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """A voice client spoke one notification, on the node that holds it (LEX-3067)."""
+        instance = await _notification_target(request, principal)
+        remote = await _proxy_to(
+            instance,
+            request,
+            method="PUT",
+            path=f"/notifications/{notification_id}/spoken",
+            body=body,
+        )
+        _ensure_remote_success(remote)
+        payload = _remote_json(remote)
+        if not isinstance(payload, dict):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Invalid notification response")
+        return _tag_notification(payload, instance)
+
     @router.post("/notifications/{notification_id}/answer")
     async def answer_question(
         request: Request,

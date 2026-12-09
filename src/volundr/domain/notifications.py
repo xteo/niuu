@@ -242,6 +242,8 @@ class NotificationAttachment(BaseModel):
 #: The feed keys rich notifications added (LEX-3057); absent while the flag is off.
 RICH_WIRE_KEYS = (
     "details",
+    #: LEX-3067: when a voice client spoke it (rich notifications S11).
+    "spoken_at",
     "sensitivity",
     "delivery",
     "stream",
@@ -278,6 +280,8 @@ class Notification(BaseModel):
     created_at: datetime
     image: NotificationImage | None = None
     speak: NotificationSpeak | None = None
+    #: When a voice client reported it spoke ``speak`` (LEX-3067); ``None`` until then.
+    spoken_at: datetime | None = None
     resolved_at: datetime | None = None
     resolved_by_notification_id: UUID | None = None
     resolution: str | None = None
@@ -380,7 +384,14 @@ class Notification(BaseModel):
         """
         data = self.model_dump(
             mode="json",
-            exclude={"dedupe_key", "metadata", "image", "attachments", "superseded_by"},
+            exclude={
+                "dedupe_key",
+                "metadata",
+                "image",
+                "attachments",
+                "superseded_by",
+                "spoken_at",
+            },
         )
         data["turn_id"] = self.turn_id
         data["resident_id"] = self.resident_id
@@ -405,6 +416,8 @@ class Notification(BaseModel):
         data["supersedes"] = self.supersedes
         data["superseded_by"] = str(self.superseded_by) if self.superseded_by else None
         data["attachments"] = [attachment.wire(self.id) for attachment in self.attachments]
+        # Serialised like every other time on the item (pydantic's JSON form).
+        data["spoken_at"] = self.model_dump(mode="json", include={"spoken_at"})["spoken_at"]
         return data
 
 
@@ -559,6 +572,10 @@ class NotificationNotFoundError(NotificationError):
 
 class NotificationValidationError(NotificationError, ValueError):
     """A request is well-formed but not acceptable (unknown sink, future cursor, ...)."""
+
+
+class NotificationNotSpokenError(NotificationError):
+    """A spoken report for a notification that carries no ``speak`` (LEX-3067)."""
 
 
 class NotificationReadStateConflictError(NotificationError):

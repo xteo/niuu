@@ -28,6 +28,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
 from fastapi.responses import FileResponse
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -72,6 +73,7 @@ from volundr.domain.notifications import (
     NotificationImageState,
     NotificationImageVariant,
     NotificationNotFoundError,
+    NotificationNotSpokenError,
     NotificationQuery,
     NotificationQuietHours,
     NotificationReadState,
@@ -140,6 +142,21 @@ class NotificationResolveRequest(BaseModel):
 
     resolution: str | None = Field(
         default=None, max_length=500, description="Why it is resolved, in a few words."
+    )
+
+
+class NotificationSpokenRequest(BaseModel):
+    """A voice client's report that it spoke a notification's ``speak`` (LEX-3067)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    spoken_at: AwareDatetime | None = Field(
+        default=None,
+        description=(
+            "When it was spoken (ISO 8601 with a timezone); omitted: the time the report "
+            "arrives. Must lie between the notification's creation and now, give or take "
+            "notifications.speak.spoken_max_skew_seconds."
+        ),
     )
 
 
@@ -266,6 +283,13 @@ class NotificationResponse(BaseModel):
         description=(
             "{text, priority: now|next_window}: what a voice client may say aloud for "
             "this notification and how soon; null when none. Forge never speaks it."
+        ),
+    )
+    spoken_at: datetime | None = Field(
+        default=None,
+        description=(
+            "When a voice client reported it spoke `speak` (LEX-3067; the app shows "
+            '"Spoken 14:02"); null until then. Once set, the phone alert goes out passive.'
         ),
     )
     resolved: bool = Field(
@@ -746,6 +770,50 @@ def create_notifications_router(
             )
         except NotificationNotFoundError as exc:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        state = await notification_service.get_read_state(principal)
+        read_ids = await notification_service.read_ids(principal, [notification])
+        return NotificationResponse.build(
+            notification,
+            state.read_through_seq,
+            read_ids,
+            instance_fields,
+            question_host,
+            rich=notification_service.attachments_enabled,
+            standby_link=standby_link,
+        )
+
+    @router.put(
+        "/notifications/{notification_id}/spoken",
+        response_model=NotificationResponse,
+        responses={
+            404: {"description": "No such notification of the caller"},
+            409: {"description": "The notification carries no speak"},
+            422: {"description": "spoken_at is outside the notification's life"},
+        },
+    )
+    async def report_spoken(
+        notification_id: UUID,
+        body: NotificationSpokenRequest | None = None,
+        principal: Principal = Depends(extract_principal),
+    ) -> NotificationResponse:
+        """A voice client spoke this notification's ``speak`` (LEX-3067).
+
+        Idempotent: the first report wins and a repeat answers the same item. Only the
+        owner may report, and only for a notification that carries ``speak``; another
+        owner's notification answers 404. Not open to session credentials. The changed
+        item is sent again on the live stream, and the push gateway sends the phone
+        alert passive once it is set (``docs/operator/forge-notifications.md``).
+        """
+        try:
+            notification = await notification_service.mark_spoken(
+                principal, notification_id, spoken_at=body.spoken_at if body else None
+            )
+        except NotificationNotFoundError as exc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        except NotificationNotSpokenError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+        except NotificationValidationError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
         state = await notification_service.get_read_state(principal)
         read_ids = await notification_service.read_ids(principal, [notification])
         return NotificationResponse.build(

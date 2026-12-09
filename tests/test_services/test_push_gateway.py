@@ -648,7 +648,11 @@ class TestAlerts:
             "n-3": "suppressed",
             "o-1": "sent",
         }
-        assert h.deliveries.row("n-3").detail == "Rate limit: at most 2 alerts per 3600s"
+        # LEX-3067: over the limit the alert is downgraded to silent, not sent.
+        assert h.deliveries.row("n-3").detail.startswith(
+            "Downgraded to silent by the rate limit: 2 of 2 alerts in 3600s used"
+        )
+        assert h.gateway.stats.alerts_rate_silent == 1
 
         # The window slides: an hour later the owner is alerted again.
         h.clock.advance(3601)

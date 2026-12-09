@@ -138,6 +138,16 @@ class NotificationRepository(ABC):
         """
 
     @abstractmethod
+    async def mark_spoken(
+        self, owner_id: str, notification_id: UUID, *, spoken_at: datetime
+    ) -> Notification | None:
+        """Record that a voice client spoke ``owner_id``'s notification (LEX-3067).
+
+        The first report wins: returns the row when this call set ``spoken_at``, and
+        ``None`` when it was already set or the row is not ``owner_id``'s.
+        """
+
+    @abstractmethod
     async def list_superseded_by(self, notification_id: UUID) -> list[Notification]:
         """The rows ``notification_id`` superseded when it was projected, in feed order."""
 

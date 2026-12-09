@@ -72,6 +72,7 @@ from volundr.domain.notifications import (
     NotificationImageState,
     NotificationImageVariant,
     NotificationNotFoundError,
+    NotificationNotSpokenError,
     NotificationQuery,
     NotificationReadState,
     NotificationRule,
@@ -241,6 +242,15 @@ def resident_notify_dedupe_key(
     return f"resident-notify:{_resident_anchor(resident_id, resident_session_id)}:{idempotency_key}"
 
 
+@dataclass
+class SpeakReportStats:
+    """Spoken reports since start (LEX-3067), for ``/health``."""
+
+    reports: int = 0
+    duplicates: int = 0
+    refused: int = 0
+
+
 class NotificationService(NotificationRecorder):
     """Projects, stores and serves Forge notifications."""
 
@@ -271,6 +281,8 @@ class NotificationService(NotificationRecorder):
         attachments: NotificationAttachmentResolver | None = None,
         thumbnails: NotificationThumbnailRepository | None = None,
         thumbnail_scheduler: NotificationThumbnailScheduler | None = None,
+        spoken_max_skew_seconds: float = 60.0,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if attention_retire_page_size < 1:
             raise ValueError("attention_retire_page_size must be positive")
@@ -280,6 +292,12 @@ class NotificationService(NotificationRecorder):
             timedelta(seconds=stale_after_seconds) if stale_after_seconds is not None else None
         )
         self._attention_retire_page_size = attention_retire_page_size
+        if spoken_max_skew_seconds < 0:
+            raise ValueError("spoken_max_skew_seconds must not be negative")
+        #: LEX-3067: how far a reported spoken time may lie outside [created, now].
+        self._spoken_skew = timedelta(seconds=spoken_max_skew_seconds)
+        self._clock = clock
+        self.speak_stats = SpeakReportStats()
         self._repository = repository
         self._rules = rule_repository
         self._deliveries = delivery_repository
@@ -1271,6 +1289,59 @@ class NotificationService(NotificationRecorder):
         for row in changed:
             await self._broadcast(row)
         return changed[0] if changed else await self._repository.get(notification_id)
+
+    async def mark_spoken(
+        self, principal: Principal, notification_id: UUID, *, spoken_at: datetime | None
+    ) -> Notification:
+        """A voice client reports it spoke the notification's ``speak`` (LEX-3067).
+
+        Only the owner's own notifications, and only one that carries ``speak``. The
+        first report wins: a repeat answers the stored row unchanged. ``spoken_at``
+        omitted is the time the report arrived; a given one must lie within
+        ``speak.spoken_max_skew_seconds`` of [the notification's creation, now]. The
+        changed row is sent again on the live stream so the app draws "Spoken 14:02";
+        the push gateway reads it when it decides the alert (passive once spoken).
+        """
+        notification = await self._repository.get(notification_id)
+        if notification is None or notification.owner_id != principal.user_id:
+            # Another owner's notification reads as missing: its existence is not told.
+            self.speak_stats.refused += 1
+            raise NotificationNotFoundError(f"Notification not found: {notification_id}")
+        if notification.speak is None:
+            self.speak_stats.refused += 1
+            raise NotificationNotSpokenError(
+                f"Notification {notification_id} carries no speak: there is nothing to speak"
+            )
+        if notification.spoken_at is not None:
+            self.speak_stats.duplicates += 1
+            return notification
+        now = self._clock()
+        at = now if spoken_at is None else spoken_at
+        if at.tzinfo is None:
+            self.speak_stats.refused += 1
+            raise NotificationValidationError("spoken_at must carry a timezone")
+        if at > now + self._spoken_skew or at < notification.created_at - self._spoken_skew:
+            self.speak_stats.refused += 1
+            raise NotificationValidationError(
+                f"spoken_at {at.isoformat()} is outside the notification's life "
+                f"({notification.created_at.isoformat()} to now, give or take "
+                f"{self._spoken_skew.total_seconds():g}s: "
+                "notifications.speak.spoken_max_skew_seconds); omit it to use the time "
+                "the report arrives"
+            )
+        changed = await self._repository.mark_spoken(
+            notification.owner_id, notification_id, spoken_at=at
+        )
+        if changed is None:
+            # A concurrent report won: answer what it stored.
+            self.speak_stats.duplicates += 1
+            current = await self._repository.get(notification_id)
+            if current is None:
+                raise NotificationNotFoundError(f"Notification not found: {notification_id}")
+            return current
+        self.speak_stats.reports += 1
+        await self._broadcast(changed)
+        return changed
 
     @property
     def instance_fields(self) -> dict[str, str]:

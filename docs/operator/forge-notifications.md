@@ -619,6 +619,81 @@ does not deliver or speak anything: the Lexi agent service reads the feed and de
 whether and when the phone speaks. The web shows a "Spoken" badge on such items.
 Field rules: `docs/forge/session-notifications-contract.md` §13.
 
+### Spoken reports (LEX-3067)
+
+When the voice client has spoken a notification's `speak`, it tells the node that
+recorded the notification. Forge stores the time once, serves it as `spoken_at` on
+every item (the app draws "Spoken 14:02"), and the push gateway then sends that
+notification's phone alert **passive** (no sound, no double ding).
+
+**Request**
+
+```
+PUT /api/v1/forge/notifications/{notification_id}/spoken
+Authorization: Bearer <the owner's token>      # user JWT or PAT; never a session credential
+Content-Type: application/json                 # the body is optional
+
+{"spoken_at": "2026-12-09T14:02:11Z"}          # optional; omitted = when the report arrives
+```
+
+- Send it to the node that recorded the notification. Through the Guild facade, add
+  `?instance_id=<the item's instance_id>` (without it the facade's default node is used),
+  as for `/resolve` and `/read`; the answer carries `instance_id`. A client talking to
+  the node's own `/api/v1/forge` needs no parameter.
+- `spoken_at`: ISO 8601 **with a timezone**. It must lie between the notification's
+  `created_at` and now, give or take `notifications.speak.spoken_max_skew_seconds`
+  (60 s by default). Prefer omitting it: Forge then stamps the time it received the
+  report. No other keys are accepted.
+- Only the owner may report (`owner_id` = the caller), and only for a notification that
+  carries `speak`.
+- Session credentials (`forge_session` tokens) are refused (403): an agent cannot claim
+  its own notification was heard.
+
+**Responses**
+
+| Status | When | Body |
+|---|---|---|
+| 200 | Stored, or already stored | The notification item (the feed shape) with `spoken_at` set |
+| 404 | No such notification, or it is another owner's (not told apart) | `{"detail": "Notification not found: …"}` |
+| 409 | The notification carries no `speak` | `{"detail": "… carries no speak …"}` |
+| 422 | `spoken_at` has no timezone, lies outside the window above, or the body has unknown keys | `{"detail": …}` naming `notifications.speak.spoken_max_skew_seconds` |
+| 401 / 403 | No credential / a session credential | |
+
+**Idempotency.** The first report wins. A repeat (with or without a different
+`spoken_at`) answers 200 with the stored item unchanged and sends nothing. Retrying a
+request that failed with a network error is therefore always safe. The first report
+re-sends the item on the live stream (`session_notification`), so open clients replace
+it; a repeat does not.
+
+**Ordering with the push.** The gateway may decide the alert before the report arrives.
+The rule is a short, bounded hold:
+
+1. A notification whose `speak.priority` is `now` and that is not spoken yet is held
+   until `push.gateway.alerts.speak_hold_seconds` (20 s by default) after its
+   `created_at`. One read later than that is not held at all. The hold must be below
+   `alerts.max_age_seconds` (900 s; start is refused otherwise), so it never runs past
+   the stale cut-off.
+2. When the hold ends (and for any notification with `speak`, held or not), the gateway
+   reads the item again from its node just before it decides. Spoken: the alert goes
+   **passive**. Not spoken: it alerts as usual, and `speak_holds_timed_out` counts it.
+   If the node does not answer that read, the alert is retried with the usual backoff
+   (`speak_reread_failures`), never decided blind.
+3. A report that arrives after the alert went out is stored and shown (`spoken_at`);
+   nothing is pushed again.
+4. A notification without `speak`, or with `priority: next_window`, is never held.
+
+For the voice client this means: report as soon as the words have been said (socket or
+CallKit). Within the hold the phone gets one quiet alert; later, the phone may already
+have rung once.
+
+`spoken_at` is one of the rich keys: while `notifications.attachments.enabled` is off
+the item keeps its old shape without it, the gateway cannot see a report, and alerts go
+out as usual (the report is still stored).
+
+**Speak text** is only ever the `speak.text` the agent sent. Forge never adds `details`,
+the body, or attachment content to it, and the push gateway never sees or stores the
+words (it keeps the priority and `spoken_at` only).
+
 ## Resolving notifications (LEX-1442)
 
 An alarm should stop alarming once its incident is over. A notification carries
@@ -1143,13 +1218,37 @@ owner. Nobody creates a delivery rule by hand: a registered alert token is the o
 - `kinds`: milestone, decision, attention and error by default. `info` and `reply_ready`
   do not alert unless listed; they still update the Live Activity and the widgets.
 - `min_severity` and `sources` narrow it further.
-- `rate_limit`: at most `max_count` alerts per owner in any `window_seconds` (30 per hour
-  by default; `null` disables).
 - `quiet_hours`: `start`, `end`, `timezone` and `allow_min_severity`, with the meaning
   they have on a delivery rule: inside the window only notifications at or above
-  `allow_min_severity` alert.
+  `allow_min_severity` (critical by default) alert. A notification sent with an explicit
+  `delivery` or with documents goes **passive** inside the window instead of being held
+  back (counted as `alerts_quiet_passive`); an old-shape one (`delivery: auto`, no
+  documents) is held back as before.
 - `max_age_seconds`: a notification older than this when the gateway reads it is not
-  alerted. One the reader already read is not alerted either.
+  alerted (900 s). One the reader already read is not alerted either.
+
+Then, for an alert that passes (LEX-3067, design §8), in this order:
+
+1. **Spoken → passive.** A notification a voice client already spoke goes out passive
+   (`alerts_spoken_passive`). See [Spoken reports](#spoken-reports-lex-3067) for the
+   bounded `speak_hold_seconds` hold.
+2. **Per-stream cap** (`stream_cap`, default `{max_count: 1, window_seconds: 1800}`): at
+   most one *sounding* (not passive) alert per owner and sender-named `stream` in any
+   30 minutes; the extras go passive (`alerts_stream_passive`). A notification without a
+   named stream (the session default) and a `critical` one are not capped. `null`
+   disables.
+3. **Rate limit** (`rate_limit`, default 30 per hour per owner). A passive alert weighs
+   `rate_passive_weight` (½), any other 1, so 30 alerts or 60 passive ones fit in an
+   hour. An alert that would take the owner over the limit is **downgraded to silent**:
+   no APNs alert, but it stays in the feed and the list, and the Live Activity, widget
+   and background refresh still run for it. Its delivery row says
+   "Downgraded to silent by the rate limit: …" and `alerts_rate_silent` counts it.
+   (Before LEX-3067 the same alert was settled "Rate limit: …" with every alert counting
+   1; it was also only kept out of APNs, never out of the feed.) `null` disables.
+
+The counters are on `GET /push/status` and, with S3's passive/silent/private ones, under
+`push_delivery` on `/health`. The spoken reports are counted under `notification_speak`
+(`reports`, `duplicates`, `refused`).
 
 These alerts do not go through the delivery outbox, so owner rules
 (`/notifications/rules`) and `GET /notifications/{id}/deliveries` do not apply to them.
@@ -1247,6 +1346,8 @@ notifications:
     body_chars: 280          # <= 4000 (protocol limit)
   default_page_size: 50
   max_page_size: 200
+  speak:
+    spoken_max_skew_seconds: 60   # LEX-3067: a reported spoken_at may lie this far outside [created, now]
   public_web_url: ""         # deep-link origin; empty = the host's public origin
   host_label: ""             # host name shown in messages; empty = the URL's hostname
   session_link_path: /volundr/session/{session_id}#notification-{notification_id}
@@ -1332,7 +1433,10 @@ push:
       body_chars: 280
       expiration_seconds: 3600
       max_age_seconds: 900
-      rate_limit: {max_count: 30, window_seconds: 3600}   # null = none
+      rate_limit: {max_count: 30, window_seconds: 3600}   # null = none; over it: silent
+      rate_passive_weight: 0.5     # a passive alert counts ½ against rate_limit
+      stream_cap: {max_count: 1, window_seconds: 1800}    # sounding alerts per named stream; null = none
+      speak_hold_seconds: 20       # speak.priority=now waits this long for the spoken report; < max_age_seconds
       quiet_hours: null            # {start: "23:00", end: "07:00", timezone: Europe/Paris,
                                    #  allow_min_severity: critical}
       category: FORGE_ACTIVITY
@@ -1411,6 +1515,12 @@ rows); the bytes, type and poster size go in the `thumb`, `thumb_mime`, `poster_
 additive: rows recorded before it read as `none`. Upstream `dev` numbers different
 migrations 000100 and up; reconcile through `migrations/lineage-aliases.json` when this
 lineage is rebased.
+
+Migration `000102_forge_push_delivery_rules` (LEX-3067) adds `spoken_at` to
+`forge_notifications` (null until a voice client reports) and `level` to
+`forge_push_deliveries` (`passive`, `active` or `time-sensitive` on a sent alert, with a
+check; null on rows sent before it, which the rate limit reads as passive when their
+detail ends in "(passive)"). Both are additive and nullable; down drops them.
 
 Migration `000101_forge_storage_watch` adds `forge_storage_watch`, one row per watched
 store (`presented_files`): whether the info notice is armed, the crossings and notices

@@ -376,6 +376,7 @@ def _create_notification_service(
         attachments=attachment_resolver,
         thumbnails=thumbnails.repository if thumbnails else None,
         thumbnail_scheduler=thumbnails.worker if thumbnails else None,
+        spoken_max_skew_seconds=config.speak.spoken_max_skew_seconds,
     )
     return service, image_worker, thumbnails
 
@@ -2297,6 +2298,14 @@ def create_app(
         backfill = getattr(app.state, "notification_image_backfill", None)
         if backfill is not None:
             health["notification_image_backfill"] = backfill.health()
+        speak = getattr(service, "speak_stats", None) if service is not None else None
+        if speak is not None:
+            # Spoken reports taken, repeats and refusals (LEX-3067).
+            health["notification_speak"] = asdict(speak)
+        gateway = getattr(app.state, "push_gateway", None)
+        if gateway is not None:
+            # Passive, silent, rate-downgraded, stream-capped, spoken, held (LEX-3067).
+            health["push_delivery"] = gateway.delivery_health()
         return health
 
     return app
