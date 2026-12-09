@@ -345,7 +345,9 @@ def test_a_revisited_page_and_its_wrapped_answer_still_match():
     plan = TmuxInteractiveTransport._question_page_plan(BIKE[0])
     revisited = screen("s06-colour-revisited")
     assert TmuxInteractiveTransport._question_page_matches(revisited, plan)
-    assert TmuxInteractiveTransport._question_row_text(revisited, 3) == COLOUR_TEXT
+    shown = TmuxInteractiveTransport._question_row_text(revisited, 3)
+    assert shown.split("\n")[0].endswith("hundred and")  # the "✔" left the wrapped row
+    assert TmuxInteractiveTransport._same_text(shown, COLOUR_TEXT)
     size = TmuxInteractiveTransport._question_page_plan(BIKE[1])
     assert TmuxInteractiveTransport._question_page_matches(screen("s05-size-revisited"), size)
 

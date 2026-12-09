@@ -169,6 +169,15 @@ _RECOVERY_SETTLED = "settled"
 _RECOVERY_LIVE = "live"
 _RECOVERY_GONE = "gone"
 _RECOVERY_UNKNOWN = "unknown"
+#: An uncertain card built from the screen whose menu Claude replaced with another one:
+#: the stale card is closed and the menu on screen gets its own card.
+_RECOVERY_REPLACED = "replaced"
+#: The full-width rule Claude draws above and below its chat composer and above a
+#: permission dialog (a run of "─"). A dashed "╌" rule inside a dialog is not one.
+_COMPOSER_RULE_RE = re.compile(r"^\s*─{8,}\s*$")
+#: The tab bar a multi-question menu draws on every page, its review page included:
+#: "←  ☐ Colour  ☐ Size  ✔ Submit  →".
+_QUESTION_TAB_BAR_RE = re.compile(r"^\s*←\s.*\s→\s*$")
 #: What the pane shows for an open native control: its menu (``live``), the empty chat
 #: composer and no menu (``gone``), or neither / both (``unknown``, never cleared).
 MENU_LIVE = "live"
@@ -2559,6 +2568,8 @@ class TmuxInteractiveTransport(CLITransport):
                 # A message's close confirmed after its delivery gave up (LEX-2016).
                 await self._settle_closing_question(request_id, question, trigger="tool_result")
                 return
+            if await self._settle_planned_answer(request_id, question):
+                return
             await self._resolve_tty_answer(
                 request_id,
                 "completed_elsewhere",
@@ -2588,7 +2599,28 @@ class TmuxInteractiveTransport(CLITransport):
                 decision="completed_elsewhere",
             )
             return
+        if await self._settle_planned_answer(request_id, pending):
+            return
         await self._resolve_tty_answer(request_id, "completed_elsewhere", accepted=False)
+
+    async def _settle_planned_answer(self, request_id: str | None, pending: dict[str, Any]) -> bool:
+        """Settle a card as answered when Claude's record matches the answer Skuld drove.
+
+        Plans survive a recovery that found the menu gone (the keys most likely
+        landed), so a record that arrives later is that answer, not one from the
+        terminal (LEX-3081 review).
+        """
+        plans = pending.get("answer_plans")
+        result = pending.get("native_result")
+        if (
+            not plans
+            or not isinstance(result, dict)
+            or not self._result_matches_plans(result, plans)
+        ):
+            return False
+        self._native_control_counts["uncertain.settled_late"] += 1
+        await self._resolve_tty_answer(request_id, "answered")
+        return True
 
     def _unbound_permission_for(self, payload: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
         """A main-agent permission card with no tool id, for this exact tool call.
@@ -3402,6 +3434,11 @@ class TmuxInteractiveTransport(CLITransport):
                 raise ValueError(
                     "The native Claude question had already completed; this answer was not sent"
                 )
+            if outcome == _RECOVERY_REPLACED:
+                raise ValueError(
+                    "Claude's terminal now shows a different menu; this card was closed and "
+                    "the menu on screen has its own card. No keys were sent"
+                )
             if outcome != _RECOVERY_LIVE:
                 raise ControlRecoveryError(
                     "Claude's menu for this question is not on screen, so it cannot be "
@@ -3687,13 +3724,9 @@ class TmuxInteractiveTransport(CLITransport):
             self._native_control_counts["uncertain.settled"] += 1
             return _RECOVERY_SETTLED
         if pending.get("generic"):
-            text = await self._capture_pane_text(self._target_pane(pane_id))
-            menu = self._generic_menu(text)
-            if menu is not None and menu["signature"] == pending.get("menu_signature"):
-                return await self._reopen_uncertain(request_id, pending, _RECOVERY_LIVE)
-            if self._native_menu_state(text) == MENU_GONE:
-                return await self._reopen_uncertain(request_id, pending, _RECOVERY_GONE)
-            return _RECOVERY_UNKNOWN
+            return await self._recover_uncertain_generic(
+                request_id, pending, trigger=trigger, pane_id=pane_id
+            )
         proof = bool(pending.get("native_tool_use_id") and pending.get("native_session_id"))
         # A key whose send failed may still land: Claude gets the render window to
         # record a result before a menu still on screen counts as unanswered.
@@ -3718,11 +3751,44 @@ class TmuxInteractiveTransport(CLITransport):
             return await self._reopen_uncertain(request_id, pending, _RECOVERY_GONE)
         return _RECOVERY_UNKNOWN
 
+    async def _recover_uncertain_generic(
+        self, request_id: str, pending: dict[str, Any], *, trigger: str, pane_id: str | None
+    ) -> str:
+        """The screen decides an uncertain card built from the screen: its own menu
+        reopens it, the empty composer hands it to the absent checks, and another menu
+        that two captures agree on replaces it (the stale card closes, the menu on
+        screen gets its own card), so answers and messages are not refused for good."""
+        text = await self._capture_pane_text(self._target_pane(pane_id))
+        menu = self._generic_menu(text)
+        if menu is not None and menu["signature"] == pending.get("menu_signature"):
+            return await self._reopen_uncertain(request_id, pending, _RECOVERY_LIVE)
+        if self._native_menu_state(text) == MENU_GONE:
+            return await self._reopen_uncertain(request_id, pending, _RECOVERY_GONE)
+        if menu is None:
+            return _RECOVERY_UNKNOWN
+        await asyncio.sleep(self._menu_poll_step_s)
+        again = self._generic_menu(await self._capture_pane_text(self._target_pane(pane_id)))
+        if again is None or again["signature"] != menu["signature"]:
+            return _RECOVERY_UNKNOWN
+        self._native_control_counts[f"uncertain.{_RECOVERY_REPLACED}"] += 1
+        await self._dismiss_tty_prompt(
+            request_id,
+            DISMISS_MENU_NOT_SHOWN,
+            trigger=trigger,
+            detail="its answer was uncertain and a different menu replaced it",
+        )
+        await self._open_generic_card(again, trigger=f"recovery:{trigger}")
+        return _RECOVERY_REPLACED
+
     async def _reopen_uncertain(
         self, request_id: str, pending: dict[str, Any], outcome: str
     ) -> str:
         pending.pop("answer_uncertain", None)
-        pending.pop("answer_plans", None)
+        if outcome == _RECOVERY_LIVE:
+            # The menu is still waiting, so nothing was submitted: a new answer brings
+            # its own plans. A gone menu keeps them, so Claude's record arriving later
+            # still settles the card as this answer (LEX-3081 review).
+            pending.pop("answer_plans", None)
         self._native_control_counts[f"uncertain.{outcome}"] += 1
         logger.warning(
             "Native control %s: its uncertain answer did not reach Claude (menu %s); the "
@@ -4078,18 +4144,35 @@ class TmuxInteractiveTransport(CLITransport):
         return [(digit, cls._answered_label(label)) for digit, label in cls._menu_rows(screen)]
 
     @staticmethod
-    def _same_text(left: str, right: str) -> bool:
-        """Text equal once whitespace is ignored: Claude may wrap a row mid-word."""
-        return "".join(left.split()) == "".join(right.split())
+    def _same_text(shown: str, typed: str) -> bool:
+        """Whether a custom row (`_question_row_text`, one line per wrapped line) shows
+        exactly ``typed``.
+
+        Claude wraps a long row at a space, which it drops, or inside a word, so each
+        line break stands for the whitespace there or for nothing. Everything else must
+        match character for character: "ab c" is not "a bc".
+        """
+        text = typed.strip()
+        position = 0
+        for index, line in enumerate(shown.split("\n")):
+            part = line.strip()
+            if index:
+                while position < len(text) and text[position].isspace():
+                    position += 1
+            if not text.startswith(part, position):
+                return False
+            position += len(part)
+        return position == len(text)
 
     @classmethod
     def _question_row_text(cls, screen: str, digit: int) -> str | None:
-        """The whole text of a question's custom-answer row, wrapped lines included.
+        """The whole text of a question's custom-answer row, one line per wrapped line.
 
         Claude Code 2.1.331 wraps a long typed answer onto indented lines under its
         row. That row has no description, so every following line up to the next row,
         the Submit row, a rule or a blank line is its text. The checkbox and the
-        answered mark are removed.
+        answered mark are removed. Lines are joined with a newline, so `_same_text` can
+        tell a wrap from a space typed in the text.
         """
         lines = screen.splitlines()
         start = None
@@ -4113,7 +4196,7 @@ class TmuxInteractiveTransport(CLITransport):
                 break
             # The answered mark sits at the end of the row's first line when it wraps.
             parts.append(cls._answered_label(stripped))
-        return re.sub(r"^\[[ ✔xX]\]\s+", "", " ".join(parts))
+        return re.sub(r"^\[[ ✔xX]\]\s+", "", "\n".join(parts))
 
     @staticmethod
     def _focused_line(screen: str) -> str | None:
@@ -4663,6 +4746,10 @@ class TmuxInteractiveTransport(CLITransport):
         rows = cls._normalize_terminal_rows(text)
         if not rows:
             return MENU_UNKNOWN
+        framed = cls._composer_rows(rows)
+        if any(not cls._is_empty_prompt_row(rows[index]) for index in framed):
+            # Text typed in the composer ("❯ 1. first thing" reads like a menu row).
+            return MENU_UNKNOWN
         menu = cls._menu_rows("\n".join(rows))
         shaped = bool(menu) and (
             cls._permission_menu_digit("allow", menu) is not None
@@ -4670,12 +4757,45 @@ class TmuxInteractiveTransport(CLITransport):
             or any(_SELECTED_MENU_ROW_RE.match(row) for row in rows)
             or bool(_QUESTION_MENU_FOOTER_RE.match(rows[-1]))
         )
-        composer = any(cls._is_empty_prompt_row(row) for row in rows)
+        composer = bool(framed) or any(cls._is_empty_prompt_row(row) for row in rows)
         if shaped and not composer:
             return MENU_LIVE
         if composer and not shaped:
             return MENU_GONE
         return MENU_UNKNOWN
+
+    @staticmethod
+    def _composer_rows(rows: list[str]) -> list[int]:
+        """The rows that are Claude's chat composer: a "❯" row right under a full-width
+        rule whose text (wrapped lines included) ends at the next such rule.
+
+        A menu's focused "Chat about this" row also sits right under a rule, but a
+        blank line and the key-help footer follow it, never a rule.
+        """
+        found: list[int] = []
+        for index, row in enumerate(rows):
+            if not row.lstrip().startswith("❯") or index == 0:
+                continue
+            if not _COMPOSER_RULE_RE.match(rows[index - 1]):
+                continue
+            for after in rows[index + 1 :]:
+                if _COMPOSER_RULE_RE.match(after):
+                    found.append(index)
+                    break
+                if not after.strip():
+                    break
+        return found
+
+    @classmethod
+    def _real_menu_shape(cls, rows: list[str], menu: list[tuple[int, str]]) -> bool:
+        """Whether the screen is drawn like one of Claude's own menus (LEX-3081 review):
+        a question page's key-help footer, a permission menu's rows, or the question tab
+        bar (the review page has neither footer nor permission rows)."""
+        return bool(menu) and (
+            bool(_QUESTION_MENU_FOOTER_RE.match(rows[-1]))
+            or cls._permission_menu_shape(menu)
+            or any(_QUESTION_TAB_BAR_RE.match(row) for row in rows)
+        )
 
     async def _observe_native_menu(self) -> str:
         """Watch the main pane for the menu render window; ``gone`` only if it stayed gone.
@@ -4856,7 +4976,7 @@ class TmuxInteractiveTransport(CLITransport):
                 self._native_control_counts["uncertain.proof_unreadable"] += 1
                 logger.error("Question %s: its answer proof is unreadable", rid, exc_info=True)
                 continue
-            if outcome == _RECOVERY_SETTLED:
+            if outcome in {_RECOVERY_SETTLED, _RECOVERY_REPLACED}:
                 retired.append(rid)
         candidates = [
             (rid, pending)
@@ -4882,7 +5002,11 @@ class TmuxInteractiveTransport(CLITransport):
                     logger.error("Question %s: its close proof is unreadable", rid, exc_info=True)
                 continue
             if await self._permission_result_in_transcript(rid, pending):
-                if self._pending_tty_prompts.get(rid) is pending:
+                still_open = self._pending_tty_prompts.get(rid) is pending
+                if still_open and await self._settle_planned_answer(rid, pending):
+                    retired.append(rid)
+                    continue
+                if still_open:
                     declined = (pending.get("native_result") or {}).get("rejected")
                     await self._dismiss_tty_prompt(
                         rid,
@@ -5133,16 +5257,23 @@ class TmuxInteractiveTransport(CLITransport):
     def _generic_menu(cls, text: str) -> dict[str, Any] | None:
         """A live Claude menu read from the screen, as one question (LEX-3081).
 
-        Its rows are the options, except a custom-answer row ("Type something"), which
-        needs typing. A menu of checkboxes is a multi-select question whose options are
-        its boxes. The question is the text block right above the rows. None when the
-        screen shows no live menu or no row can be read.
+        Only a screen drawn like one of Claude's own menus counts (`_real_menu_shape`):
+        text typed in the composer never does. A permission menu's question is its
+        whole dialog (the tool, the command or target, "Do you want to proceed?"), so
+        the card shows what it approves and a different command is a different menu.
+        A question page's question is the text right above its rows; its custom-answer
+        row (the last row above the rule, "Type something." or the text typed in it)
+        needs typing and is not an option. A page of checkboxes is a multi-select
+        question. None when the screen shows no such menu or no row can be read.
         """
         if cls._native_menu_state(text) != MENU_LIVE:
             return None
         lines = cls._normalize_terminal_rows(text)
+        if not cls._real_menu_shape(lines, cls._menu_rows("\n".join(lines))):
+            return None
+        permission = cls._permission_menu_shape(cls._menu_rows("\n".join(lines)))
         starts = [i for i, line in enumerate(lines) if "☐" in line or "☒" in line]
-        if starts:
+        if starts and not permission:
             lines = lines[starts[-1] :]
         rows = cls._menu_rows("\n".join(lines))
         if not rows:
@@ -5152,14 +5283,12 @@ class TmuxInteractiveTransport(CLITransport):
             for index in range(len(lines) - 1, -1, -1)
             if (m := _MENU_ROW_RE.match(lines[index])) and int(m.group(1)) == rows[0][0]
         )
-        above: list[str] = []
-        for line in reversed(lines[:first]):
-            stripped = TmuxInteractiveTransport._strip_question_border(line)
-            if not stripped or stripped.startswith("─") or "☐" in line or "☒" in line:
-                if above:
-                    break
-                continue
-            above.insert(0, stripped)
+        above = (
+            cls._permission_dialog_lines(lines[:first])
+            if permission
+            else cls._question_block_lines(lines[:first])
+        )
+        custom = None if permission else cls._generic_custom_digit(lines[first:], rows)
         boxes = [
             (digit, m.group(1))
             for digit, label in rows
@@ -5167,11 +5296,12 @@ class TmuxInteractiveTransport(CLITransport):
         ]
         multi = bool(boxes)
         options = boxes if multi else [(digit, cls._answered_label(label)) for digit, label in rows]
-        labels = [label for _, label in options if label.rstrip(".") != _QUESTION_TYPE_PLACEHOLDER]
+        labels = [label for digit, label in options if digit != custom]
         if not labels or len(set(labels)) != len(labels):
             return None
         question = (
-            " ".join(" ".join(above).split()) or "Claude is waiting on a menu in the terminal"
+            "\n".join(" ".join(line.split()) for line in above)
+            or "Claude is waiting on a menu in the terminal"
         )
         return {
             "question": {
@@ -5182,6 +5312,51 @@ class TmuxInteractiveTransport(CLITransport):
             },
             "signature": [question, *labels],
         }
+
+    @staticmethod
+    def _question_block_lines(lines: list[str]) -> list[str]:
+        """The text block right above a question page's rows: its question."""
+        above: list[str] = []
+        for line in reversed(lines):
+            stripped = TmuxInteractiveTransport._strip_question_border(line)
+            if not stripped or stripped.startswith("─") or "☐" in line or "☒" in line:
+                if above:
+                    break
+                continue
+            above.insert(0, stripped)
+        return [" ".join(above)] if above else []
+
+    @staticmethod
+    def _permission_dialog_lines(lines: list[str]) -> list[str]:
+        """A permission dialog's text above its rows, up to the rule (or the transcript
+        line) above it: the tool, its command or target, and the question."""
+        above: list[str] = []
+        for line in reversed(lines):
+            stripped = line.strip()
+            if not stripped or set(stripped) <= {"╌"}:
+                continue
+            if _COMPOSER_RULE_RE.match(line) or stripped.startswith(("⏺", "●", "⎿", "❯")):
+                break
+            above.insert(0, stripped)
+        return above
+
+    @staticmethod
+    def _generic_custom_digit(lines: list[str], rows: list[tuple[int, str]]) -> int | None:
+        """A question page's custom-answer row, by its place: the last row above the
+        rule that sets "Chat about this" apart. Its label is the placeholder or the
+        text typed in it, so the label alone cannot tell it from an option."""
+        last = None
+        for line in lines:
+            if (match := _MENU_ROW_RE.match(line)) is not None:
+                last = int(match.group(1))
+            elif _COMPOSER_RULE_RE.match(line) and last is not None:
+                return last
+        placeholder = [
+            digit
+            for digit, label in rows
+            if re.sub(r"^\[[ ✔xX]\]\s+", "", label).rstrip(".") == _QUESTION_TYPE_PLACEHOLDER
+        ]
+        return placeholder[0] if placeholder else None
 
     @classmethod
     def _generic_menu_matches(cls, pending: dict[str, Any], text: str) -> bool:
@@ -5252,16 +5427,34 @@ class TmuxInteractiveTransport(CLITransport):
         """Answer a card built from the screen by pressing its rows (LEX-3081).
 
         No Claude record proves such an answer, so the screen does: the menu must be
-        the one the card was built from before any key, and must change after it.
+        the one the card was built from before any key, and after it two readable
+        captures in a row must show it gone or replaced (`_await_generic_menu_moved_on`).
         """
         [plan] = self._question_answer_plans(pending["questions"], answers, skipped)
         if plan["skip"] or plan["custom"] is not None:
             raise ValueError("A terminal menu card takes one of its listed options")
+        # Claimed before the first await: a hook card arriving meanwhile must not
+        # retire this card under a key that is about to be pressed.
+        pending["answer_in_flight"] = True
+        try:
+            await self._drive_generic_menu(request_id, pending, plan, pane_id=pane_id)
+        finally:
+            pending.pop("answer_in_flight", None)
+
+    async def _drive_generic_menu(
+        self,
+        request_id: str,
+        pending: dict[str, Any],
+        plan: dict[str, Any],
+        *,
+        pane_id: str | None,
+    ) -> None:
         text = await self._capture_pane_text(self._target_pane(pane_id))
         menu = self._generic_menu(text)
         if menu is None or menu["signature"] != pending["menu_signature"]:
             raise ValueError("The terminal no longer shows this menu; no keys were sent")
-        pending["answer_in_flight"] = True
+        if self._pending_tty_prompts.get(request_id) is not pending:
+            raise ValueError("This card was closed while its answer started; no keys were sent")
         try:
             pending["answer_uncertain"] = True
             if plan["multi"]:
@@ -5274,23 +5467,7 @@ class TmuxInteractiveTransport(CLITransport):
                 if digit is None:
                     raise ValueError("The requested answer does not match the live menu")
                 await self._send_key(str(digit), pane_id=pane_id)
-            deadline = time.monotonic() + max(self._question_result_wait_s, 0.0)
-            submitted = False
-            while True:
-                text = await self._capture_pane_text(self._target_pane(pane_id))
-                review = self._review_entries(text) if plan["multi"] else None
-                if review is not None and not submitted:
-                    digit = self._match_menu_digit("Submit answers", self._menu_rows(text))
-                    await self._send_key(str(digit), pane_id=pane_id)
-                    submitted = True
-                elif review is None and not self._generic_menu_matches(pending, text):
-                    break
-                if time.monotonic() >= deadline:
-                    raise ControlRecoveryError(
-                        "The terminal menu did not change after the answer; the card can be "
-                        "answered again"
-                    )
-                await asyncio.sleep(self._menu_poll_step_s)
+            await self._await_generic_menu_moved_on(pending, plan, pane_id=pane_id)
             await self._resolve_tty_answer(
                 request_id, plan["values"][0] if not plan["multi"] else "answered"
             )
@@ -5300,16 +5477,58 @@ class TmuxInteractiveTransport(CLITransport):
                     request_id, pending, trigger="answer", pane_id=pane_id
                 )
             raise
-        finally:
-            pending.pop("answer_in_flight", None)
+
+    async def _await_generic_menu_moved_on(
+        self, pending: dict[str, Any], plan: dict[str, Any], *, pane_id: str | None
+    ) -> None:
+        """Wait until the screen proves the answer landed: two readable captures in a
+        row show the menu gone (the empty composer) or a different menu.
+
+        An unreadable capture, or one that is neither, proves nothing (LEX-3081 review):
+        the wait goes on, and past ``question_result_wait_s`` the answer is uncertain.
+        A multi-select menu's review page is submitted on the way.
+        """
+        deadline = time.monotonic() + max(self._question_result_wait_s, 0.0)
+        submitted = False
+        moved_on = 0
+        while True:
+            text = await self._capture_pane_text(self._target_pane(pane_id))
+            review = self._review_entries(text) if plan["multi"] else None
+            if review is not None and not submitted:
+                digit = self._match_menu_digit("Submit answers", self._menu_rows(text))
+                await self._send_key(str(digit), pane_id=pane_id)
+                submitted = True
+                moved_on = 0
+            elif review is None and self._generic_menu_left(pending, text):
+                moved_on += 1
+                if moved_on >= 2:
+                    return
+            else:
+                moved_on = 0
+            if time.monotonic() >= deadline:
+                raise ControlRecoveryError(
+                    "The terminal did not show the menu closing after the answer; the card "
+                    "is checked again before it can be answered again"
+                )
+            await asyncio.sleep(self._menu_poll_step_s)
+
+    @classmethod
+    def _generic_menu_left(cls, pending: dict[str, Any], text: str) -> bool:
+        """Whether a readable screen shows this card's menu gone: the empty composer,
+        or another menu Claude drew in its place."""
+        if cls._native_menu_state(text) == MENU_GONE:
+            return True
+        menu = cls._generic_menu(text)
+        return menu is not None and menu["signature"] != pending.get("menu_signature")
 
     async def _escape_question_menu(
         self, request_id: str, pending: dict[str, Any], dismissed_by: str
     ) -> dict | None:
         """Close a dismissed question's live menu with Esc and wait until it is gone.
 
-        Returns the dismissal, or None when the menu is not on screen (the card alone
-        closes). Callers hold the input locks.
+        Returns the dismissal, or None when the menu is not on screen or Claude has
+        already recorded the question's result (the card alone closes, no key is
+        pressed). Callers hold the input locks.
         """
         if pending.get("generic"):
             live = self._generic_menu_matches(
@@ -5329,6 +5548,12 @@ class TmuxInteractiveTransport(CLITransport):
         proof = bool(pending.get("native_tool_use_id") and pending.get("native_session_id"))
         pending["answer_in_flight"] = True
         try:
+            # Checked again right before the key (LEX-3081 review): a person who just
+            # answered in the terminal must not get an Esc into Claude's running turn.
+            if proof and await self._native_question_result(pending) is not None:
+                return None
+            if not await self._dismissed_menu_live(pending):
+                return None
             await self._send_key("Escape")
             if proof:
                 pending["closing_for_message"] = "Escape"
