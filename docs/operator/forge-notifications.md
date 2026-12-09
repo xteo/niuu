@@ -642,7 +642,8 @@ Content-Type: application/json                 # the body is optional
   the node's own `/api/v1/forge` needs no parameter.
 - `spoken_at`: ISO 8601 **with a timezone**. It must lie between the notification's
   `created_at` and now, give or take `notifications.speak.spoken_max_skew_seconds`
-  (60 s by default). Prefer omitting it: Forge then stamps the time it received the
+  (60 s by default). A time ahead of now (the allowance is for client clock drift) is
+  stored as now. Prefer omitting it: Forge then stamps the time it received the
   report. No other keys are accepted.
 - Only the owner may report (`owner_id` = the caller), and only for a notification that
   carries `speak`.
@@ -670,14 +671,21 @@ The rule is a short, bounded hold:
 
 1. A notification whose `speak.priority` is `now` and that is not spoken yet is held
    until `push.gateway.alerts.speak_hold_seconds` (20 s by default) after its
-   `created_at`. One read later than that is not held at all. The hold must be below
-   `alerts.max_age_seconds` (900 s; start is refused otherwise), so it never runs past
-   the stale cut-off.
+   `created_at`. One read later than that is not held at all. A `created_at` ahead of
+   the gateway's clock (a node whose clock runs fast) counts from the gateway's now, so
+   no hold lasts longer than `speak_hold_seconds`. The hold must be below
+   `alerts.max_age_seconds` (900 s; start is refused when both are set and it is not).
+   Left unset, it is 20 s or half of `max_age_seconds`, whichever is smaller, so an
+   older config with a small `max_age_seconds` still starts.
 2. When the hold ends (and for any notification with `speak`, held or not), the gateway
-   reads the item again from its node just before it decides. Spoken: the alert goes
-   **passive**. Not spoken: it alerts as usual, and `speak_holds_timed_out` counts it.
-   If the node does not answer that read, the alert is retried with the usual backoff
-   (`speak_reread_failures`), never decided blind.
+   reads the item again from its node just before it decides. Read by then: no alert.
+   Spoken: the alert goes **passive**. Not spoken: it alerts as usual, and
+   `speak_holds_timed_out` counts it (once per held alert, only one that was really
+   held). If the node does not answer that read, the alert is retried with the usual
+   backoff, and no sooner than the node's `node_retry_seconds`, never decided blind.
+   One failed read sets the node aside (`speak_reread_failures` counts failed reads),
+   so its other alerts are not read one by one; nodes are read side by side, so a slow
+   node does not hold back another node's alerts by more than one read.
 3. A report that arrives after the alert went out is stored and shown (`spoken_at`);
    nothing is pushed again.
 4. A notification without `speak`, or with `priority: next_window`, is never held.
@@ -687,8 +695,10 @@ CallKit). Within the hold the phone gets one quiet alert; later, the phone may a
 have rung once.
 
 `spoken_at` is one of the rich keys: while `notifications.attachments.enabled` is off
-the item keeps its old shape without it, the gateway cannot see a report, and alerts go
-out as usual (the report is still stored).
+the item keeps its old shape without it, and the report is still stored but not shown.
+The gateway holds an alert only when the node's feed item carries the `spoken_at` key:
+a node with rich notifications off, or one running a Forge older than LEX-3067, can
+never report, so its alerts go out at once, as before.
 
 **Speak text** is only ever the `speak.text` the agent sent. Forge never adds `details`,
 the body, or attachment content to it, and the push gateway never sees or stores the
@@ -1436,7 +1446,7 @@ push:
       rate_limit: {max_count: 30, window_seconds: 3600}   # null = none; over it: silent
       rate_passive_weight: 0.5     # a passive alert counts ½ against rate_limit
       stream_cap: {max_count: 1, window_seconds: 1800}    # sounding alerts per named stream; null = none
-      speak_hold_seconds: 20       # speak.priority=now waits this long for the spoken report; < max_age_seconds
+      speak_hold_seconds: 20       # speak.priority=now waits this long for the spoken report; < max_age_seconds (unset: min(20, max_age_seconds/2))
       quiet_hours: null            # {start: "23:00", end: "07:00", timezone: Europe/Paris,
                                    #  allow_min_severity: critical}
       category: FORGE_ACTIVITY

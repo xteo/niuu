@@ -212,7 +212,7 @@ class TestCountsAndPruning:
         pool.fetchval.return_value = value
         assert await repository.sounding_in_stream_since("dev-user", "digests", NOW) == expected
         sql, owner, stream, since = pool.fetchval.call_args[0]
-        assert "payload->>'stream' = $2" in sql and "NOT (level = 'passive'" in sql
+        assert "payload->>'stream' = $2" in sql and "NOT COALESCE((level = 'passive'" in sql
         assert (owner, stream, since) == ("dev-user", "digests", NOW)
 
     async def test_prune_reports_how_many(self, repository, pool):

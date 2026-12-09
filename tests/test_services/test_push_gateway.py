@@ -786,7 +786,7 @@ class TestAlerts:
         harness.apns.answer("alert-1", ApnsResult(200), ApnsResult(503))
 
         for delivery in claimed:
-            await harness.gateway._deliver_alert(delivery)
+            await harness.gateway._deliver_alert(delivery, None)
 
         assert harness.gateway.stats.stale_settles == 2
         assert harness.gateway.stats.alerts_sent == 0

@@ -140,6 +140,18 @@ class TestValidation:
             PushAlertsConfig(speak_hold_seconds=900, max_age_seconds=900)
         assert PushAlertsConfig(stream_cap=None, speak_hold_seconds=0).stream_cap is None
 
+    @pytest.mark.parametrize(("max_age", "hold"), [(39, 19.5), (20, 10.0), (5, 2.5)])
+    def test_an_unset_hold_fits_any_max_age(self, max_age, hold):
+        # LEX-3067 r2 (L6): a config written before the knob still starts.
+        assert PushAlertsConfig(max_age_seconds=max_age).speak_hold_seconds == hold
+        loaded = PushAlertsConfig.model_validate({"max_age_seconds": max_age})
+        assert loaded.speak_hold_seconds == hold
+
+    def test_a_hold_set_explicitly_is_still_checked(self):
+        with pytest.raises(ValueError, match="speak_hold_seconds must be below max_age_seconds"):
+            PushAlertsConfig.model_validate({"max_age_seconds": 10, "speak_hold_seconds": 20})
+        assert PushAlertsConfig(max_age_seconds=10, speak_hold_seconds=0).speak_hold_seconds == 0
+
     def test_backoff_order(self):
         with pytest.raises(ValidationError, match="backoff_base_seconds must not exceed"):
             PushAlertsConfig(backoff_base_seconds=700)

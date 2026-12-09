@@ -11,6 +11,7 @@ import pytest
 from tests.support.forge_session import PREFIX, bearer, build_forge_app
 from volundr.domain.models import Principal
 from volundr.domain.notifications import NotificationValidationError
+from volundr.domain.push import GuildNotification
 
 #: The allow-all identity's anonymous principal: the owner in these tests.
 DEV = "dev-user"
@@ -185,3 +186,43 @@ async def test_a_concurrent_report_that_won_is_answered() -> None:
     assert response.status_code == 200
     assert response.json()["spoken_at"] is not None
     assert forge.notifications.speak_stats.duplicates == 1
+
+
+# -- r2 -----------------------------------------------------------------------------
+
+
+async def test_a_time_ahead_of_now_is_stored_as_now() -> None:
+    # The skew allowance is for client clock drift: never "spoken" in the future (L5).
+    forge = build_forge_app()
+    session = await forge.session(owner=DEV)
+    item = _submit(forge, session.id, "m1", speak=SPEAK)
+    ahead = datetime.now(UTC) + timedelta(seconds=30)
+
+    before = datetime.now(UTC)
+    response = _spoken(forge, item["id"], json={"spoken_at": ahead.isoformat()})
+    after = datetime.now(UTC)
+
+    assert response.status_code == 200, response.text
+    stored = datetime.fromisoformat(response.json()["spoken_at"])
+    assert before <= stored <= after < ahead
+
+
+async def test_with_rich_notifications_off_the_feed_does_not_report_spoken() -> None:
+    # A node with notifications.attachments.enabled=false keeps the old shape: no
+    # spoken_at key, so the push gateway does not hold its alerts for a report (L2).
+    forge = build_forge_app()
+    forge.notifications._attachments_enabled = False
+    session = await forge.session(owner=DEV)
+    item = _submit(forge, session.id, "m1", speak=SPEAK)
+    assert "spoken_at" not in item
+
+    response = _spoken(forge, item["id"])
+    assert response.status_code == 200, response.text
+    assert "spoken_at" not in response.json()
+    feed = forge.client.get(f"{PREFIX}/notifications").json()["items"]
+    served = next(n for n in feed if n["id"] == item["id"])
+    assert "spoken_at" not in served
+
+    parsed = GuildNotification.from_feed_item({**served, "instance_id": "node-a"})
+    assert parsed.speak_priority == "now"
+    assert parsed.reports_spoken is False

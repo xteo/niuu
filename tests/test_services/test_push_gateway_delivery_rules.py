@@ -26,9 +26,9 @@ from tests.support.push_fakes import (
     guild_notification,
 )
 from volundr.domain.notifications import NotificationQuietHours, NotificationRateLimit
-from volundr.domain.push import GuildNotification, InterruptionLevel, PushTokenKind
+from volundr.domain.push import ApnsResult, GuildNotification, InterruptionLevel, PushTokenKind
 from volundr.domain.push_ports import GuildFeedError, PushDeliveryStatus
-from volundr.domain.services.push_gateway import GONE_FROM_FEED, PushGateway
+from volundr.domain.services.push_gateway import GONE_FROM_FEED, READ_DURING_HOLD, PushGateway
 
 HOUR = NotificationRateLimit(max_count=30, window_seconds=3600)
 STREAM_CAP = NotificationRateLimit(max_count=1, window_seconds=1800)
@@ -64,10 +64,14 @@ class Harness:
         self._seq += 1
         speak_priority = fields.pop("speak_priority", None)
         spoken_at = fields.pop("spoken_at", None)
+        # A current node with rich notifications on: its feed reports ``spoken_at``.
+        reports_spoken = fields.pop("reports_spoken", True)
         item = guild_notification(
             f"n-{self._seq}", seq=self._seq, created_at=self.clock.now, **fields
         )
-        return replace(item, speak_priority=speak_priority, spoken_at=spoken_at)
+        return replace(
+            item, speak_priority=speak_priority, spoken_at=spoken_at, reports_spoken=reports_spoken
+        )
 
     async def send(self, *items: GuildNotification) -> None:
         self.feed.add(*items)
@@ -361,6 +365,8 @@ class TestSpeak:
         await h.send(late)
         assert h.levels() == ["active"]
         assert h.gateway.stats.speak_holds == 0
+        # Never held, so no hold timed out either (r2 L3).
+        assert h.gateway.stats.speak_holds_timed_out == 0
 
     async def test_a_hold_off_never_holds(self):
         h = await Harness(speak_hold_seconds=0.0).started()
@@ -388,12 +394,13 @@ class TestSpeak:
 
         assert h.levels() == []
         assert h.status("n-1") is PushDeliveryStatus.PENDING
-        assert h.gateway.stats.speak_reread_failures == 1
-        assert "Could not read whether it was spoken" in h.deliveries.row("n-1").detail
+        # Ingest found the node down first: set aside, it is not read again (r2).
+        assert h.gateway.stats.speak_reread_failures == 0
+        assert "Could not read whether it was spoken: node asleep" in h.deliveries.row("n-1").detail
 
         del h.feed.down[THOR]
         h.spoken("n-1", h.clock.now)
-        h.clock.advance(15)
+        h.clock.advance(30)  # node_retry_seconds
         await h.gateway.run_once()
         assert h.levels() == ["passive"]
 
@@ -435,6 +442,123 @@ class TestSpeak:
         assert stored["speak"] == {"priority": "now"}
         assert "Synthetic words" not in str(stored) and "Synthetic long" not in str(stored)
         assert GuildNotification.from_feed_item(stored) == parsed
+
+
+class TestSpeakR2:
+    """LEX-3067 r1 review findings."""
+
+    async def test_a_node_clock_ahead_does_not_stretch_the_hold(self):
+        # M1: created_at from a node 300 s ahead; the hold still ends 20 s from now.
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        ahead = replace(h.note(speak_priority="now"), created_at=h.clock.now + timedelta(minutes=5))
+        await h.send(ahead)
+        assert h.levels() == []
+        assert h.gateway._wait_seconds() == pytest.approx(HOLD)
+
+        h.clock.advance(HOLD)
+        await h.gateway.run_once()
+
+        assert h.levels() == ["active"]
+
+    async def test_read_during_the_hold_does_not_sound(self):
+        # Codex P2: the re-read's read state counts, not the one seen at ingest.
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now"))
+        items = h.feed.feeds[THOR]
+        items[0] = replace(items[0], read=True)
+        h.clock.advance(HOLD)
+        await h.gateway.run_once()
+
+        assert h.levels() == []
+        row = h.deliveries.row("n-1")
+        assert row.status is PushDeliveryStatus.SUPPRESSED
+        assert row.detail == READ_DURING_HOLD
+        assert h.gateway.stats.speak_holds_timed_out == 0
+
+    async def test_a_down_node_is_not_read_again_per_alert(self):
+        # Codex P2: Thor is down with 3 held alerts; Mini's alert goes out that tick.
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(*(h.note(speak_priority="now") for _ in range(3)))
+        h.feed.down[THOR] = GuildFeedError("node asleep")
+        h.clock.advance(HOLD)
+        h.feed.after_calls.clear()
+        h.feed.add(guild_notification("m-1", instance_id=MINI, seq=1, created_at=h.clock.now))
+
+        await h.gateway.run_once()
+
+        assert [call for call in h.feed.after_calls if call[0] == THOR] == [(THOR, 3)]
+        assert h.gateway.stats.speak_reread_failures == 0
+        assert [p.payload["notification_id"] for p in h.apns.of_type("alert")] == ["m-1"]
+        for notification_id in ("n-1", "n-2", "n-3"):
+            row = h.deliveries.row(notification_id)
+            assert row.status is PushDeliveryStatus.PENDING
+            assert row.next_attempt_at >= h.clock.now + timedelta(seconds=30)
+
+    async def test_a_failing_re_read_is_one_request_per_node(self):
+        # The node answers ingest, then fails the re-reads: one request, not one each.
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(*(h.note(speak_priority="now") for _ in range(3)))
+        h.feed.add(
+            replace(
+                guild_notification("m-1", instance_id=MINI, seq=1, created_at=h.clock.now),
+                speak_priority="now",
+                reports_spoken=True,
+            )
+        )
+        await h.gateway.run_once()
+        h.clock.advance(HOLD)
+        h.feed.after_calls.clear()
+        h.feed.down[THOR] = GuildFeedError("node asleep")
+        h.gateway._node_retry_at.clear()
+        h.gateway._ingest = _no_ingest  # the node fails only the re-reads
+
+        await h.gateway.run_once()
+
+        assert [call for call in h.feed.after_calls if call[0] == THOR] == [(THOR, 0)]
+        assert h.gateway.stats.speak_reread_failures == 1
+        assert h.gateway._node_retry_at[THOR] == h.clock.now + timedelta(seconds=30)
+        assert [p.payload["notification_id"] for p in h.apns.of_type("alert")] == ["m-1"]
+        assert {h.status(f"n-{n}") for n in (1, 2, 3)} == {PushDeliveryStatus.PENDING}
+
+    async def test_a_node_without_spoken_at_is_not_held(self):
+        # L2: an older Forge, or rich notifications off there: no report can come.
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        await h.send(h.note(speak_priority="now", reports_spoken=False))
+
+        assert h.levels() == ["active"]
+        assert h.gateway.stats.speak_holds == 0
+        assert h.gateway.stats.speak_holds_timed_out == 0
+
+    def test_the_spoken_at_key_is_kept_only_when_the_node_sent_it(self):
+        bare = guild_notification("n-1").stored()
+        assert "spoken_at" not in bare
+        parsed = GuildNotification.from_feed_item({**bare, "speak": {"priority": "now"}})
+        assert parsed.reports_spoken is False
+        assert "spoken_at" not in parsed.stored()
+        reported = GuildNotification.from_feed_item({**bare, "spoken_at": None})
+        assert reported.reports_spoken is True and reported.spoken_at is None
+        assert reported.stored()["spoken_at"] is None
+        assert GuildNotification.from_feed_item(reported.stored()) == reported
+
+    async def test_a_timed_out_hold_is_counted_once_across_retries(self):
+        # L3: APNs refuses the first try; the retry does not count the hold again.
+        h = await Harness(speak_hold_seconds=HOLD).started()
+        h.apns.answer("alert-1", ApnsResult(503))
+        await h.send(h.note(speak_priority="now"))
+        h.clock.advance(HOLD)
+        await h.gateway.run_once()
+        assert h.status("n-1") is PushDeliveryStatus.PENDING
+        assert h.gateway.stats.speak_holds_timed_out == 1
+
+        h.clock.advance(60)
+        await h.gateway.run_once()
+
+        assert h.status("n-1") is PushDeliveryStatus.SENT
+        assert h.gateway.stats.speak_holds_timed_out == 1
+
+
+async def _no_ingest(positions, now):
+    return []
 
 
 class TestStatus:

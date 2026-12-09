@@ -347,7 +347,9 @@ class TestDeliveries:
     async def test_rows_sent_before_000102_read_their_level_from_the_detail(
         self, deliveries, txn_pool
     ):
-        await deliveries.record([guild_notification(f"n-{seq}", seq=seq) for seq in (1, 2)], {})
+        await deliveries.record(
+            [guild_notification(f"n-{seq}", seq=seq, stream="digests") for seq in (1, 2)], {}
+        )
         await txn_pool.execute(
             """UPDATE forge_push_deliveries SET status = 'sent', settled_at = now(),
                    detail = CASE notification_id WHEN 'n-1'
@@ -357,6 +359,8 @@ class TestDeliveries:
         now = await db_now(txn_pool)
         since = now - timedelta(hours=1)
         assert await deliveries.rate_usage_since("dev-user", since, passive_weight=0.5) == 1.5
+        # r2: the legacy sounding row counts against the stream cap (NULL-safe).
+        assert await deliveries.sounding_in_stream_since("dev-user", "digests", since) == 1
 
     async def test_sounding_in_stream_counts_only_named_stream_sounding_alerts(
         self, deliveries, txn_pool

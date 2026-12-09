@@ -970,7 +970,9 @@ class PushAlertsConfig(BaseModel):
             "An alert whose speak priority is now waits this long after its creation for "
             "the voice client's spoken report (PUT /notifications/{id}/spoken): spoken, "
             "it goes out passive; no report, it alerts as usual. Must be below "
-            "max_age_seconds. 0: no hold. Notifications without speak are never held."
+            "max_age_seconds. 0: no hold. Notifications without speak are never held. "
+            "When not set: 20, or half of max_age_seconds when that is 40 or less, so a "
+            "small max_age_seconds set before this knob existed still starts."
         ),
     )
     quiet_hours: NotificationQuietHours | None = Field(
@@ -1041,6 +1043,11 @@ class PushAlertsConfig(BaseModel):
     def _ordered_backoff(self) -> "PushAlertsConfig":
         if self.backoff_base_seconds > self.backoff_max_seconds:
             raise ValueError("alerts.backoff_base_seconds must not exceed backoff_max_seconds")
+        if "speak_hold_seconds" not in self.model_fields_set:
+            # LEX-3067 r2: the default must not refuse a config written before it.
+            default = type(self).model_fields["speak_hold_seconds"].default
+            self.speak_hold_seconds = min(default, self.max_age_seconds / 2)
+            return self
         if self.speak_hold_seconds >= self.max_age_seconds:
             raise ValueError(
                 "alerts.speak_hold_seconds must be below max_age_seconds: a held alert "

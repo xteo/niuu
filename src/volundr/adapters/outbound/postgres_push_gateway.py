@@ -76,7 +76,7 @@ WHERE owner_id = $1 AND status = 'sent' AND settled_at >= $2"""
 
 SOUNDING_IN_STREAM_SQL = f"""SELECT COUNT(*) FROM forge_push_deliveries
 WHERE owner_id = $1 AND status = 'sent' AND settled_at >= $3
-  AND payload->>'stream' = $2 AND NOT {_PASSIVE_ROW}"""
+  AND payload->>'stream' = $2 AND NOT COALESCE({_PASSIVE_ROW}, false)"""
 
 # LEX-3059: the collapse id a superseding alert reuses. Rows recorded before the
 # gateway kept one collapsed under their question ref, else their own id.

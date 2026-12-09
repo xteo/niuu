@@ -402,6 +402,10 @@ class GuildNotification:
     speak_priority: str | None = None
     #: When a voice client reported it spoke it; its alert then goes out passive.
     spoken_at: datetime | None = None
+    #: Whether the node's feed item carried the ``spoken_at`` key at all (r2). A node
+    #: running an older Forge, or with rich notifications off, never reports it: its
+    #: alerts are not held for a report that cannot come.
+    reports_spoken: bool = False
 
     @property
     def private(self) -> bool:
@@ -497,6 +501,7 @@ class GuildNotification:
             apns_collapse_id=_optional_text(item.get("apns_collapse_id")),
             speak_priority=_speak_priority(item.get("speak")),
             spoken_at=_parse_time(item.get("spoken_at")),
+            reports_spoken="spoken_at" in item,
         )
 
     def stored(self) -> dict[str, Any]:
@@ -530,8 +535,9 @@ class GuildNotification:
             "apns_collapse_id": self.apns_collapse_id,
             # The priority only: the speak text is never kept by the gateway.
             "speak": {"priority": self.speak_priority} if self.speak_priority else None,
-            "spoken_at": self.spoken_at.isoformat() if self.spoken_at else None,
         }
+        if self.reports_spoken:
+            data["spoken_at"] = self.spoken_at.isoformat() if self.spoken_at else None
         if self.image_url:
             data["image"] = {
                 "url": self.image_url,

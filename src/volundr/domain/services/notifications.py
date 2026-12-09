@@ -1298,7 +1298,8 @@ class NotificationService(NotificationRecorder):
         Only the owner's own notifications, and only one that carries ``speak``. The
         first report wins: a repeat answers the stored row unchanged. ``spoken_at``
         omitted is the time the report arrived; a given one must lie within
-        ``speak.spoken_max_skew_seconds`` of [the notification's creation, now]. The
+        ``speak.spoken_max_skew_seconds`` of [the notification's creation, now], and
+        one ahead of now (the allowance is for client clock drift) is stored as now. The
         changed row is sent again on the live stream so the app draws "Spoken 14:02";
         the push gateway reads it when it decides the alert (passive once spoken).
         """
@@ -1330,7 +1331,7 @@ class NotificationService(NotificationRecorder):
                 "the report arrives"
             )
         changed = await self._repository.mark_spoken(
-            notification.owner_id, notification_id, spoken_at=at
+            notification.owner_id, notification_id, spoken_at=min(at, now)
         )
         if changed is None:
             # A concurrent report won: answer what it stored.
