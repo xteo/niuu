@@ -1307,6 +1307,7 @@ def create_app(
             session_room_port = SkuldRoomAdapter(
                 repository,
                 internal_base_url=settings.session_room.internal_base_url,
+                internal_credential=sender_trust.internal_token,
             )
             communication_ingress = CommunicationIngressService(
                 route_repository=communication_route_repository,

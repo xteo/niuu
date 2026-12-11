@@ -107,9 +107,11 @@ local process can send them to `127.0.0.1:8080`. Two layers keep the peer the so
   default rewrites a loopback caller's address from its `X-Forwarded-For`, which would let any local process pass
   as an owner device. **The live launcher `~/repos/niuu/start_platform.py` (outside git) builds its own
   `uvicorn.Config` and needs the same change** (`proxy_headers=False`).
-- Whatever the launcher does, a request carrying `X-Forwarded-For`, `Forwarded` or `X-Real-IP` is judged as a
-  local caller (it was relayed by a proxy on this host, or claims to be), so it needs the token. Requests through
-  the nginx web-UI proxies (`:3001`, `:8070`) are therefore unidentified unless they carry the token.
+- Whatever the launcher does, a request carrying `X-Forwarded-For`, `Forwarded` or `X-Real-IP` is `forwarded`:
+  the device behind it is unknowable. It is identified only by the local token, presented through a proxy on
+  this host (the socket peer is loopback or this host's own address). Forge's internal credential is never
+  accepted on it, and no token from a non-local peer is. Requests through the nginx web-UI proxies (`:3001`,
+  `:8070`) are therefore unidentified unless they carry the local token.
 
 ## Design
 
@@ -121,16 +123,27 @@ local process can send them to `127.0.0.1:8080`. Two layers keep the peer the so
 | `local_token` | loopback or Thor's own address, presenting the token | yes |
 | `forge_internal` | Forge's own delivery hop (below), from this host | yes |
 | `local_no_token` | loopback or own address, no token or a wrong one | no |
+| `forwarded` | carries a forwarding header, without the local token from a local peer | no |
 | `tailnet_other_login` | tailnet peer of another login (also a node shared in) | no |
 | `tailnet_tagged` | tailnet peer with a tag, whatever its owner | no |
 | `lan` | RFC 1918 / link-local address no tailnet node has | no |
 | `no_whois` | any other address | no |
-| `whois_unanswered` | whois failed (socket gone, timeout, bad answer) | no |
+| `whois_unanswered` | whois failed (socket gone, timeout, bad answer, any error) | no |
+
+"Local" is always the socket peer: a loopback address, or the address the request was accepted on (this host's
+own address; only a process on this host can connect from it). Thor's local sessions have a `chat_endpoint` on
+Thor's tailnet origin, so Forge's own hops arrive from that address, not from loopback.
 
 **Forge's own hop.** A REST message (and a notification answer) is checked at the REST entry, then Forge
 delivers it over the session's chat WebSocket, through the session proxy, as a client on Thor. That hop presents
 a per-process credential (`SenderTrust.internal_token`, random at startup, never stored or logged) in
-`x-forge-sender-token`; the proxy accepts it only from a local peer, so the sender REST decided stands.
+`x-forge-sender-token`; the proxy accepts it only from a local peer without a forwarding header, so the sender
+REST decided stands. The same credential is presented on Forge's other relays through the proxy: the REST
+help-answer route (`POST /sessions/{id}/help/requests/{rid}/answer`, which now judges the caller at its entry
+first) and the room relay for Telegram and communication ingress (`SkuldRoomAdapter`). Forge sends it only to a
+destination on this host (`niuu.adapters.local_host.is_this_host`: every resolved address is loopback or held by
+this machine), never through the OpenShell gateway or to a pod or another node. The websockets library's DEBUG
+handshake lines are redacted (`HeaderLogRedactionFilter`), so the credential never reaches a log.
 
 Only a human sender (`user`, `voice_call`) is checked; automations, sessions and unknown senders pass
 unchanged. Config (`sender_trust`, in the Forge config file):

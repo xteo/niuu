@@ -508,3 +508,18 @@ async def test_an_identified_connection_answers_the_agents_question(broker):
     )
 
     broker._transport.send_control.assert_awaited_once()
+
+
+def test_a_socket_with_no_channel_is_judged_from_its_own_headers(broker):
+    """LEX-3153 r2: fails on 7bda80b7d, which let such a socket through unchecked."""
+    from starlette.datastructures import Headers
+
+    socket = MagicMock()
+    socket.headers = Headers(
+        {"x-niuu-sender-trust": "demote", "x-niuu-sender-source": "lan 192.168.1.20"}
+    )
+    unstamped = MagicMock()
+    unstamped.headers = Headers({})
+
+    assert broker._sender_trust_for(socket) == ("demote", "lan 192.168.1.20")
+    assert broker._sender_trust_for(unstamped) is None

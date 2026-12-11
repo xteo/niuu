@@ -9,6 +9,8 @@ from uuid import UUID
 
 import httpx
 
+from niuu.adapters.local_host import is_this_host
+from niuu.domain.services.sender_trust import SENDER_TOKEN_HEADER
 from volundr.domain.models import (
     CommunicationPlatform,
     CommunicationRouteMode,
@@ -25,6 +27,8 @@ OPENSHELL_SERVICE_HOST_SUFFIX = ".openshell.localhost"
 class _SkuldRequestTarget:
     base_url: str
     headers: dict[str, str]
+    # Through the OpenShell gateway, not this host's own session proxy.
+    routed: bool = False
 
 
 class SkuldRoomAdapter(SessionRoomPort, SessionCommunicationPort):
@@ -37,8 +41,16 @@ class SkuldRoomAdapter(SessionRoomPort, SessionCommunicationPort):
         timeout: float = 10.0,
         openshell_internal_gateway_url: str | None = None,
         internal_base_url: str = "",
+        internal_credential: str | None = None,
     ) -> None:
+        """``internal_credential``: Forge's sender-trust credential (LEX-3153).
+
+        A room message relayed here was accepted by Forge's own ingress (Telegram,
+        communication routes), so its post to this host's session proxy presents the
+        credential and keeps its sender. Never sent to a gateway or another host.
+        """
         self._session_repository = session_repository
+        self._internal_credential = internal_credential
         self._timeout = timeout
         self._internal_base_url = internal_base_url.rstrip("/")
         self._openshell_internal_gateway_url = (
@@ -140,11 +152,18 @@ class SkuldRoomAdapter(SessionRoomPort, SessionCommunicationPort):
 
     async def _post(self, session_id: UUID, suffix: str, payload: dict) -> dict:
         target = await self._resolve_request_target(session_id)
+        headers = dict(target.headers)
+        if (
+            self._internal_credential is not None
+            and not target.routed
+            and await is_this_host(urlparse(target.base_url).hostname)
+        ):
+            headers[SENDER_TOKEN_HEADER] = self._internal_credential
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             response = await client.post(
                 f"{target.base_url}{suffix}",
                 json=payload,
-                headers=target.headers,
+                headers=headers,
             )
             response.raise_for_status()
             return response.json()
@@ -180,6 +199,7 @@ class SkuldRoomAdapter(SessionRoomPort, SessionCommunicationPort):
                     )
                 ),
                 headers={"Host": parsed.netloc},
+                routed=True,
             )
         if self._internal_base_url:
             internal = urlparse(self._internal_base_url)

@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from niuu.adapters.local_host import is_this_host
 from niuu.domain.broker_contract import BROKER_CONTRACT, contract_state
 from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.history_paging import InvalidHistoryCursorError
@@ -4790,6 +4791,19 @@ def create_router(
             )
         return unknown_sender()
 
+    async def _internal_credential_for(url: str, *, routed: bool) -> dict[str, str]:
+        """Forge's sender-trust credential, for a hop to this host's own session proxy.
+
+        Only when trust is active and the URL's host is this machine (loopback, or one
+        of its own addresses): never to a gateway (``routed``), a pod or another node.
+        """
+        token = sender_trust.internal_token
+        if token is None or routed:
+            return {}
+        if not await is_this_host(urlsplit(url).hostname):
+            return {}
+        return {SENDER_TOKEN_HEADER: token}
+
     async def _deliver_session_message(
         request: Request,
         principal: Principal,
@@ -4844,23 +4858,21 @@ def create_router(
             ws_url = f"{ws_url}{sep}access_token={token}"
 
         connect_kwargs: dict[str, object] = {"open_timeout": 10}
-        if sender_trust.internal_token is not None:
-            # This hop carries a message whose sender was already checked above; the
-            # session proxy must not judge Forge itself as the original caller.
-            connect_kwargs["additional_headers"] = {
-                SENDER_TOKEN_HEADER: sender_trust.internal_token
-            }
         if ws_url.startswith("wss://"):
             ssl_ctx = ssl.create_default_context()
             ssl_ctx.check_hostname = False
             ssl_ctx.verify_mode = ssl.CERT_NONE
             connect_kwargs["ssl"] = ssl_ctx
-        connect_kwargs.update(
-            _server_side_ws_connect_overrides(
-                ws_url,
-                gateway_url=openshell_internal_gateway_url,
-            )
+        overrides = _server_side_ws_connect_overrides(
+            ws_url,
+            gateway_url=openshell_internal_gateway_url,
         )
+        connect_kwargs.update(overrides)
+        # This hop carries a message whose sender was already checked above; the
+        # session proxy must not judge Forge itself as the original caller.
+        credential = await _internal_credential_for(ws_url, routed=bool(overrides))
+        if credential:
+            connect_kwargs["additional_headers"] = credential
 
         # INV-7: correlate this message with the broker's delivery ACK so the response
         # distinguishes DELIVERED from NOT-delivered — a 200 means the transport actually
@@ -6533,6 +6545,9 @@ def create_router(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Not authorized to answer help requests for this session",
             )
+        # An answer is the owner's or nothing: judged here, where it enters Forge, and
+        # the relay below presents Forge's credential so the proxy keeps that verdict.
+        await _owner_sender_or_demoted(request, user_sender(), explicit=True, path="help/answer")
 
         headers = {}
         auth = request.headers.get("authorization")
@@ -6543,6 +6558,7 @@ def create_router(
                 _session_proxy_url(base_url, "api", "help", "requests", request_id, "answer")
             )
             headers.update(routing_headers)
+            headers.update(await _internal_credential_for(proxy_url, routed=bool(routing_headers)))
             async with httpx.AsyncClient(timeout=10.0) as client:
                 response = await client.post(
                     proxy_url,

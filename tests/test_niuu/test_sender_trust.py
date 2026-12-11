@@ -138,21 +138,76 @@ class TestClassify:
 class TestForwardedAndInternal:
     """LEX-3153 r1: a relayed request is local; Forge's own hop carries its credential."""
 
-    @pytest.mark.parametrize("peer", [OWN_PHONE, "8.8.8.8", "127.0.0.1", None])
-    async def test_a_forwarded_request_is_a_local_caller_whatever_peer_it_names(self, peer):
+    @pytest.mark.parametrize("peer", [OWN_PHONE, "8.8.8.8", "127.0.0.1", HOST, None])
+    async def test_a_forwarded_request_without_the_token_is_unidentified(self, peer):
         verdict = await trust().classify(
-            peer_host=peer, server_host="127.0.0.1", presented_token=None, forwarded=True
+            peer_host=peer, server_host=HOST, presented_token=None, forwarded=True
         )
 
-        assert verdict.source is SenderSource.LOCAL_NO_TOKEN
-        assert verdict.peer.startswith("forwarded ")
+        assert verdict.source is SenderSource.FORWARDED
+        assert not verdict.identified
+        assert verdict.peer.startswith("via ")
 
-    async def test_a_forwarded_request_with_the_token_is_identified(self):
+    @pytest.mark.parametrize("peer", ["127.0.0.1", "::1", HOST])
+    async def test_the_local_token_through_a_proxy_on_this_host_is_identified(self, peer):
         verdict = await trust().classify(
-            peer_host=OWN_PHONE, server_host=HOST, presented_token=TOKEN, forwarded=True
+            peer_host=peer, server_host=HOST, presented_token=TOKEN, forwarded=True
         )
 
         assert verdict.source is SenderSource.LOCAL_TOKEN
+
+    @pytest.mark.parametrize("which", ["local", "internal"])
+    @pytest.mark.parametrize("peer", [OWN_PHONE, OTHER_LOGIN, "8.8.8.8"])
+    async def test_a_remote_peer_with_a_token_and_a_forwarding_header_is_unidentified(
+        self, which, peer
+    ):
+        """LEX-3153 r2 (Opus M1, Codex P2): fails on 7bda80b7d."""
+        sender_trust = trust()
+        token = TOKEN if which == "local" else sender_trust.internal_token
+
+        verdict = await sender_trust.classify(
+            peer_host=peer, server_host=HOST, presented_token=token, forwarded=True
+        )
+
+        assert verdict.source is SenderSource.FORWARDED
+
+    async def test_the_internal_credential_is_never_accepted_on_a_forwarded_request(self):
+        sender_trust = trust()
+
+        verdict = await sender_trust.classify(
+            peer_host="127.0.0.1",
+            server_host=HOST,
+            presented_token=sender_trust.internal_token,
+            forwarded=True,
+        )
+
+        assert verdict.source is SenderSource.FORWARDED
+
+    @pytest.mark.parametrize("which", ["local", "internal"])
+    async def test_a_remote_peer_with_a_token_is_judged_by_whois(self, which):
+        sender_trust = trust()
+        token = TOKEN if which == "local" else sender_trust.internal_token
+
+        verdict = await sender_trust.classify(
+            peer_host=OTHER_LOGIN, server_host=HOST, presented_token=token
+        )
+
+        assert verdict.source is SenderSource.TAILNET_OTHER_LOGIN
+
+    @pytest.mark.parametrize("error", [RuntimeError("boom"), OSError("socket"), KeyError("x")])
+    @pytest.mark.parametrize("mode", ["enforce", "log"])
+    async def test_any_whois_error_is_an_unanswered_whois_never_an_exception(
+        self, mode, error, caplog
+    ):
+        """LEX-3153 r2: fails on 7bda80b7d (only PeerIdentityError was caught)."""
+        with caplog.at_level(logging.ERROR):
+            verdict = await trust(mode, FakeWhois({OWN_PHONE: error})).verdict_for(
+                peer_host=OWN_PHONE, server_host=HOST, presented_token=None
+            )
+
+        assert verdict == SourceVerdict(SenderSource.WHOIS_UNANSWERED, OWN_PHONE)
+        assert type(error).__name__ in caplog.text
+        assert caplog.records[-1].exc_info is not None
 
     @pytest.mark.parametrize(
         ("headers", "expected"),

@@ -156,3 +156,66 @@ async def test_internal_base_url_replaces_public_origin():
 
     assert await adapter.list_communication_targets(session.id) == []
     assert route.called
+
+
+# LEX-3153 r2: the room relay presents Forge's sender-trust credential to this host only.
+
+CREDENTIAL = "forge-internal-credential"
+
+
+@respx.mock
+async def test_the_credential_goes_to_this_hosts_session_proxy():
+    session = _session()
+    route = respx.post(f"http://127.0.0.1:8080/s/{session.id}/api/room/message").mock(
+        return_value=httpx.Response(200, json={"status": "sent"})
+    )
+    adapter = SkuldRoomAdapter(_FakeSessionRepository(session), internal_credential=CREDENTIAL)
+
+    await adapter.send_room_message(session.id, "hi", source="telegram")
+
+    assert route.calls[0].request.headers["x-forge-sender-token"] == CREDENTIAL
+
+
+@respx.mock
+async def test_the_credential_never_goes_to_another_host():
+    session = _session()
+    session.chat_endpoint = f"ws://203.0.113.9:8080/s/{session.id}/session"
+    route = respx.post(f"http://203.0.113.9:8080/s/{session.id}/api/room/direct").mock(
+        return_value=httpx.Response(200, json={"status": "sent"})
+    )
+    adapter = SkuldRoomAdapter(_FakeSessionRepository(session), internal_credential=CREDENTIAL)
+
+    await adapter.send_directed_room_message(session.id, "peer-1", "hi", source="telegram")
+
+    assert "x-forge-sender-token" not in route.calls[0].request.headers
+
+
+@respx.mock
+async def test_the_credential_never_goes_through_the_openshell_gateway():
+    session = _session()
+    session.chat_endpoint = f"ws://sess-1.openshell.localhost/s/{session.id}/session"
+    route = respx.post(f"http://gateway.example:8080/s/{session.id}/api/room/message").mock(
+        return_value=httpx.Response(200, json={"status": "sent"})
+    )
+    adapter = SkuldRoomAdapter(
+        _FakeSessionRepository(session),
+        internal_credential=CREDENTIAL,
+        openshell_internal_gateway_url="http://gateway.example:8080",
+    )
+
+    await adapter.send_room_message(session.id, "hi", source="telegram")
+
+    assert "x-forge-sender-token" not in route.calls[0].request.headers
+
+
+@respx.mock
+async def test_without_a_credential_nothing_is_added():
+    session = _session()
+    route = respx.post(f"http://127.0.0.1:8080/s/{session.id}/api/room/message").mock(
+        return_value=httpx.Response(200, json={"status": "sent"})
+    )
+    adapter = SkuldRoomAdapter(_FakeSessionRepository(session))
+
+    await adapter.send_room_message(session.id, "hi", source="telegram")
+
+    assert "x-forge-sender-token" not in route.calls[0].request.headers

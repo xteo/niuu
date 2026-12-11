@@ -854,6 +854,27 @@ class UvicornLogRedactionFilter(logging.Filter):
         return True
 
 
+# The websockets library logs every handshake header line at DEBUG
+# (``> x-forge-sender-token: <value>``); these headers carry credentials.
+_WEBSOCKETS_LOGGER_NAMES = ("websockets.client", "websockets.server")
+_CREDENTIAL_HEADER_LINE_RE = re.compile(
+    r"(?im)^([<>]\s*(?:x-forge-sender-token|authorization|proxy-authorization|cookie|"
+    r"set-cookie)\s*:\s*)\S.*$"
+)
+
+
+class HeaderLogRedactionFilter(logging.Filter):
+    """Redact credential header values from the websockets handshake debug lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        redacted = _CREDENTIAL_HEADER_LINE_RE.sub(r"\1[REDACTED]", message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = None
+        return True
+
+
 def install_uvicorn_log_redaction() -> None:
     """Attach :class:`UvicornLogRedactionFilter` to uvicorn's loggers, once.
 
@@ -869,6 +890,12 @@ def install_uvicorn_log_redaction() -> None:
         uvicorn_logger = logging.getLogger(name)
         if not any(isinstance(f, UvicornLogRedactionFilter) for f in uvicorn_logger.filters):
             uvicorn_logger.addFilter(UvicornLogRedactionFilter())
+    # Forge dials session proxies with websockets, presenting its sender-trust
+    # credential (LEX-3153); the library's DEBUG handshake lines must not print it.
+    for name in _WEBSOCKETS_LOGGER_NAMES:
+        ws_logger = logging.getLogger(name)
+        if not any(isinstance(f, HeaderLogRedactionFilter) for f in ws_logger.filters):
+            ws_logger.addFilter(HeaderLogRedactionFilter())
 
 
 def _asgi_host(scope: dict) -> str:

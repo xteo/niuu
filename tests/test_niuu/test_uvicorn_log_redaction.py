@@ -21,10 +21,20 @@ from uvicorn.logging import AccessFormatter
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
-from niuu.observability import UvicornLogRedactionFilter, install_uvicorn_log_redaction
+from niuu.observability import (
+    HeaderLogRedactionFilter,
+    UvicornLogRedactionFilter,
+    install_uvicorn_log_redaction,
+)
 
 JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyLWEifQ.c2lnbmF0dXJl"
-_UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+_UVICORN_LOGGERS = (
+    "uvicorn",
+    "uvicorn.error",
+    "uvicorn.access",
+    "websockets.client",
+    "websockets.server",
+)
 SRC = Path(__file__).parents[2] / "src"
 
 
@@ -44,7 +54,7 @@ def _restore_uvicorn_loggers():
     }
     for name in _UVICORN_LOGGERS:
         for f in list(logging.getLogger(name).filters):
-            if isinstance(f, UvicornLogRedactionFilter):
+            if isinstance(f, UvicornLogRedactionFilter | HeaderLogRedactionFilter):
                 logging.getLogger(name).removeFilter(f)
     yield
     for name, (handlers, filters, level, propagate, disabled) in saved.items():
@@ -159,7 +169,10 @@ def test_install_is_idempotent() -> None:
     install_uvicorn_log_redaction()
     for name in _UVICORN_LOGGERS:
         filters = logging.getLogger(name).filters
-        assert sum(isinstance(f, UvicornLogRedactionFilter) for f in filters) == 1
+        kind = (
+            HeaderLogRedactionFilter if name.startswith("websockets") else UvicornLogRedactionFilter
+        )
+        assert sum(isinstance(f, kind) for f in filters) == 1
 
 
 # Modules that start uvicorn on an app built by a factory which installs the
@@ -191,3 +204,56 @@ def test_every_uvicorn_entrypoint_installs_the_redaction_filter() -> None:
         if not _INSTALLS.search((SRC / rel).read_text()):
             missing.append(rel)
     assert missing == []
+
+
+SENDER_TOKEN = "s3cr3t-sender-token-value"
+
+
+async def test_the_sender_token_never_reaches_a_log_from_forges_websocket_dial() -> None:
+    """LEX-3153 r2: websockets logs each handshake header at DEBUG (fails on 7bda80b7d)."""
+    from niuu.server_config import uvicorn_config
+    from tests.support.live_uvicorn import serving
+
+    app = FastAPI()
+
+    @app.websocket("/ws")
+    async def ws(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.send_text("hi")
+        await websocket.close()
+
+    @app.post("/p")
+    async def post() -> dict:
+        return {"ok": True}
+
+    install_uvicorn_log_redaction()
+    capture = _Capture()
+    capture.setFormatter(logging.Formatter("%(name)s %(message)s"))
+    root = logging.getLogger()
+    saved_level = root.level
+    root.addHandler(capture)
+    root.setLevel(logging.DEBUG)
+    names = ("websockets.client", "websockets.server", "httpx", "httpcore")
+    saved = {name: logging.getLogger(name).level for name in names}
+    for name in names:
+        logging.getLogger(name).setLevel(logging.DEBUG)
+    try:
+        async with serving(uvicorn_config(app, host="127.0.0.1", port=0)) as port:
+            async with connect(
+                f"ws://127.0.0.1:{port}/ws",
+                additional_headers={"x-forge-sender-token": SENDER_TOKEN},
+            ) as client:
+                await client.recv()
+            async with httpx.AsyncClient() as client:
+                await client.post(
+                    f"http://127.0.0.1:{port}/p", headers={"x-forge-sender-token": SENDER_TOKEN}
+                )
+    finally:
+        root.removeHandler(capture)
+        root.setLevel(saved_level)
+        for name, level in saved.items():
+            logging.getLogger(name).setLevel(level)
+
+    lines = [capture.format(record) for record in capture.records]
+    assert any("x-forge-sender-token: [REDACTED]" in line for line in lines)
+    assert not [line for line in lines if SENDER_TOKEN in line]

@@ -943,13 +943,13 @@ class TestSenderTrustStamp:
         assert "x-niuu-sender-trust" not in headers
         assert "x-forge-sender-token" not in headers
 
-    def test_a_forwarded_chat_connection_is_a_local_caller(self, tmp_path) -> None:
+    def test_a_forwarded_chat_connection_is_unidentified(self, tmp_path) -> None:
         headers = self._ws_headers(
             self._trusted_app(tmp_path), "100.100.1.1", {"x-forwarded-for": "100.100.1.1"}
         )
 
         assert headers["x-niuu-sender-trust"] == "demote"
-        assert headers["x-niuu-sender-source"] == "local_no_token forwarded 100.100.1.1"
+        assert headers["x-niuu-sender-source"] == "forwarded via 100.100.1.1"
 
     def test_trust_off_stamps_nothing(self, tmp_path) -> None:
         app, reg = _bare_app(tmp_path)
@@ -1006,7 +1006,7 @@ class TestSenderTrustStamp:
         )
 
         assert headers["x-niuu-sender-trust"] == "demote"
-        assert headers["x-niuu-sender-source"].startswith("local_no_token")
+        assert headers["x-niuu-sender-source"].startswith("forwarded via ")
 
     async def test_the_root_server_keeps_the_socket_peer(self, tmp_path) -> None:
         captured: dict = {}

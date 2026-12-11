@@ -57,6 +57,7 @@ class SenderSource(StrEnum):
     LOCAL_TOKEN = "local_token"
     FORGE_INTERNAL = "forge_internal"
     LOCAL_NO_TOKEN = "local_no_token"
+    FORWARDED = "forwarded"
     TAILNET_OTHER_LOGIN = "tailnet_other_login"
     TAILNET_TAGGED = "tailnet_tagged"
     LAN = "lan"
@@ -213,16 +214,26 @@ class SenderTrust:
     ) -> SourceVerdict:
         """The source class of one request. Raises ``PeerIdentityError`` unanswered.
 
-        ``forwarded``: the request carries a forwarding header, so the peer address
-        may be one a proxy (or uvicorn, for a loopback hop) took from that header;
-        the real hop was local, so it is judged as a local caller.
+        Locality comes from the socket peer: a loopback address, or this host's own
+        address (the address the request was accepted on), which only a process on
+        this host can connect from.
+
+        ``forwarded``: the request carries a forwarding header, so a proxy relayed
+        it (or the client claims one did). Its own device is unknowable: it is
+        identified only by the local token, presented through a proxy on this host.
+        Forge's internal credential is never accepted on it (Forge's own hop sends
+        no forwarding header), nor any token from a peer that is not local.
         """
         peer = _address(peer_host)
+        local = peer is not None and (peer.is_loopback or peer == _address(server_host))
         if forwarded:
-            return self._local_source(f"forwarded {peer_host or 'no-address'}", presented_token)
+            label = f"via {peer_host or 'no-address'}"
+            if local and self._is_local_token(presented_token):
+                return SourceVerdict(SenderSource.LOCAL_TOKEN, label)
+            return SourceVerdict(SenderSource.FORWARDED, label)
         if peer is None:
             return SourceVerdict(SenderSource.NO_WHOIS, peer_host or "no-address")
-        if peer.is_loopback or peer == _address(server_host):
+        if local:
             return self._local_source(str(peer), presented_token)
         if self._peer_identity is None:
             raise SenderTrustConfigError("sender_trust has no peer_identity adapter to ask")
@@ -237,12 +248,23 @@ class SenderTrust:
             return SourceVerdict(SenderSource.TAILNET_OTHER_LOGIN, who)
         return SourceVerdict(SenderSource.OWNER_DEVICE, who)
 
+    def _is_local_token(self, presented_token: str | None) -> bool:
+        return (
+            presented_token is not None
+            and self._local_token is not None
+            and _same(presented_token, self._local_token)
+        )
+
     def _local_source(self, peer: str, presented_token: str | None) -> SourceVerdict:
-        if presented_token is not None:
-            if self._local_token is not None and _same(presented_token, self._local_token):
-                return SourceVerdict(SenderSource.LOCAL_TOKEN, peer)
-            if self._internal_token is not None and _same(presented_token, self._internal_token):
-                return SourceVerdict(SenderSource.FORGE_INTERNAL, peer)
+        if self._is_local_token(presented_token):
+            return SourceVerdict(SenderSource.LOCAL_TOKEN, peer)
+        internal = self._internal_token
+        if (
+            presented_token is not None
+            and internal is not None
+            and _same(presented_token, internal)
+        ):
+            return SourceVerdict(SenderSource.FORGE_INTERNAL, peer)
         return SourceVerdict(SenderSource.LOCAL_NO_TOKEN, peer)
 
     async def verdict_for(
@@ -268,13 +290,17 @@ class SenderTrust:
                 presented_token=presented_token,
                 forwarded=forwarded,
             )
-        except PeerIdentityError as exc:
+        except Exception as exc:  # noqa: BLE001 - any whois failure withholds the owner, never 500
+            # Fail closed and loud: the source is unidentified (enforce withholds the
+            # owner; log changes nothing), and an unexpected error keeps its traceback.
             logger.error(
-                "sender_trust %s: whois could not classify %s (%s); its human senders are "
-                "treated as unidentified until whois answers",
+                "sender_trust %s: whois could not classify %s (%s: %s); its human senders "
+                "are treated as unidentified until whois answers",
                 self._mode,
                 peer_host,
+                type(exc).__name__,
                 exc,
+                exc_info=not isinstance(exc, PeerIdentityError),
             )
             return SourceVerdict(SenderSource.WHOIS_UNANSWERED, peer_host or "no-address")
         if verdict.identified:

@@ -17,6 +17,7 @@ import signal
 import socket
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from dataclasses import field as dataclass_field
@@ -39,7 +40,7 @@ from niuu.domain.message_sender import (
     user_sender,
 )
 from niuu.domain.outcome import parse_outcome_block
-from niuu.domain.services.sender_trust import judge_stamped_sender
+from niuu.domain.services.sender_trust import judge_stamped_sender, sender_trust_stamp
 from niuu.domain.text_projection import projection_revision
 from niuu.domain.transcript_reducer import (
     TURN_INTERRUPTED_KIND,
@@ -4362,12 +4363,20 @@ class Broker(
         return False
 
     def _sender_trust_for(self, sender_ws: WebSocket | None) -> tuple[str, str] | None:
-        """The session proxy's sender-trust stamp for *sender_ws*'s channel (LEX-3153)."""
+        """The session proxy's sender-trust stamp for *sender_ws*'s channel (LEX-3153).
+
+        A socket with no registered channel (it closed while a frame was in flight) is
+        judged from its own upgrade headers, where the proxy put the same stamp: it is
+        never let through unchecked.
+        """
         if sender_ws is None:
             return None
         for ch in self._channels.channels:
             if isinstance(ch, WebSocketChannel) and ch.ws is sender_ws:
                 return ch.sender_trust
+        headers = getattr(sender_ws, "headers", None)
+        if isinstance(headers, Mapping):
+            return sender_trust_stamp(headers)
         return None
 
     def _room_role_for(self, sender_ws: WebSocket | None) -> str:

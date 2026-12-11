@@ -2857,7 +2857,7 @@ class TestSenderTrust:
             {"x-real-ip": "100.100.1.1"},
         ],
     )
-    def test_a_forwarded_request_is_judged_as_a_local_caller(self, service, repository, forwarding):
+    def test_a_forwarded_request_is_unidentified(self, service, repository, forwarding):
         response, frame = self._post(
             service,
             repository,
@@ -2867,7 +2867,7 @@ class TestSenderTrust:
         )
 
         assert response.status_code == 403
-        assert "local_no_token" in response.json()["detail"]["message"]
+        assert "(this request: forwarded)" in response.json()["detail"]["message"]
         assert frame is None
 
     @pytest.mark.parametrize("config", ["root_server", "proxy_headers_on"])
@@ -2919,7 +2919,7 @@ class TestSenderTrust:
                     )
 
         assert response.status_code == 403
-        assert "local_no_token" in response.json()["detail"]["message"]
+        assert "(this request: forwarded)" in response.json()["detail"]["message"]
         assert fake.ws.sent == []
 
     def test_the_delivery_hop_presents_forges_internal_credential(self, service, repository):
@@ -2957,6 +2957,52 @@ class TestSenderTrust:
         assert response.status_code == 200
         assert json.loads(fake.ws.sent[0])["sender"] == {"kind": "user"}
         assert seen["additional_headers"] == {"x-forge-sender-token": sender_trust.internal_token}
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "ws://203.0.113.9:8080/s/target/session",
+            "wss://sessions.example.com/s/target/session",
+            "ws://sess-1.openshell.localhost/s/target/session",
+        ],
+    )
+    def test_the_delivery_hop_sends_no_credential_to_another_host(
+        self, service, repository, endpoint
+    ):
+        """LEX-3153 r2: fails on 7bda80b7d, which sent it to any chat_endpoint."""
+        senders = TestMessageSenders()
+        target = senders._session(repository)
+        target.chat_endpoint = endpoint
+        fake = TestSessionMessages._ack_connect({"type": "user_delivered", "status": "delivered"})
+        seen: dict = {}
+
+        def recording_connect(url, **kwargs):
+            seen.update(kwargs)
+            return fake(url, **kwargs)
+
+        app = FastAPI()
+        app.include_router(
+            create_router(
+                service,
+                session_participant_service=make_session_participant_service(service),
+                sender_trust=self._trust(),
+            )
+        )
+        with (
+            TestClient(app, client=(self.OWN_DEVICE, 50000)) as client,
+            patch("websockets.asyncio.client.connect", new=recording_connect),
+            patch(
+                "volundr.adapters.inbound.rest.extract_principal",
+                new=AsyncMock(return_value=senders._owner()),
+            ),
+        ):
+            response = client.post(
+                f"/api/v1/forge/sessions/{target.id}/messages",
+                json={"content": "hi", "sender": "user"},
+            )
+
+        assert response.status_code == 200
+        assert "additional_headers" not in seen
 
     def test_with_trust_off_the_delivery_hop_adds_no_header(self, service, repository):
         senders = TestMessageSenders()
