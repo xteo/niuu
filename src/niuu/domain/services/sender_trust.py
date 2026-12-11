@@ -24,6 +24,7 @@ import hmac
 import ipaddress
 import logging
 import os
+import secrets
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -43,6 +44,10 @@ SENDER_TOKEN_HEADER = "x-forge-sender-token"
 SENDER_TRUST_HEADER = "x-niuu-sender-trust"
 #: ``<source> <peer>`` for the broker's log line, stamped with ``SENDER_TRUST_HEADER``.
 SENDER_SOURCE_HEADER = "x-niuu-sender-source"
+#: Headers by which a hop names an earlier client. A request carrying one was relayed
+#: by a proxy, and uvicorn rewrites the peer from them for loopback hops: such a
+#: request is a local caller, never the device the header names.
+FORWARDING_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip")
 
 SenderTrustMode = Literal["off", "log", "enforce"]
 
@@ -50,14 +55,18 @@ SenderTrustMode = Literal["off", "log", "enforce"]
 class SenderSource(StrEnum):
     OWNER_DEVICE = "owner_device"
     LOCAL_TOKEN = "local_token"
+    FORGE_INTERNAL = "forge_internal"
     LOCAL_NO_TOKEN = "local_no_token"
     TAILNET_OTHER_LOGIN = "tailnet_other_login"
     TAILNET_TAGGED = "tailnet_tagged"
     LAN = "lan"
     NO_WHOIS = "no_whois"
+    WHOIS_UNANSWERED = "whois_unanswered"
 
 
-_IDENTIFIED = frozenset({SenderSource.OWNER_DEVICE, SenderSource.LOCAL_TOKEN})
+_IDENTIFIED = frozenset(
+    {SenderSource.OWNER_DEVICE, SenderSource.LOCAL_TOKEN, SenderSource.FORGE_INTERNAL}
+)
 
 
 @dataclass(frozen=True)
@@ -134,6 +143,15 @@ _LAN_NETWORKS = tuple(
 )
 
 
+def presented_source(headers: Mapping[str, str]) -> tuple[str | None, bool]:
+    """The token a request presents, and whether a proxy relayed it (forwarding headers).
+
+    ``headers`` must look names up case-insensitively, or hold lower-case names.
+    """
+    forwarded = any(headers.get(name) is not None for name in FORWARDING_HEADERS)
+    return headers.get(SENDER_TOKEN_HEADER), forwarded
+
+
 def _is_lan(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return any(address in network for network in _LAN_NETWORKS)
 
@@ -167,6 +185,15 @@ class SenderTrust:
         self._owner_logins = logins
         self._local_token = local_token
         self._peer_identity = peer_identity
+        # Forge's own hop to a session (it delivers a message it already checked
+        # over the session proxy) presents this, so the proxy does not judge Forge
+        # as the original caller. Per process, never stored, never logged.
+        self._internal_token = secrets.token_urlsafe(32) if mode != "off" else None
+
+    @property
+    def internal_token(self) -> str | None:
+        """The credential Forge's own delivery hop presents; ``None`` when trust is off."""
+        return self._internal_token
 
     @property
     def mode(self) -> SenderTrustMode:
@@ -182,16 +209,21 @@ class SenderTrust:
         peer_host: str | None,
         server_host: str | None,
         presented_token: str | None,
+        forwarded: bool = False,
     ) -> SourceVerdict:
-        """The source class of one request. Raises ``PeerIdentityError`` unanswered."""
+        """The source class of one request. Raises ``PeerIdentityError`` unanswered.
+
+        ``forwarded``: the request carries a forwarding header, so the peer address
+        may be one a proxy (or uvicorn, for a loopback hop) took from that header;
+        the real hop was local, so it is judged as a local caller.
+        """
         peer = _address(peer_host)
+        if forwarded:
+            return self._local_source(f"forwarded {peer_host or 'no-address'}", presented_token)
         if peer is None:
             return SourceVerdict(SenderSource.NO_WHOIS, peer_host or "no-address")
         if peer.is_loopback or peer == _address(server_host):
-            if self._local_token is not None and presented_token is not None:
-                if hmac.compare_digest(presented_token.encode(), self._local_token.encode()):
-                    return SourceVerdict(SenderSource.LOCAL_TOKEN, str(peer))
-            return SourceVerdict(SenderSource.LOCAL_NO_TOKEN, str(peer))
+            return self._local_source(str(peer), presented_token)
         if self._peer_identity is None:
             raise SenderTrustConfigError("sender_trust has no peer_identity adapter to ask")
         identity = await self._peer_identity.whois(str(peer))
@@ -205,34 +237,46 @@ class SenderTrust:
             return SourceVerdict(SenderSource.TAILNET_OTHER_LOGIN, who)
         return SourceVerdict(SenderSource.OWNER_DEVICE, who)
 
+    def _local_source(self, peer: str, presented_token: str | None) -> SourceVerdict:
+        if presented_token is not None:
+            if self._local_token is not None and _same(presented_token, self._local_token):
+                return SourceVerdict(SenderSource.LOCAL_TOKEN, peer)
+            if self._internal_token is not None and _same(presented_token, self._internal_token):
+                return SourceVerdict(SenderSource.FORGE_INTERNAL, peer)
+        return SourceVerdict(SenderSource.LOCAL_NO_TOKEN, peer)
+
     async def verdict_for(
         self,
         *,
         peer_host: str | None,
         server_host: str | None,
         presented_token: str | None,
+        forwarded: bool = False,
     ) -> SourceVerdict | None:
         """The verdict when the source is unidentified and trust is active, else ``None``.
 
         ``None`` means a human sender may stand (trust off, or an identified source).
+        A whois that cannot answer is an unidentified source (``whois_unanswered``):
+        the connection stays usable and only its owner attribution is withheld.
         """
         if not self.active:
             return None
         try:
             verdict = await self.classify(
-                peer_host=peer_host, server_host=server_host, presented_token=presented_token
+                peer_host=peer_host,
+                server_host=server_host,
+                presented_token=presented_token,
+                forwarded=forwarded,
             )
-        except PeerIdentityError:
-            if self._mode == "enforce":
-                raise
-            # Log mode observes and must change nothing, so the message goes on; the
-            # failure is an error line, the same as enforce's refusal would name.
-            logger.exception(
-                "sender_trust log: could not classify the source of %s; enforce would "
-                "refuse this message until whois answers",
+        except PeerIdentityError as exc:
+            logger.error(
+                "sender_trust %s: whois could not classify %s (%s); its human senders are "
+                "treated as unidentified until whois answers",
+                self._mode,
                 peer_host,
+                exc,
             )
-            return None
+            return SourceVerdict(SenderSource.WHOIS_UNANSWERED, peer_host or "no-address")
         if verdict.identified:
             return None
         return verdict
@@ -268,6 +312,10 @@ class SenderTrust:
             return {}
         action = "demote" if self._mode == "enforce" else "log"
         return {SENDER_TRUST_HEADER: action, SENDER_SOURCE_HEADER: verdict.describe()}
+
+
+def _same(presented: str, expected: str) -> bool:
+    return hmac.compare_digest(presented.encode(), expected.encode())
 
 
 def build_sender_trust(

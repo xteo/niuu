@@ -23,6 +23,7 @@ from niuu.config import NiuuSettings
 from niuu.observability import install_uvicorn_log_redaction
 from niuu.ports.embedded_database import ConnectionInfo
 from niuu.ports.plugin import Service
+from niuu.server_config import uvicorn_config
 from niuu.service_databases import (
     bootstrap_database,
     database_name_for_service,
@@ -177,13 +178,7 @@ class RootServer(Service):
 
         app = self._build_app()
         install_uvicorn_log_redaction()
-        config = uvicorn.Config(
-            app,
-            host=self._host,
-            port=self._port,
-            log_level="warning",
-            access_log=False,
-        )
+        config = uvicorn_config(app, host=self._host, port=self._port)
         self._server = uvicorn.Server(config)
         self._task = asyncio.create_task(self._server.serve())
 

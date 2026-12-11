@@ -2053,6 +2053,7 @@ async def get_help_requests() -> dict:
 @app.post("/api/help/requests/{request_id}/answer")
 async def answer_help_request(request: Request, request_id: str, body: _HelpAnswerRequest) -> dict:
     """Answer a pending help request; the answer routes to the asking peer."""
+    _check_room_message_source(request, "help/answer")
     role = await _room_role_from_state(request)
     source = body.source if role == "owner" else f"room_{role}"
     try:

@@ -165,3 +165,34 @@ async def test_a_logged_room_message_goes_through(monkeypatch, caplog):
 
     fake.handle_human_room_message.assert_awaited_once()
     assert "path=room/message" in caplog.text
+
+
+async def test_a_demoted_help_answer_is_refused(monkeypatch):
+    from fastapi import HTTPException
+
+    from skuld.broker_api import _HelpAnswerRequest, answer_help_request
+
+    fake = _fake_broker(monkeypatch)
+    fake.answer_help_request = AsyncMock(return_value="m-1")
+
+    with pytest.raises(HTTPException) as refused:
+        await answer_help_request(_stamped("demote"), "req-1", _HelpAnswerRequest(answer="yes"))
+
+    assert refused.value.status_code == 403
+    fake.answer_help_request.assert_not_awaited()
+
+
+async def test_a_logged_help_answer_goes_through(monkeypatch, caplog):
+    from skuld.broker_api import _HelpAnswerRequest, answer_help_request
+
+    fake = _fake_broker(monkeypatch)
+    fake.answer_help_request = AsyncMock(return_value="m-1")
+    monkeypatch.setattr("skuld.broker_api._room_role_from_state", AsyncMock(return_value="owner"))
+
+    with caplog.at_level("WARNING", logger="niuu.domain.services.sender_trust"):
+        result = await answer_help_request(
+            _stamped("log"), "req-1", _HelpAnswerRequest(answer="yes")
+        )
+
+    assert result["status"] == "answered"
+    assert "path=help/answer" in caplog.text

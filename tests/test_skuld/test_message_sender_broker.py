@@ -442,3 +442,69 @@ async def test_an_identified_connection_steers(broker):
     await _dispatch_stamped(broker, {"type": "steer_active_turn", "content": "also lint"}, None)
 
     broker._transport.send_control.assert_awaited_once_with("steer", content="also lint")
+
+
+# LEX-3153 r1: room frames and question answers carry no sender to demote.
+
+
+def _room_mode(broker: Broker) -> None:
+    broker._room_bridge = MagicMock()
+    broker.handle_directed_room_message = AsyncMock(return_value="m-1")
+    broker._guard_reply_context_consumption = AsyncMock(return_value=True)
+
+
+DIRECTED = {"type": "directed_message", "targetPeerId": "peer-1", "content": "do it"}
+
+
+@pytest.mark.parametrize("routed", ["directed", "default_target"])
+async def test_a_demoted_connection_cannot_send_a_room_message(broker, routed):
+    _room_mode(broker)
+    frame = DIRECTED
+    if routed == "default_target":
+        broker._room_default_target_peer_id = MagicMock(return_value="peer-1")
+        frame = {"content": "do it"}
+
+    await _dispatch_stamped(broker, frame, ("demote", "tailnet_tagged tag:agent"))
+
+    broker.handle_directed_room_message.assert_not_awaited()
+    error = broker._send_broker_frame_to.await_args.args[1]
+    assert error["code"] == "invalid_sender"
+    assert "tailnet_tagged" in str(error)
+
+
+@pytest.mark.parametrize("stamp", [None, ("log", "lan 192.168.1.20")])
+@pytest.mark.parametrize("routed", ["directed", "default_target"])
+async def test_an_identified_or_logged_connection_sends_room_messages(broker, routed, stamp):
+    _room_mode(broker)
+    frame = DIRECTED
+    if routed == "default_target":
+        broker._room_default_target_peer_id = MagicMock(return_value="peer-1")
+        frame = {"content": "do it"}
+
+    await _dispatch_stamped(broker, frame, stamp)
+
+    broker.handle_directed_room_message.assert_awaited_once()
+
+
+async def test_a_demoted_connection_cannot_answer_the_agents_question(broker):
+    broker._transport.send_control = AsyncMock()
+
+    await _dispatch_stamped(
+        broker,
+        {"type": "ask_user_answer", "request_id": "q-1", "answers": ["yes"]},
+        ("demote", "no_whois 8.8.8.8"),
+    )
+
+    broker._transport.send_control.assert_not_awaited()
+    error = broker._send_broker_frame_to.await_args.args[1]
+    assert error["code"] == "invalid_sender"
+
+
+async def test_an_identified_connection_answers_the_agents_question(broker):
+    broker._transport.send_control = AsyncMock()
+
+    await _dispatch_stamped(
+        broker, {"type": "ask_user_answer", "request_id": "q-1", "answers": ["yes"]}, None
+    )
+
+    broker._transport.send_control.assert_awaited_once()

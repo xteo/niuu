@@ -43,7 +43,11 @@ from niuu.domain.presented_files import (
     PRESENTED_FILE_LIVE_CACHE,
     presented_file_safety_headers,
 )
-from niuu.domain.services.sender_trust import SENDER_TOKEN_HEADER, SenderTrust
+from niuu.domain.services.sender_trust import (
+    SENDER_TOKEN_HEADER,
+    SenderTrust,
+    presented_source,
+)
 from niuu.domain.services.token_scope import (
     FORGE_NOTIFY_SCOPE,
     FORGE_SESSION_LIFECYCLE_SCOPE,
@@ -69,7 +73,6 @@ from niuu.domain.session_icon import (
 )
 from niuu.domain.text_projection import projection_revision
 from niuu.forge_mcp.models import ForgeMcpGrant
-from niuu.ports.peer_identity import PeerIdentityError
 from niuu.room_access import ROOM_ROLE_HEADER
 from skuld.conversation_shallow import SHALLOW_DETAIL, elide_turn, elide_turns, is_elided_input
 from skuld.conversation_snapshot import (
@@ -2942,7 +2945,14 @@ def create_router(
         # Always, prompt or not: a flock derives its first prompt later, and the
         # body's value must never reach the session unchecked.
         named = await _named_sender(request, principal, data.initial_prompt_sender)
-        if data.initial_prompt and (named is None or is_human(named)):
+        # A flock with no prompt starts from its initiative context (session start
+        # turns it into the first message), so that is the prompt to check.
+        effective_prompt = data.initial_prompt or (
+            data.workload_config.get("initiative_context")
+            if data.workload_type == "ravn_flock"
+            else None
+        )
+        if effective_prompt and (named is None or is_human(named)):
             # A prompt with no sender is recorded unheaded, as the user's.
             checked = await _owner_sender_or_demoted(
                 request,
@@ -4755,17 +4765,13 @@ def create_router(
         """
         if not sender_trust.active or not is_human(sender):
             return sender
-        try:
-            verdict = await sender_trust.verdict_for(
-                peer_host=request.client.host if request.client else None,
-                server_host=(request.scope.get("server") or (None,))[0],
-                presented_token=request.headers.get(SENDER_TOKEN_HEADER),
-            )
-        except PeerIdentityError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Cannot tell where this message came from: {exc}",
-            ) from exc
+        presented_token, forwarded = presented_source(request.headers)
+        verdict = await sender_trust.verdict_for(
+            peer_host=request.client.host if request.client else None,
+            server_host=(request.scope.get("server") or (None,))[0],
+            presented_token=presented_token,
+            forwarded=forwarded,
+        )
         if verdict is None:
             return sender
         if not sender_trust.note(verdict, path=path, sender_kind=sender.get("sub_kind") or "user"):
@@ -4838,6 +4844,12 @@ def create_router(
             ws_url = f"{ws_url}{sep}access_token={token}"
 
         connect_kwargs: dict[str, object] = {"open_timeout": 10}
+        if sender_trust.internal_token is not None:
+            # This hop carries a message whose sender was already checked above; the
+            # session proxy must not judge Forge itself as the original caller.
+            connect_kwargs["additional_headers"] = {
+                SENDER_TOKEN_HEADER: sender_trust.internal_token
+            }
         if ws_url.startswith("wss://"):
             ssl_ctx = ssl.create_default_context()
             ssl_ctx.check_hostname = False

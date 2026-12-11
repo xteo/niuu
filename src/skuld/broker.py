@@ -4339,6 +4339,28 @@ class Broker(
         "discover_slash_commands": "slash_commands",
     }
 
+    async def _refused_unidentified(
+        self, data: dict, sender_ws: WebSocket | None, *, path: str
+    ) -> bool:
+        """Refuse an owner-only frame from a connection stamped ``demote`` (LEX-3153).
+
+        For frames with no sender field to demote: a room message (recorded and routed
+        as a person's) or an answer to the agent's question. ``True`` when refused; the
+        client gets an ``invalid_sender`` error frame. ``log`` stamps only log.
+        """
+        try:
+            judge_stamped_sender(
+                self._sender_trust_for(sender_ws), user_sender(), explicit=True, path=path
+            )
+        except SenderError as exc:
+            logger.info("_dispatch_browser_message: refused %s: %s", path, exc)
+            if sender_ws:
+                await self._send_broker_frame_to(
+                    sender_ws, control_error_frame(str(exc), data, code="invalid_sender")
+                )
+            return True
+        return False
+
     def _sender_trust_for(self, sender_ws: WebSocket | None) -> tuple[str, str] | None:
         """The session proxy's sender-trust stamp for *sender_ws*'s channel (LEX-3153)."""
         if sender_ws is None:
@@ -4502,6 +4524,8 @@ class Broker(
             # AskUserQuestion: a human answered a question the agent asked.
             # Resolves the blocking can_use_tool future in SDKTransport.
             case "ask_user_answer":
+                if await self._refused_unidentified(data, sender_ws, path="ws/ask_user_answer"):
+                    return
                 if data.get("request_id") in self._unrestored_questions:
                     raise ControlRecoveryError(
                         "This question survived in history, but its native control was not "
@@ -4692,6 +4716,8 @@ class Broker(
                 content = data.get("content", "")
                 if not target or not content:
                     return
+                if await self._refused_unidentified(data, sender_ws, path="ws/room"):
+                    return
                 if not await self._guard_reply_context_consumption(
                     str(target), actual_role, data, sender_ws
                 ):
@@ -4806,6 +4832,8 @@ class Broker(
                             )
                         return
                 if default_target:
+                    if await self._refused_unidentified(data, sender_ws, path="ws/room"):
+                        return
                     if not await self._guard_reply_context_consumption(
                         default_target, actual_role, data, sender_ws
                     ):

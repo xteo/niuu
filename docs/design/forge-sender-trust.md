@@ -101,7 +101,15 @@ Forge sees the TCP peer address of every request (`request.client.host`) and the
    session, never the owner; PATs are not issued on Thor. OIDC is the real fix and remains future work.
 
 Headers such as `Tailscale-User-Login` (set by `tailscale serve`) or `X-Forwarded-For` are not trusted: any
-local process can send them to `127.0.0.1:8080`.
+local process can send them to `127.0.0.1:8080`. Two layers keep the peer the socket's:
+
+- Forge's root server runs uvicorn with `proxy_headers=False` (`niuu.server_config.uvicorn_config`). uvicorn's
+  default rewrites a loopback caller's address from its `X-Forwarded-For`, which would let any local process pass
+  as an owner device. **The live launcher `~/repos/niuu/start_platform.py` (outside git) builds its own
+  `uvicorn.Config` and needs the same change** (`proxy_headers=False`).
+- Whatever the launcher does, a request carrying `X-Forwarded-For`, `Forwarded` or `X-Real-IP` is judged as a
+  local caller (it was relayed by a proxy on this host, or claims to be), so it needs the token. Requests through
+  the nginx web-UI proxies (`:3001`, `:8070`) are therefore unidentified unless they carry the token.
 
 ## Design
 
@@ -111,11 +119,18 @@ local process can send them to `127.0.0.1:8080`.
 |---|---|---|
 | `owner_device` | tailnet peer, whois login in `owner_logins`, no tag | yes |
 | `local_token` | loopback or Thor's own address, presenting the token | yes |
+| `forge_internal` | Forge's own delivery hop (below), from this host | yes |
 | `local_no_token` | loopback or own address, no token or a wrong one | no |
 | `tailnet_other_login` | tailnet peer of another login (also a node shared in) | no |
 | `tailnet_tagged` | tailnet peer with a tag, whatever its owner | no |
 | `lan` | RFC 1918 / link-local address no tailnet node has | no |
 | `no_whois` | any other address | no |
+| `whois_unanswered` | whois failed (socket gone, timeout, bad answer) | no |
+
+**Forge's own hop.** A REST message (and a notification answer) is checked at the REST entry, then Forge
+delivers it over the session's chat WebSocket, through the session proxy, as a client on Thor. That hop presents
+a per-process credential (`SenderTrust.internal_token`, random at startup, never stored or logged) in
+`x-forge-sender-token`; the proxy accepts it only from a local peer, so the sender REST decided stands.
 
 Only a human sender (`user`, `voice_call`) is checked; automations, sessions and unknown senders pass
 unchanged. Config (`sender_trust`, in the Forge config file):
@@ -146,12 +161,16 @@ not `thor`'s, or readable by group/others.
 | WS frame, owner **inferred** from request id | **record** as unidentified | inferred |
 | WS `steer_active_turn` with text | **refuse** | text reaches the model as the owner's, and has no sender to demote |
 | HTTP `/s/{id}/api/room/message`, `room/direct` | **refuse 403** | the turn has no sender field to demote |
+| WS `directed_message`, and plain chat routed to a room's default target | **refuse** (`invalid_sender`) | same as the HTTP room routes |
+| WS `ask_user_answer`, HTTP `/s/{id}/api/help/requests/{id}/answer` | **refuse** (`invalid_sender` / 403) | an answer is the owner's or nothing |
+| `POST /sessions` of a `ravn_flock` with no prompt (its `initiative_context` becomes the first message) | as `initial_prompt` above | it is the effective first prompt |
 
 The session proxy classifies a chat WebSocket once, at connect, and a room-message POST per request, and stamps
 `x-niuu-sender-trust: log|demote` with `x-niuu-sender-source: <class> <peer>` on the broker leg. A client's own
 copies of those headers, and of `x-forge-sender-token`, are never forwarded. The broker applies the stamp to
-every message on that connection. A whois that cannot answer refuses under `enforce` (503 or WS close 1011);
-under `log` it is an error line and the message goes on.
+every message on that connection. A whois that cannot answer is an error line and the source
+`whois_unanswered`: the connection stays open (reading and controls keep working), and under `enforce` its
+human senders are refused or demoted like any other unidentified source; under `log` nothing changes.
 
 ### Dry run (`log`)
 
@@ -186,10 +205,14 @@ should be gone for the agent service and list nothing else wanted), then switch 
 ## Not covered (gaps left as they are)
 
 - **A direct dial to a broker port** (`127.0.0.1:91xx`) skips Forge and the proxy: a local process can still post
-  as the owner there. Closing it needs the broker to require a Forge-issued credential on its own WebSocket.
-- **Owner controls other than messages** over the chat WebSocket from any reachable peer: permission answers,
-  `ask_user_answer`, `terminal_input`, interrupts, model changes, slash commands. They act as the owner but
-  record no sender. Out of this ticket's scope (attribution); the same source classes could gate them.
+  as the owner there. Closing it needs a per-broker secret that Forge mints at launch and passes to the broker
+  (its environment, or a mode-600 file), that the proxy presents on every broker leg, and that the broker
+  requires once sender trust is active, stamping `demote` on any connection or request without it. Forge holds no
+  such secret today (the broker's own `FORGE_BROKER_TOKEN_FILE` secret is for its child processes and Forge
+  never sees it), so this is a follow-up.
+- **Owner controls other than messages and answers** over the chat WebSocket from any reachable peer:
+  permission answers, `terminal_input`, interrupts, model changes, slash commands, `publish_event`. They act as
+  the owner but record no sender. Out of this ticket's scope (attribution); the same stamp could gate them.
 - **The Telegram channel** stays the owner's: it is authenticated by Telegram, not by the network.
 - **mini-m6 and other Forges** keep `off` until configured; this branch only adds the switch.
 

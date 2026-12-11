@@ -16,9 +16,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from starlette.datastructures import Headers
+from starlette.responses import Response
 
 from identity.adapters.identity import EnvoyHeaderAuthenticationAdapter
 from niuu.app import SkuldPortRegistry, register_session_proxy_routes
@@ -181,6 +182,13 @@ def _mock_http_client(mock_client_cls) -> AsyncMock:
     mock_client.__aexit__ = AsyncMock(return_value=False)
     mock_client_cls.return_value = mock_client
     return mock_client
+
+
+def serving_root(app):
+    from niuu.server_config import uvicorn_config
+    from tests.support.live_uvicorn import serving
+
+    return serving(uvicorn_config(app, host="127.0.0.1", port=0))
 
 
 def _capture_ws_dial(captured: dict):
@@ -851,7 +859,9 @@ class TestSenderTrustStamp:
 
     OWNER = "owner@example.com"
 
-    def _trusted_app(self, tmp_path, mode: str = "enforce", fail: bool = False):
+    def _trusted_app(
+        self, tmp_path, mode: str = "enforce", fail: bool = False, dev_identity: bool = False
+    ):
         from niuu.domain.services.sender_trust import SenderTrust
         from niuu.ports.peer_identity import PeerIdentity, PeerIdentityError, PeerIdentityPort
 
@@ -867,11 +877,12 @@ class TestSenderTrustStamp:
                     return PeerIdentity(login=owner, tags=("tag:agent",), node="spark")
                 return None
 
-        app, reg = _bare_app(tmp_path)
+        app, reg = _bare_app(tmp_path, dev_identity=dev_identity)
         reg.set_sender_trust(
             SenderTrust(mode=mode, owner_logins=[owner], local_token="tok", peer_identity=_Whois())
         )
         reg.register("sess", 9123)
+        app.state.test_sender_trust = reg.sender_trust
         return app
 
     def _ws_headers(self, app, peer: str, headers: dict | None = None) -> dict:
@@ -923,6 +934,23 @@ class TestSenderTrustStamp:
         assert headers["x-niuu-sender-trust"] == "demote"
         assert headers["x-niuu-sender-source"] == "local_no_token 127.0.0.1"
 
+    def test_forges_own_delivery_hop_gets_no_stamp(self, tmp_path) -> None:
+        app = self._trusted_app(tmp_path)
+        internal = app.state.test_sender_trust.internal_token
+
+        headers = self._ws_headers(app, "127.0.0.1", {"x-forge-sender-token": internal})
+
+        assert "x-niuu-sender-trust" not in headers
+        assert "x-forge-sender-token" not in headers
+
+    def test_a_forwarded_chat_connection_is_a_local_caller(self, tmp_path) -> None:
+        headers = self._ws_headers(
+            self._trusted_app(tmp_path), "100.100.1.1", {"x-forwarded-for": "100.100.1.1"}
+        )
+
+        assert headers["x-niuu-sender-trust"] == "demote"
+        assert headers["x-niuu-sender-source"] == "local_no_token forwarded 100.100.1.1"
+
     def test_trust_off_stamps_nothing(self, tmp_path) -> None:
         app, reg = _bare_app(tmp_path)
         reg.register("sess", 9123)
@@ -931,19 +959,71 @@ class TestSenderTrustStamp:
 
         assert "x-niuu-sender-trust" not in headers
 
-    def test_an_unanswered_whois_closes_the_chat_under_enforce(self, tmp_path) -> None:
-        from starlette.websockets import WebSocketDisconnect
+    def test_an_unanswered_whois_keeps_the_chat_open_and_stamps_demote(self, tmp_path) -> None:
+        headers = self._ws_headers(self._trusted_app(tmp_path, fail=True), "100.100.1.1")
 
-        app = self._trusted_app(tmp_path, fail=True)
-        with patch("websockets.asyncio.client.connect") as connect:
-            with pytest.raises(WebSocketDisconnect) as closed:
-                with TestClient(app, client=("100.100.1.1", 1)).websocket_connect(
-                    "/s/sess/session"
+        assert headers["x-niuu-sender-trust"] == "demote"
+        assert headers["x-niuu-sender-source"] == "whois_unanswered 100.100.1.1"
+
+    async def _live_ws_headers(self, app, config_factory, headers: dict) -> dict:
+        """Dial the chat leg through a real uvicorn server from 127.0.0.1."""
+        from websockets.asyncio.client import connect as real_connect
+
+        from tests.support.live_uvicorn import serving
+
+        captured: dict = {}
+        async with serving(config_factory(app)) as port:
+            with patch("websockets.asyncio.client.connect", side_effect=_capture_ws_dial(captured)):
+                async with real_connect(
+                    f"ws://127.0.0.1:{port}/s/sess/session", additional_headers=headers
                 ) as ws:
-                    ws.receive_text()
+                    with pytest.raises(Exception):  # noqa: B017 - the proxy closes the leg
+                        await asyncio.wait_for(ws.recv(), 5)
+        return captured["headers"]
 
-        assert closed.value.code == 1011
-        connect.assert_not_called()
+    @staticmethod
+    def _root_server_config(app):
+        from niuu.server_config import uvicorn_config
+
+        return uvicorn_config(app, host="127.0.0.1", port=0)
+
+    @staticmethod
+    def _proxy_headers_on_config(app):
+        import uvicorn
+
+        # uvicorn's defaults, as a launcher that does not set proxy_headers runs it.
+        return uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+
+    @pytest.mark.parametrize("config", ["root_server", "proxy_headers_on"])
+    async def test_a_spoofed_forwarded_for_from_loopback_is_not_the_owners_device(
+        self, tmp_path, config
+    ) -> None:
+        """LEX-3153 r1 H1, through uvicorn's own middleware (fails on cfd8e291d)."""
+        factory = getattr(self, f"_{config}_config")
+
+        headers = await self._live_ws_headers(
+            self._trusted_app(tmp_path), factory, {"x-forwarded-for": "100.100.1.1"}
+        )
+
+        assert headers["x-niuu-sender-trust"] == "demote"
+        assert headers["x-niuu-sender-source"].startswith("local_no_token")
+
+    async def test_the_root_server_keeps_the_socket_peer(self, tmp_path) -> None:
+        captured: dict = {}
+
+        async def peer(request: Request):
+            captured["client"] = request.client.host
+            return Response("ok")
+
+        app = FastAPI()
+        app.add_api_route("/peer", peer)
+        async with serving_root(app) as port:
+            async with httpx.AsyncClient() as client:
+                await client.get(
+                    f"http://127.0.0.1:{port}/peer", headers={"x-forwarded-for": "100.100.1.1"}
+                )
+
+        assert captured["client"] == "127.0.0.1"
 
     def _http(self, app, path: str, peer: str, headers: dict | None = None, method="post"):
         with patch("httpx.AsyncClient") as mock_client_cls:
@@ -979,6 +1059,18 @@ class TestSenderTrustStamp:
         assert sent["x-niuu-sender-source"].startswith("tailnet_tagged")
         assert "x-forge-sender-token" not in sent
 
+    def test_a_help_answer_is_stamped(self, tmp_path) -> None:
+        resp, sent = self._http(
+            # Answering is the owner's room role: dev identity stamps it.
+            self._trusted_app(tmp_path, dev_identity=True),
+            "help/requests/req-1/answer",
+            "127.0.0.1",
+        )
+
+        assert resp.status_code == 200
+        assert sent["x-niuu-sender-trust"] == "demote"
+        assert sent["x-niuu-sender-source"] == "local_no_token 127.0.0.1"
+
     def test_other_routes_are_not_classified(self, tmp_path) -> None:
         app = self._trusted_app(tmp_path, fail=True)
 
@@ -989,10 +1081,11 @@ class TestSenderTrustStamp:
         assert resp.status_code == 200
         assert "x-niuu-sender-trust" not in sent
 
-    def test_a_room_message_is_refused_when_whois_cannot_answer(self, tmp_path) -> None:
+    def test_a_room_message_is_stamped_demote_when_whois_cannot_answer(self, tmp_path) -> None:
         app = self._trusted_app(tmp_path, fail=True)
 
         resp, sent = self._http(app, "room/direct", "100.100.1.1")
 
-        assert resp.status_code == 503
-        assert sent is None
+        assert resp.status_code == 200
+        assert sent["x-niuu-sender-trust"] == "demote"
+        assert sent["x-niuu-sender-source"] == "whois_unanswered 100.100.1.1"

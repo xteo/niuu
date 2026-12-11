@@ -24,9 +24,9 @@ from niuu.domain.services.sender_trust import (
     SENDER_TRUST_HEADER,
     SenderTrust,
     SourceVerdict,
+    presented_source,
 )
 from niuu.domain.session_endpoint import BROKER_UNAVAILABLE_HEADER
-from niuu.ports.peer_identity import PeerIdentityError
 from niuu.ports.session_proxy import SessionProxyTarget
 from niuu.room_access import ROOM_ROLE_HEADER, ROOM_ROLE_RANK, required_role_for_route
 
@@ -467,6 +467,12 @@ def _proxy_forward_headers(
 # Broker routes that record a message as a person's (a room message from the owner's
 # client); the proxy stamps its sender-trust verdict on these (LEX-3153).
 _HUMAN_MESSAGE_ROUTES = frozenset({"room/message", "room/direct"})
+# A help request's answer is recorded as the owner's too.
+_HELP_ANSWER_ROUTE = re.compile(r"help/requests/[^/]+/answer")
+
+
+def _is_human_message_route(path: str) -> bool:
+    return path in _HUMAN_MESSAGE_ROUTES or _HELP_ANSWER_ROUTE.fullmatch(path) is not None
 
 
 async def _sender_verdict(
@@ -477,10 +483,12 @@ async def _sender_verdict(
         return None
     client = connection.client
     server = connection.scope.get("server") or (None,)
+    presented_token, forwarded = presented_source(connection.headers)
     return await sender_trust.verdict_for(
         peer_host=client.host if client else None,
         server_host=server[0],
-        presented_token=connection.headers.get(SENDER_TOKEN_HEADER),
+        presented_token=presented_token,
+        forwarded=forwarded,
     )
 
 
@@ -648,12 +656,7 @@ async def _proxy_ws(
     # Only the chat leg carries messages a person writes; a ravn peer is an agent.
     sender_verdict: SourceVerdict | None = None
     if broker_path == "/session":
-        try:
-            sender_verdict = await _sender_verdict(skuld_reg.sender_trust, websocket)
-        except PeerIdentityError as exc:
-            logger.error("Session proxy cannot classify %s: %s", log_label, exc)
-            await websocket.close(code=1011, reason="Cannot tell where this connection came from")
-            return
+        sender_verdict = await _sender_verdict(skuld_reg.sender_trust, websocket)
 
     port = skuld_reg.get_port(session_id)
     target = None if port is not None else await skuld_reg.resolve_target(session_id)
@@ -933,14 +936,8 @@ def register_session_proxy_routes(app: FastAPI, skuld_reg: SkuldPortRegistry) ->
             headers.update(_verified_identity_headers(await _proxy_principal(request)))
         if room_role is not None:
             headers[ROOM_ROLE_HEADER] = room_role
-        if request.method == "POST" and unquoted_path in _HUMAN_MESSAGE_ROUTES:
-            try:
-                verdict = await _sender_verdict(skuld_reg.sender_trust, request)
-            except PeerIdentityError as exc:
-                return JSONResponse(
-                    {"detail": f"Cannot tell where this message came from: {exc}"},
-                    status_code=503,
-                )
+        if request.method == "POST" and _is_human_message_route(unquoted_path):
+            verdict = await _sender_verdict(skuld_reg.sender_trust, request)
             headers.update(skuld_reg.sender_trust.broker_headers(verdict))
         if target is not None:
             url, service_host = _session_http_connect_url(target, proxy_path)

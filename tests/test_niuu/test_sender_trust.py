@@ -20,6 +20,7 @@ from niuu.domain.services.sender_trust import (
     SourceVerdict,
     build_sender_trust,
     judge_stamped_sender,
+    presented_source,
     read_local_token,
     sender_trust_stamp,
 )
@@ -134,6 +135,74 @@ class TestClassify:
         assert whois.asked == []
 
 
+class TestForwardedAndInternal:
+    """LEX-3153 r1: a relayed request is local; Forge's own hop carries its credential."""
+
+    @pytest.mark.parametrize("peer", [OWN_PHONE, "8.8.8.8", "127.0.0.1", None])
+    async def test_a_forwarded_request_is_a_local_caller_whatever_peer_it_names(self, peer):
+        verdict = await trust().classify(
+            peer_host=peer, server_host="127.0.0.1", presented_token=None, forwarded=True
+        )
+
+        assert verdict.source is SenderSource.LOCAL_NO_TOKEN
+        assert verdict.peer.startswith("forwarded ")
+
+    async def test_a_forwarded_request_with_the_token_is_identified(self):
+        verdict = await trust().classify(
+            peer_host=OWN_PHONE, server_host=HOST, presented_token=TOKEN, forwarded=True
+        )
+
+        assert verdict.source is SenderSource.LOCAL_TOKEN
+
+    @pytest.mark.parametrize(
+        ("headers", "expected"),
+        [
+            ({}, (None, False)),
+            ({"x-forge-sender-token": "t"}, ("t", False)),
+            ({"x-forwarded-for": OWN_PHONE}, (None, True)),
+            ({"forwarded": f"for={OWN_PHONE}"}, (None, True)),
+            ({"x-real-ip": OWN_PHONE}, (None, True)),
+        ],
+    )
+    def test_presented_source_reads_the_token_and_forwarding(self, headers, expected):
+        assert presented_source(headers) == expected
+
+    async def test_forges_internal_hop_is_identified_from_this_host_only(self):
+        sender_trust = trust()
+        internal = sender_trust.internal_token
+
+        local = await sender_trust.classify(
+            peer_host=HOST, server_host=HOST, presented_token=internal
+        )
+        remote = await sender_trust.classify(
+            peer_host=OTHER_LOGIN, server_host=HOST, presented_token=internal
+        )
+
+        assert internal
+        assert local.source is SenderSource.FORGE_INTERNAL and local.identified
+        assert remote.source is SenderSource.TAILNET_OTHER_LOGIN
+
+    def test_the_internal_credential_is_per_instance_and_absent_when_off(self):
+        assert trust().internal_token != trust().internal_token
+        assert SenderTrust(mode="off").internal_token is None
+
+    async def test_a_non_json_whois_answer_changes_nothing_in_log_mode(self, monkeypatch):
+        monkeypatch.setattr(
+            httpx,
+            "AsyncHTTPTransport",
+            lambda *, uds: httpx.MockTransport(lambda _: httpx.Response(200, text="oops")),
+        )
+        whois = TailscaleLocalApiWhois(socket_path="/run/ts.sock", timeout_seconds=2.0)
+        sender_trust = trust("log", whois)
+
+        verdict = await sender_trust.verdict_for(
+            peer_host=OWN_PHONE, server_host=HOST, presented_token=None
+        )
+
+        assert verdict.source is SenderSource.WHOIS_UNANSWERED
+        assert sender_trust.note(verdict, path="messages", sender_kind="user") is False
+
+
 class TestVerdictFor:
     async def test_off_never_classifies(self):
         whois = tailnet()
@@ -160,24 +229,18 @@ class TestVerdictFor:
 
         assert verdict is not None and verdict.source is SenderSource.TAILNET_OTHER_LOGIN
 
-    async def test_enforce_raises_when_whois_cannot_answer(self):
-        whois = FakeWhois({OWN_PHONE: PeerIdentityError("socket gone")})
-
-        with pytest.raises(PeerIdentityError):
-            await trust(whois=whois).verdict_for(
-                peer_host=OWN_PHONE, server_host=HOST, presented_token=None
-            )
-
-    async def test_log_mode_logs_an_unanswered_whois_and_changes_nothing(self, caplog):
+    @pytest.mark.parametrize("mode", ["enforce", "log"])
+    async def test_an_unanswered_whois_is_an_unidentified_source(self, mode, caplog):
         whois = FakeWhois({OWN_PHONE: PeerIdentityError("socket gone")})
 
         with caplog.at_level(logging.ERROR):
-            verdict = await trust("log", whois).verdict_for(
+            verdict = await trust(mode, whois).verdict_for(
                 peer_host=OWN_PHONE, server_host=HOST, presented_token=None
             )
 
-        assert verdict is None
-        assert "enforce would refuse" in caplog.text
+        assert verdict == SourceVerdict(SenderSource.WHOIS_UNANSWERED, OWN_PHONE)
+        assert "whois could not classify" in caplog.text
+        assert "socket gone" in caplog.text
 
 
 class TestNote:
@@ -394,6 +457,7 @@ class TestTailscaleWhois:
         "response",
         [
             httpx.Response(500, text="boom"),
+            httpx.Response(200, text="<html>not json</html>"),
             httpx.Response(200, json={"Node": {}, "UserProfile": {}}),
             httpx.Response(
                 200, json={"Node": {"Tags": "tag:x"}, "UserProfile": {"LoginName": "a"}}

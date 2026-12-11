@@ -2729,13 +2729,13 @@ class TestSenderTrust:
         assert len(lines) == 1
         assert "source=tailnet_tagged" in lines[0] and "path=messages" in lines[0]
 
-    def test_enforce_refuses_when_whois_cannot_answer(self, service, repository):
+    def test_enforce_demotes_an_inferred_owner_when_whois_cannot_answer(self, service, repository):
         response, frame = self._post(
             service, repository, self.CLIENT_ID, peer=self.OWN_DEVICE, fail=True
         )
 
-        assert response.status_code == 503
-        assert frame is None
+        assert response.status_code == 200
+        assert frame["sender"] == {"kind": "agent", "sub_kind": "unknown"}
 
     def test_log_mode_delivers_when_whois_cannot_answer(self, service, repository):
         response, frame = self._post(
@@ -2815,6 +2815,176 @@ class TestSenderTrust:
 
         assert response.status_code == 403
         assert data is None
+
+    FLOCK = {"workload_type": "ravn_flock", "workload_config": {"initiative_context": "go"}}
+
+    def test_a_flock_context_named_the_owners_from_elsewhere_is_refused(self, service):
+        response, data = self._create(
+            service, self.FLOCK | {"initial_prompt_sender": "user"}, peer=self.TAGGED
+        )
+
+        assert response.status_code == 403
+        assert data is None
+
+    def test_a_flock_context_with_no_sender_from_elsewhere_is_unidentified(self, service):
+        _, data = self._create(service, self.FLOCK, peer="127.0.0.1")
+
+        assert data.initial_prompt_sender == self.UNKNOWN
+
+    def test_a_flock_context_from_the_owners_device_stays_the_users(self, service):
+        _, data = self._create(service, self.FLOCK, peer=self.OWN_DEVICE)
+
+        assert data.initial_prompt_sender is None
+
+    def test_a_named_owner_is_refused_when_whois_cannot_answer(self, service, repository):
+        response, frame = self._post(
+            service,
+            repository,
+            {"content": "hi", "sender": "user"},
+            peer=self.OWN_DEVICE,
+            fail=True,
+        )
+
+        assert response.status_code == 403
+        assert "whois_unanswered" in response.json()["detail"]["message"]
+        assert frame is None
+
+    @pytest.mark.parametrize(
+        "forwarding",
+        [
+            {"x-forwarded-for": "100.100.1.1"},
+            {"forwarded": "for=100.100.1.1"},
+            {"x-real-ip": "100.100.1.1"},
+        ],
+    )
+    def test_a_forwarded_request_is_judged_as_a_local_caller(self, service, repository, forwarding):
+        response, frame = self._post(
+            service,
+            repository,
+            {"content": "hi", "sender": "user"},
+            peer=self.OWN_DEVICE,
+            headers=forwarding,
+        )
+
+        assert response.status_code == 403
+        assert "local_no_token" in response.json()["detail"]["message"]
+        assert frame is None
+
+    @pytest.mark.parametrize("config", ["root_server", "proxy_headers_on"])
+    async def test_a_spoofed_forwarded_for_through_uvicorn_is_refused(
+        self, service, repository, config
+    ):
+        """LEX-3153 r1 H1: through uvicorn's own middleware (fails on cfd8e291d)."""
+        import uvicorn
+
+        from tests.support.live_uvicorn import serving
+
+        session = Session(
+            id=uuid4(),
+            name="target",
+            model="claude-sonnet-4",
+            source=GitSource(repo="https://github.com/org/repo", branch="main"),
+            status=SessionStatus.RUNNING,
+            chat_endpoint="ws://localhost:8080/s/target/session",
+        )
+        await repository.create(session)
+        app = FastAPI()
+        app.include_router(
+            create_router(
+                service,
+                session_participant_service=make_session_participant_service(service),
+                sender_trust=self._trust(),
+            )
+        )
+        if config == "root_server":
+            from niuu.server_config import uvicorn_config
+
+            server_config = uvicorn_config(app, host="127.0.0.1", port=0)
+        else:
+            server_config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+        fake = TestSessionMessages._ack_connect({"type": "user_delivered", "status": "delivered"})
+        with (
+            patch("websockets.asyncio.client.connect", new=fake),
+            patch(
+                "volundr.adapters.inbound.rest.extract_principal",
+                new=AsyncMock(return_value=TestMessageSenders._owner()),
+            ),
+        ):
+            async with serving(server_config) as port:
+                async with httpx.AsyncClient() as client:
+                    response = await client.post(
+                        f"http://127.0.0.1:{port}/api/v1/forge/sessions/{session.id}/messages",
+                        json={"content": "hi", "sender": "user"},
+                        headers={"x-forwarded-for": self.OWN_DEVICE},
+                    )
+
+        assert response.status_code == 403
+        assert "local_no_token" in response.json()["detail"]["message"]
+        assert fake.ws.sent == []
+
+    def test_the_delivery_hop_presents_forges_internal_credential(self, service, repository):
+        senders = TestMessageSenders()
+        target = senders._session(repository)
+        fake = TestSessionMessages._ack_connect({"type": "user_delivered", "status": "delivered"})
+        seen: dict = {}
+
+        def recording_connect(url, **kwargs):
+            seen.update(kwargs)
+            return fake(url, **kwargs)
+
+        sender_trust = self._trust()
+        app = FastAPI()
+        app.include_router(
+            create_router(
+                service,
+                session_participant_service=make_session_participant_service(service),
+                sender_trust=sender_trust,
+            )
+        )
+        with (
+            TestClient(app, client=(self.OWN_DEVICE, 50000)) as client,
+            patch("websockets.asyncio.client.connect", new=recording_connect),
+            patch(
+                "volundr.adapters.inbound.rest.extract_principal",
+                new=AsyncMock(return_value=senders._owner()),
+            ),
+        ):
+            response = client.post(
+                f"/api/v1/forge/sessions/{target.id}/messages",
+                json={"content": "hi", "sender": "user"},
+            )
+
+        assert response.status_code == 200
+        assert json.loads(fake.ws.sent[0])["sender"] == {"kind": "user"}
+        assert seen["additional_headers"] == {"x-forge-sender-token": sender_trust.internal_token}
+
+    def test_with_trust_off_the_delivery_hop_adds_no_header(self, service, repository):
+        senders = TestMessageSenders()
+        target = senders._session(repository)
+        fake = TestSessionMessages._ack_connect({"type": "user_delivered", "status": "delivered"})
+        seen: dict = {}
+
+        def recording_connect(url, **kwargs):
+            seen.update(kwargs)
+            return fake(url, **kwargs)
+
+        app = FastAPI()
+        app.include_router(
+            create_router(
+                service, session_participant_service=make_session_participant_service(service)
+            )
+        )
+        with (
+            TestClient(app) as client,
+            patch("websockets.asyncio.client.connect", new=recording_connect),
+            patch(
+                "volundr.adapters.inbound.rest.extract_principal",
+                new=AsyncMock(return_value=senders._owner()),
+            ),
+        ):
+            client.post(f"/api/v1/forge/sessions/{target.id}/messages", json={"content": "hi"})
+
+        assert "additional_headers" not in seen
 
     def test_a_session_without_a_prompt_is_not_checked(self, service):
         _, data = self._create(service, {}, peer="8.8.8.8")

@@ -167,6 +167,8 @@ def test_install_is_idempotent() -> None:
 _SERVED_BY_INSTALLING_FACTORY = {
     "bifrost/__main__.py": "bifrost/app.py",
     "mimir/__main__.py": "mimir/app.py",
+    # Builds the root server's uvicorn.Config; RootServer.start installs the filter.
+    "niuu/server_config.py": "niuu/root_server.py",
 }
 # Apps the charts/containers serve with the ``uvicorn module:app`` CLI, which
 # bypasses every Python runner: their factory must install it.

@@ -50,7 +50,13 @@ class TailscaleLocalApiWhois(PeerIdentityPort):
                 f"tailscaled whois for {address} answered {response.status_code}: "
                 f"{response.text.strip()}"
             )
-        return _identity_from(address, response.json())
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise PeerIdentityError(
+                f"tailscaled whois for {address} answered 200 with a body that is not JSON"
+            ) from exc
+        return _identity_from(address, body)
 
 
 def _identity_from(address: str, body: Any) -> PeerIdentity:
