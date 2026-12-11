@@ -27,11 +27,13 @@ from niuu.domain.json_text import json_text_safe
 from niuu.domain.message_sender import (
     SENDER_NODE_HEADER,
     SenderError,
+    is_human,
     is_owner_by_voice,
     parse_claimed_sender,
     sender_for_request_id,
     session_sender,
     text_for_model,
+    unknown_sender,
     user_sender,
 )
 from niuu.domain.notifications import notification_visible_to
@@ -41,6 +43,7 @@ from niuu.domain.presented_files import (
     PRESENTED_FILE_LIVE_CACHE,
     presented_file_safety_headers,
 )
+from niuu.domain.services.sender_trust import SENDER_TOKEN_HEADER, SenderTrust
 from niuu.domain.services.token_scope import (
     FORGE_NOTIFY_SCOPE,
     FORGE_SESSION_LIFECYCLE_SCOPE,
@@ -66,6 +69,7 @@ from niuu.domain.session_icon import (
 )
 from niuu.domain.text_projection import projection_revision
 from niuu.forge_mcp.models import ForgeMcpGrant
+from niuu.ports.peer_identity import PeerIdentityError
 from niuu.room_access import ROOM_ROLE_HEADER
 from skuld.conversation_shallow import SHALLOW_DETAIL, elide_turn, elide_turns, is_elided_input
 from skuld.conversation_snapshot import (
@@ -2276,9 +2280,12 @@ def create_router(
     session_participant_service: SessionParticipantService,
     presented_file_store: PresentedFileStore | None = None,
     session_icon_processor: SessionIconProcessor | None = None,
+    sender_trust: SenderTrust | None = None,
 ) -> APIRouter:
     """Create FastAPI router with session, stats, token, repo, and SSE endpoints."""
     router = APIRouter(prefix=prefix)
+    if sender_trust is None:
+        sender_trust = SenderTrust(mode="off")
     if session_icon_processor is None:
         from volundr.adapters.outbound.pillow_session_icons import PillowSessionIconProcessor
 
@@ -2934,13 +2941,19 @@ def create_router(
         principal = await _optional_principal(request)
         # Always, prompt or not: a flock derives its first prompt later, and the
         # body's value must never reach the session unchecked.
-        data = data.model_copy(
-            update={
-                "initial_prompt_sender": await _named_sender(
-                    request, principal, data.initial_prompt_sender
-                )
-            }
-        )
+        named = await _named_sender(request, principal, data.initial_prompt_sender)
+        if data.initial_prompt and (named is None or is_human(named)):
+            # A prompt with no sender is recorded unheaded, as the user's.
+            checked = await _owner_sender_or_demoted(
+                request,
+                named or user_sender(),
+                explicit=named is not None,
+                path="sessions/create",
+            )
+            # Unchanged (None) while it stands as the user's; demoted, it is recorded.
+            if named is not None or not is_human(checked):
+                named = checked
+        data = data.model_copy(update={"initial_prompt_sender": named})
         try:
             started = await project_result(
                 forge.create_and_start_session(data, principal=principal)
@@ -4526,9 +4539,13 @@ def create_router(
             raise HTTPException(status_code=400, detail="Invalid request_id")
 
         principal = await extract_principal(request)
-        sender = await _named_sender(
-            request, principal, body.get("sender")
-        ) or sender_for_request_id(req_id)
+        named = await _named_sender(request, principal, body.get("sender"))
+        sender = await _owner_sender_or_demoted(
+            request,
+            named or sender_for_request_id(req_id),
+            explicit=named is not None,
+            path="messages",
+        )
         return await _deliver_session_message(
             request, principal, session_id, content=content, req_id=req_id, sender=sender
         )
@@ -4571,6 +4588,11 @@ def create_router(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Notifications are not enabled on this Forge",
             )
+        # An answer is the user's by definition and closes the question on every
+        # device, so an unidentified source is refused, never recorded as someone else.
+        await _owner_sender_or_demoted(
+            request, user_sender(), explicit=True, path="notifications/answer"
+        )
         device = AnsweredBy(device_id=body.device_id, device_label=body.device_label)
 
         async def deliverable(notification: Any) -> None:
@@ -4715,6 +4737,52 @@ def create_router(
             return parse_claimed_sender(claimed)
         except SenderError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    async def _owner_sender_or_demoted(
+        request: Request,
+        sender: dict[str, Any],
+        *,
+        explicit: bool,
+        path: str,
+    ) -> dict[str, Any]:
+        """The sender to record once sender trust has seen where the request came from.
+
+        Only a human sender (the user, or the user by voice) is checked (LEX-3153).
+        From an unidentified source under ``enforce``, a sender the caller named is
+        refused (403): it asked to be recorded as the owner and must learn it was not;
+        a sender only inferred from a client-shaped request id is recorded as an
+        unidentified sender instead. ``log`` mode logs and changes nothing.
+        """
+        if not sender_trust.active or not is_human(sender):
+            return sender
+        try:
+            verdict = await sender_trust.verdict_for(
+                peer_host=request.client.host if request.client else None,
+                server_host=(request.scope.get("server") or (None,))[0],
+                presented_token=request.headers.get(SENDER_TOKEN_HEADER),
+            )
+        except PeerIdentityError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Cannot tell where this message came from: {exc}",
+            ) from exc
+        if verdict is None:
+            return sender
+        if not sender_trust.note(verdict, path=path, sender_kind=sender.get("sub_kind") or "user"):
+            return sender
+        if explicit:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "unidentified_sender",
+                    "message": (
+                        "Only the owner's own tailnet devices, or a caller on this host "
+                        f"presenting the {SENDER_TOKEN_HEADER} token, may send as the owner "
+                        f"(this request: {verdict.source.value}); send as 'automation' instead"
+                    ),
+                },
+            )
+        return unknown_sender()
 
     async def _deliver_session_message(
         request: Request,

@@ -2589,3 +2589,234 @@ def test_a_flock_without_a_prompt_still_has_its_sender_checked(client):
 
     assert response.status_code == 400
     assert data is None
+
+
+class TestSenderTrust:
+    """LEX-3153: only the owner's own devices, or a local token holder, send as the owner."""
+
+    OWNER = "owner@example.com"
+    TOKEN = "local-token-value"
+    OWN_DEVICE = "100.100.1.1"
+    TAGGED = "100.100.1.2"
+    OTHER = "100.100.1.3"
+
+    def _trust(self, mode: str = "enforce", fail: bool = False):
+        from niuu.domain.services.sender_trust import SenderTrust
+        from niuu.ports.peer_identity import PeerIdentity, PeerIdentityError, PeerIdentityPort
+
+        owner = self.OWNER
+        answers = {
+            self.OWN_DEVICE: PeerIdentity(login=owner, tags=(), node="owners-iphone"),
+            self.TAGGED: PeerIdentity(login=owner, tags=("tag:agent",), node="spark"),
+            self.OTHER: PeerIdentity(login="guest@example.com", tags=(), node="guest"),
+        }
+
+        class _Whois(PeerIdentityPort):
+            async def whois(self, address: str):
+                if fail:
+                    raise PeerIdentityError("tailscaled is not answering")
+                return answers.get(address)
+
+        return SenderTrust(
+            mode=mode, owner_logins=[owner], local_token=self.TOKEN, peer_identity=_Whois()
+        )
+
+    def _client(self, service, *, peer: str, mode: str = "enforce", fail: bool = False):
+        app = FastAPI()
+        app.include_router(
+            create_router(
+                service,
+                session_participant_service=make_session_participant_service(service),
+                sender_trust=self._trust(mode, fail),
+            )
+        )
+        return TestClient(app, client=(peer, 50000))
+
+    def _post(self, service, repository, body: dict, *, peer: str, mode="enforce", **kw):
+        senders = TestMessageSenders()
+        target = senders._session(repository)
+        fake = TestSessionMessages._ack_connect({"type": "user_delivered", "status": "delivered"})
+        with (
+            self._client(service, peer=peer, mode=mode, fail=kw.get("fail", False)) as client,
+            patch("websockets.asyncio.client.connect", new=fake),
+            patch(
+                "volundr.adapters.inbound.rest.extract_principal",
+                new=AsyncMock(return_value=senders._owner()),
+            ),
+        ):
+            response = client.post(
+                f"/api/v1/forge/sessions/{target.id}/messages",
+                json=body,
+                headers=kw.get("headers", {}),
+            )
+        frame = json.loads(fake.ws.sent[0]) if fake.ws.sent else None
+        return response, frame
+
+    CLIENT_ID = {"content": "hi", "request_id": "forge-ios-1"}
+    UNKNOWN = {"kind": "agent", "sub_kind": "unknown"}
+
+    @pytest.mark.parametrize(
+        ("peer", "headers", "sender"),
+        [
+            ("100.100.1.1", {}, {"kind": "user"}),
+            ("127.0.0.1", {"x-forge-sender-token": "local-token-value"}, {"kind": "user"}),
+            ("127.0.0.1", {}, {"kind": "agent", "sub_kind": "unknown"}),
+            (
+                "127.0.0.1",
+                {"x-forge-sender-token": "nope"},
+                {"kind": "agent", "sub_kind": "unknown"},
+            ),
+            ("100.100.1.2", {}, {"kind": "agent", "sub_kind": "unknown"}),
+            ("100.100.1.3", {}, {"kind": "agent", "sub_kind": "unknown"}),
+            ("192.168.1.20", {}, {"kind": "agent", "sub_kind": "unknown"}),
+            ("8.8.8.8", {}, {"kind": "agent", "sub_kind": "unknown"}),
+        ],
+    )
+    def test_an_inferred_owner_stands_only_from_an_identified_source(
+        self, service, repository, peer, headers, sender
+    ):
+        response, frame = self._post(
+            service, repository, self.CLIENT_ID, peer=peer, headers=headers
+        )
+
+        assert response.status_code == 200
+        assert frame["sender"] == sender
+        if sender == self.UNKNOWN:
+            assert frame["content"] == f"{TestMessageSenders.UNKNOWN_HEADER}\n\nhi"
+
+    @pytest.mark.parametrize("claimed", ["user", "voice_call"])
+    def test_a_named_owner_from_an_unidentified_source_is_refused(
+        self, service, repository, claimed
+    ):
+        response, frame = self._post(
+            service, repository, {"content": "hi", "sender": claimed}, peer=self.OTHER
+        )
+
+        assert response.status_code == 403
+        assert response.json()["detail"]["code"] == "unidentified_sender"
+        assert "tailnet_other_login" in response.json()["detail"]["message"]
+        assert frame is None
+
+    def test_a_named_owner_from_the_owners_device_is_delivered(self, service, repository):
+        response, frame = self._post(
+            service, repository, {"content": "hi", "sender": "voice_call"}, peer=self.OWN_DEVICE
+        )
+
+        assert response.status_code == 200
+        assert frame["sender"] == {"kind": "agent", "sub_kind": "voice_call"}
+
+    def test_a_non_owner_sender_is_never_checked(self, service, repository):
+        response, frame = self._post(
+            service, repository, {"content": "hi", "sender": "automation"}, peer="8.8.8.8"
+        )
+
+        assert response.status_code == 200
+        assert frame["sender"] == {"kind": "agent", "sub_kind": "automation"}
+
+    def test_log_mode_changes_nothing_and_logs_one_line(self, service, repository, caplog):
+        with caplog.at_level("WARNING", logger="niuu.domain.services.sender_trust"):
+            response, frame = self._post(
+                service,
+                repository,
+                {"content": "hi", "sender": "user"},
+                peer=self.TAGGED,
+                mode="log",
+            )
+
+        assert response.status_code == 200
+        assert frame["sender"] == {"kind": "user"}
+        lines = [r.getMessage() for r in caplog.records if "sender_trust" in r.getMessage()]
+        assert len(lines) == 1
+        assert "source=tailnet_tagged" in lines[0] and "path=messages" in lines[0]
+
+    def test_enforce_refuses_when_whois_cannot_answer(self, service, repository):
+        response, frame = self._post(
+            service, repository, self.CLIENT_ID, peer=self.OWN_DEVICE, fail=True
+        )
+
+        assert response.status_code == 503
+        assert frame is None
+
+    def test_log_mode_delivers_when_whois_cannot_answer(self, service, repository):
+        response, frame = self._post(
+            service, repository, self.CLIENT_ID, peer=self.OWN_DEVICE, mode="log", fail=True
+        )
+
+        assert response.status_code == 200
+        assert frame["sender"] == {"kind": "user"}
+
+    def test_a_question_answer_from_an_unidentified_source_is_refused_unrecorded(self, service):
+        notifications = MagicMock()
+        notifications.answer_question = AsyncMock()
+        with (
+            self._client(service, peer=self.OTHER) as client,
+            patch(
+                "volundr.adapters.inbound.rest.extract_principal",
+                new=AsyncMock(return_value=TestMessageSenders._owner()),
+            ),
+        ):
+            client.app.state.notification_service = notifications
+            response = client.post(
+                f"/api/v1/forge/notifications/{uuid4()}/answer",
+                json={
+                    "request_id": "forge-ios-answer-1",
+                    "content": "yes",
+                    "device_id": "d1",
+                    "device_label": "iPhone",
+                },
+            )
+
+        assert response.status_code == 403
+        notifications.answer_question.assert_not_awaited()
+
+    def _create(self, service, body: dict, *, peer: str):
+        from volundr.domain.services.forge import ForgeService
+        from volundr.domain.services.session import RepoValidationError
+
+        seen: dict = {}
+
+        async def capture(self, data, *, principal=None):
+            seen["data"] = data
+            raise RepoValidationError("repo", "stop after capture")
+
+        with (
+            self._client(service, peer=peer) as client,
+            patch.object(ForgeService, "create_and_start_session", capture),
+            patch(
+                "volundr.adapters.inbound.auth.extract_principal",
+                new=AsyncMock(return_value=TestMessageSenders._owner()),
+            ),
+        ):
+            identity = MagicMock()
+            identity.get_or_provision_user = AsyncMock()
+            client.app.state.identity = identity
+            response = client.post(
+                "/api/v1/forge/sessions",
+                json={"name": "child", "model": "claude-sonnet-4"} | body,
+            )
+        return response, seen.get("data")
+
+    def test_a_first_prompt_from_the_owners_device_stays_the_users(self, service):
+        _, data = self._create(service, {"initial_prompt": "hello"}, peer=self.OWN_DEVICE)
+
+        assert data.initial_prompt_sender is None
+
+    def test_a_first_prompt_from_an_unidentified_source_is_unidentified(self, service):
+        _, data = self._create(service, {"initial_prompt": "hello"}, peer="127.0.0.1")
+
+        assert data.initial_prompt_sender == self.UNKNOWN
+
+    def test_a_first_prompt_named_the_owners_from_elsewhere_is_refused(self, service):
+        response, data = self._create(
+            service,
+            {"initial_prompt": "hello", "initial_prompt_sender": "user"},
+            peer=self.TAGGED,
+        )
+
+        assert response.status_code == 403
+        assert data is None
+
+    def test_a_session_without_a_prompt_is_not_checked(self, service):
+        _, data = self._create(service, {}, peer="8.8.8.8")
+
+        assert data.initial_prompt_sender is None

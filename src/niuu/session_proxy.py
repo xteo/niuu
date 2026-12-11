@@ -18,7 +18,15 @@ from starlette.responses import JSONResponse, Response
 from identity.adapters.http_auth import extract_principal
 from niuu.config import NiuuSettings
 from niuu.domain.models import Principal
+from niuu.domain.services.sender_trust import (
+    SENDER_SOURCE_HEADER,
+    SENDER_TOKEN_HEADER,
+    SENDER_TRUST_HEADER,
+    SenderTrust,
+    SourceVerdict,
+)
 from niuu.domain.session_endpoint import BROKER_UNAVAILABLE_HEADER
+from niuu.ports.peer_identity import PeerIdentityError
 from niuu.ports.session_proxy import SessionProxyTarget
 from niuu.room_access import ROOM_ROLE_HEADER, ROOM_ROLE_RANK, required_role_for_route
 
@@ -126,6 +134,18 @@ class SkuldPortRegistry:
         # (see close_connections) instead of relying solely on
         # _revalidate_loop's interval poll.
         self._live_connections: dict[tuple[str, str], set[WebSocket]] = {}
+        # Which sources may be recorded as the owner (LEX-3153). Off until the
+        # composition root sets the configured one.
+        self._sender_trust = SenderTrust(mode="off")
+
+    @property
+    def sender_trust(self) -> SenderTrust:
+        """Sender trust for messages that come through this proxy (LEX-3153)."""
+        return self._sender_trust
+
+    def set_sender_trust(self, sender_trust: SenderTrust) -> None:
+        """Inject the configured sender trust (``sender_trust``)."""
+        self._sender_trust = sender_trust
 
     @property
     def dev_identity(self) -> bool:
@@ -444,6 +464,26 @@ def _proxy_forward_headers(
     return headers
 
 
+# Broker routes that record a message as a person's (a room message from the owner's
+# client); the proxy stamps its sender-trust verdict on these (LEX-3153).
+_HUMAN_MESSAGE_ROUTES = frozenset({"room/message", "room/direct"})
+
+
+async def _sender_verdict(
+    sender_trust: SenderTrust, connection: WebSocket | Request
+) -> SourceVerdict | None:
+    """Classify where a proxied connection came from; ``None`` when it may be the owner."""
+    if not sender_trust.active:
+        return None
+    client = connection.client
+    server = connection.scope.get("server") or (None,)
+    return await sender_trust.verdict_for(
+        peer_host=client.host if client else None,
+        server_host=server[0],
+        presented_token=connection.headers.get(SENDER_TOKEN_HEADER),
+    )
+
+
 def _without_dev_params(
     params: list[tuple[str, str]], *, dev_identity: bool
 ) -> list[tuple[str, str]]:
@@ -605,6 +645,15 @@ async def _proxy_ws(
     if require_owner and room_role != "owner":
         await websocket.close(code=1008, reason="This connection requires the owner room role")
         return
+    # Only the chat leg carries messages a person writes; a ravn peer is an agent.
+    sender_verdict: SourceVerdict | None = None
+    if broker_path == "/session":
+        try:
+            sender_verdict = await _sender_verdict(skuld_reg.sender_trust, websocket)
+        except PeerIdentityError as exc:
+            logger.error("Session proxy cannot classify %s: %s", log_label, exc)
+            await websocket.close(code=1011, reason="Cannot tell where this connection came from")
+            return
 
     port = skuld_reg.get_port(session_id)
     target = None if port is not None else await skuld_reg.resolve_target(session_id)
@@ -678,7 +727,8 @@ async def _proxy_ws(
                 dev_identity=skuld_reg.dev_identity,
                 principal=principal,
                 room_role=room_role,
-            ),
+            )
+            | skuld_reg.sender_trust.broker_headers(sender_verdict),
             connect_kwargs=connect_kwargs,
             on_connected=_mark_connected,
             revalidate=_revalidate,
@@ -867,7 +917,15 @@ def register_session_proxy_routes(app: FastAPI, skuld_reg: SkuldPortRegistry) ->
         # session only ever sees x-auth-* the proxy resolved itself. The room
         # role header is always dropped from the client's own request and
         # replaced with the proxy's own resolution, never conditionally.
-        dropped = {"host", "content-length", "transfer-encoding", ROOM_ROLE_HEADER}
+        dropped = {
+            "host",
+            "content-length",
+            "transfer-encoding",
+            ROOM_ROLE_HEADER,
+            SENDER_TRUST_HEADER,
+            SENDER_SOURCE_HEADER,
+            SENDER_TOKEN_HEADER,
+        }
         if not skuld_reg.dev_identity:
             dropped |= _IDENTITY_HEADERS
         headers = {k: v for k, v in request.headers.items() if k.lower() not in dropped}
@@ -875,6 +933,15 @@ def register_session_proxy_routes(app: FastAPI, skuld_reg: SkuldPortRegistry) ->
             headers.update(_verified_identity_headers(await _proxy_principal(request)))
         if room_role is not None:
             headers[ROOM_ROLE_HEADER] = room_role
+        if request.method == "POST" and unquoted_path in _HUMAN_MESSAGE_ROUTES:
+            try:
+                verdict = await _sender_verdict(skuld_reg.sender_trust, request)
+            except PeerIdentityError as exc:
+                return JSONResponse(
+                    {"detail": f"Cannot tell where this message came from: {exc}"},
+                    status_code=503,
+                )
+            headers.update(skuld_reg.sender_trust.broker_headers(verdict))
         if target is not None:
             url, service_host = _session_http_connect_url(target, proxy_path)
             headers["Host"] = service_host

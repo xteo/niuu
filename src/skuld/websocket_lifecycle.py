@@ -15,6 +15,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from identity.models import Principal, Resource
 from identity.ports import AuthorizationEvaluationError
 from niuu.domain.history_control import history_gap
+from niuu.domain.services.sender_trust import sender_trust_stamp
 from niuu.domain.text_projection import projection_revision
 from niuu.domain.transcript_reducer import PER_CONNECT_MARKER
 from niuu.room_access import ROOM_ROLE_RANK
@@ -366,6 +367,7 @@ class WebSocketLifecycleMixin:
             history_protocol=2 if protocol2 else 0,
             history_bootstrap_max_frames=self._settings.history_bootstrap_max_frames,
             room_role=room_role,
+            sender_trust=sender_trust_stamp(websocket.headers),
         )
         if not protocol2:
             self._channels.add(channel)

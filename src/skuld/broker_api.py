@@ -34,6 +34,7 @@ from niuu.domain.broker_contract import BROKER_CONTRACT
 from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.history_paging import InvalidHistoryCursorError
 from niuu.domain.json_text import json_text_safe
+from niuu.domain.message_sender import SenderError, user_sender
 from niuu.domain.notifications import IDEMPOTENCY_KEY_PATTERN, MAX_ATTACHMENTS
 from niuu.domain.presented_files import (
     PRESENTED_FILE_LIVE_CACHE,
@@ -41,6 +42,7 @@ from niuu.domain.presented_files import (
     presented_file_safety_headers,
 )
 from niuu.domain.presented_placement import ANCHOR_KEY, NAMES_KEY, presenting_call_anchor
+from niuu.domain.services.sender_trust import judge_stamped_sender, sender_trust_stamp
 from niuu.domain.text_projection import projection_revision
 from niuu.forge_mcp.models import ForgeApiError
 from niuu.room_access import ROOM_ROLE_HEADER, ROOM_ROLE_RANK, required_role_for_route
@@ -1827,9 +1829,25 @@ def _room_identity_fields(
     return None, f"room_{role}"
 
 
+def _check_room_message_source(request: Request, path: str) -> None:
+    """Refuse a person's room message from an unidentified source (LEX-3153).
+
+    The session proxy stamps where the request came from. A room message is
+    recorded as a person's with no sender to demote to, so ``demote`` refuses it;
+    ``log`` logs and lets it through.
+    """
+    try:
+        judge_stamped_sender(
+            sender_trust_stamp(request.headers), user_sender(), explicit=True, path=path
+        )
+    except SenderError as exc:
+        raise HTTPException(403, str(exc)) from exc
+
+
 @app.post("/api/room/message")
 async def send_room_message(request: Request, body: _RoomMessageRequest) -> dict:
     """Inject a human-originated message into the active room session."""
+    _check_room_message_source(request, "room/message")
     role = await _room_role_from_state(request)
     participant_id, source = _room_identity_fields(role, body.participant_id, body.source)
     metadata = _sanitize_room_metadata(role, body.metadata)
@@ -1854,6 +1872,7 @@ async def send_room_message(request: Request, body: _RoomMessageRequest) -> dict
 @app.post("/api/room/direct")
 async def send_directed_room_message(request: Request, body: _DirectedRoomMessageRequest) -> dict:
     """Inject a human-originated directed room message."""
+    _check_room_message_source(request, "room/direct")
     role = await _room_role_from_state(request)
     participant_id, source = _room_identity_fields(role, body.participant_id, body.source)
     if not broker._reply_context_consumption_allowed(body.target_peer_id, role):

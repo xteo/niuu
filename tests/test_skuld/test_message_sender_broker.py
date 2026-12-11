@@ -343,3 +343,102 @@ async def test_forges_voice_frame_is_accepted_by_old_and_new_brokers(
     expected = _old_text_for_model if old_broker else text_for_model
     assert _delivered(broker) == expected(sender, "add milk")
     assert _rebuilt_user_turn(broker)["sender"] == sender
+
+
+# LEX-3153: the session proxy stamps a connection from an unidentified source.
+
+
+async def _dispatch_stamped(broker: Broker, frame: dict, stamp: tuple[str, str] | None) -> None:
+    broker._sender_trust_for = MagicMock(return_value=stamp)
+    await _dispatch(broker, frame)
+
+
+IOS_ID = "2E95A1C7-A6F4-4BF7-8F33-CAF794B55B86"
+
+
+async def test_a_demoted_connections_client_id_is_recorded_as_unknown(broker):
+    await _dispatch_stamped(
+        broker, {"content": "hi", "request_id": IOS_ID}, ("demote", "lan 192.168.1.20")
+    )
+
+    assert broker._conversation_turns[-1].sender == UNKNOWN
+    assert _delivered(broker) == f"{UNKNOWN_HEADER}\n\nhi"
+
+
+@pytest.mark.parametrize("named", ["user", "voice_call"])
+async def test_a_demoted_connection_cannot_name_the_owner(broker, named):
+    await _dispatch_stamped(
+        broker, {"content": "hi", "sender": named}, ("demote", "tailnet_tagged tag:agent")
+    )
+
+    assert broker._conversation_turns == []
+    broker._transport.send_message.assert_not_awaited()
+    error = broker._send_broker_frame_to.await_args.args[1]
+    assert error["code"] == "invalid_sender"
+    assert "tailnet_tagged" in str(error)
+
+
+async def test_a_logged_connection_keeps_the_owner_and_logs(broker, caplog):
+    with caplog.at_level("WARNING", logger="niuu.domain.services.sender_trust"):
+        await _dispatch_stamped(
+            broker, {"content": "hi", "request_id": IOS_ID}, ("log", "local_no_token 127.0.0.1")
+        )
+
+    assert broker._conversation_turns[-1].sender == {"kind": "user"}
+    assert "source=local_no_token 127.0.0.1 path=ws/session" in caplog.text
+
+
+async def test_a_demoted_connection_may_still_send_as_automation(broker):
+    await _dispatch_stamped(
+        broker, {"content": "nightly done", "sender": "automation"}, ("demote", "no_whois x")
+    )
+
+    assert broker._conversation_turns[-1].sender == {"kind": "agent", "sub_kind": "automation"}
+
+
+async def test_an_unstamped_connection_is_unchanged(broker):
+    await _dispatch_stamped(broker, {"content": "hi", "request_id": IOS_ID}, None)
+
+    assert broker._conversation_turns[-1].sender == {"kind": "user"}
+
+
+def test_the_stamp_is_read_from_the_channel(broker):
+    from skuld.channels import WebSocketChannel
+
+    socket = MagicMock()
+    broker._channels.add(WebSocketChannel(socket, sender_trust=("demote", "lan x")))
+
+    assert broker._sender_trust_for(socket) == ("demote", "lan x")
+    assert broker._sender_trust_for(MagicMock()) is None
+    assert broker._sender_trust_for(None) is None
+
+
+def _allow_steer(broker: Broker) -> None:
+    from dataclasses import replace
+
+    broker._transport.capabilities = replace(broker._transport.capabilities, steer=True)
+
+
+async def test_a_demoted_connection_cannot_steer(broker):
+    from niuu.domain.message_sender import SenderError
+
+    broker._transport.send_control = AsyncMock()
+    _allow_steer(broker)
+
+    with pytest.raises(SenderError, match="this connection: lan"):
+        await _dispatch_stamped(
+            broker,
+            {"type": "steer_active_turn", "content": "stop and push"},
+            ("demote", "lan 192.168.1.20"),
+        )
+
+    broker._transport.send_control.assert_not_awaited()
+
+
+async def test_an_identified_connection_steers(broker):
+    broker._transport.send_control = AsyncMock()
+    _allow_steer(broker)
+
+    await _dispatch_stamped(broker, {"type": "steer_active_turn", "content": "also lint"}, None)
+
+    broker._transport.send_control.assert_awaited_once_with("steer", content="also lint")

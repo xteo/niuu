@@ -151,6 +151,52 @@ class DynamicAdapterConfig(BaseModel):
     secret_kwargs_env: dict[str, str] = Field(default_factory=dict)
 
 
+def _default_peer_identity() -> DynamicAdapterConfig:
+    return DynamicAdapterConfig(
+        adapter="niuu.adapters.tailscale_whois.TailscaleLocalApiWhois",
+        kwargs={
+            "socket_path": "/var/run/tailscale/tailscaled.sock",
+            # A LocalAPI call on this host; past this the message is refused in
+            # enforce mode (logged in log mode), never attributed.
+            "timeout_seconds": 2.0,
+        },
+    )
+
+
+class SenderTrustConfig(BaseModel):
+    """Who may be recorded as the owner when a message names no verified login (LEX-3153).
+
+    Only for a Forge whose identity is the development allow-all one, where the
+    request itself proves nothing. ``off`` keeps today's behaviour; ``log`` changes
+    nothing and logs one line per message ``enforce`` would not record as the
+    owner's; ``enforce`` records such a message as an unidentified sender, or
+    refuses it where the caller explicitly claimed to be the owner.
+    """
+
+    mode: Literal["off", "log", "enforce"] = Field(
+        default="off",
+        description="off | log (dry run: one log line per message enforce would demote) | enforce",
+    )
+    owner_logins: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Tailnet logins whose untagged devices are the owner's own. Required unless off."
+        ),
+    )
+    local_token_file: str = Field(
+        default="",
+        description=(
+            "File (mode 600, this user's) holding the token a caller on this host presents "
+            "in the x-forge-sender-token header to send as the owner. Empty: no local caller "
+            "is identified."
+        ),
+    )
+    peer_identity: DynamicAdapterConfig = Field(
+        default_factory=_default_peer_identity,
+        description="Adapter answering whois for a peer address (tailscaled LocalAPI).",
+    )
+
+
 class InstanceSeedConfig(BaseModel):
     """Config-seeded runtime instance registration."""
 

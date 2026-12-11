@@ -27,6 +27,7 @@ from niuu.build_identity import build_identity
 from niuu.cors import apply_cors_middleware
 from niuu.domain.guild_membership import GuildInstance
 from niuu.domain.services.realm import RealmService
+from niuu.sender_trust_wiring import sender_trust_from_config
 from niuu.service_integrations import (
     has_seeded_linear_integration as _has_seeded_linear_integration,
 )
@@ -868,6 +869,8 @@ def create_app(
                 ):
                     controller.set_workload_token_issuer(workload_identity_service)
 
+            # One sender trust for the REST entry points and the session proxy (LEX-3153).
+            sender_trust = sender_trust_from_config(settings.sender_trust)
             # Inject Skuld port registry for mini mode proxy routing
             skuld_reg = skuld_registry
             if skuld_reg is not None and hasattr(pod_manager, "set_skuld_registry"):
@@ -894,6 +897,7 @@ def create_app(
                     register_session_proxy_routes(app, skuld_reg)
                 if hasattr(pod_manager, "set_skuld_registry"):
                     pod_manager.set_skuld_registry(skuld_reg)
+            skuld_reg.set_sender_trust(sender_trust)
 
             gateway_adapter = _create_gateway_adapter(settings)
             bifrost_auth = _create_http_auth_adapter(settings.bifrost.auth)
@@ -1691,6 +1695,7 @@ def create_app(
                 history_max_bytes=settings.conversation_recent_max_bytes,
                 session_participant_service=session_participant_service,
                 presented_file_store=presented_file_store,
+                sender_trust=sender_trust,
             )
             app.include_router(forge_router)
             app.include_router(

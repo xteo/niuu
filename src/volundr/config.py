@@ -37,6 +37,7 @@ from niuu.config import (
     GitLabInstance,
     HttpAuthAdapterConfig,
     InstanceRegistryConfig,
+    SenderTrustConfig,
 )
 from niuu.config_models import (
     DatabaseConfig,
@@ -4387,6 +4388,7 @@ class Settings(BaseSettings):
     artifacts: ArtifactsConfig = Field(default_factory=ArtifactsConfig)
     host_identity: HostIdentityConfig = Field(default_factory=HostIdentityConfig)
     forge_mcp: ForgeMcpConfig = Field(default_factory=ForgeMcpConfig)
+    sender_trust: SenderTrustConfig = Field(default_factory=SenderTrustConfig)
     voice_runner: VoiceRunnerLaunchConfig = Field(default_factory=VoiceRunnerLaunchConfig)
     identity: IdentityConfig = Field(default_factory=IdentityConfig)
     authorization: AuthorizationConfig = Field(default_factory=AuthorizationConfig)

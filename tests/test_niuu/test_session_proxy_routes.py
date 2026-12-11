@@ -844,3 +844,155 @@ class TestUnknownSession:
             "Not authorized for this session",
         )
         assert "broker failed" not in caplog.text
+
+
+class TestSenderTrustStamp:
+    """LEX-3153: the proxy stamps where a chat connection came from; clients cannot."""
+
+    OWNER = "owner@example.com"
+
+    def _trusted_app(self, tmp_path, mode: str = "enforce", fail: bool = False):
+        from niuu.domain.services.sender_trust import SenderTrust
+        from niuu.ports.peer_identity import PeerIdentity, PeerIdentityError, PeerIdentityPort
+
+        owner = self.OWNER
+
+        class _Whois(PeerIdentityPort):
+            async def whois(self, address: str):
+                if fail:
+                    raise PeerIdentityError("tailscaled is not answering")
+                if address == "100.100.1.1":
+                    return PeerIdentity(login=owner, tags=(), node="owners-iphone")
+                if address == "100.100.1.2":
+                    return PeerIdentity(login=owner, tags=("tag:agent",), node="spark")
+                return None
+
+        app, reg = _bare_app(tmp_path)
+        reg.set_sender_trust(
+            SenderTrust(mode=mode, owner_logins=[owner], local_token="tok", peer_identity=_Whois())
+        )
+        reg.register("sess", 9123)
+        return app
+
+    def _ws_headers(self, app, peer: str, headers: dict | None = None) -> dict:
+        from starlette.websockets import WebSocketDisconnect
+
+        captured: dict = {}
+        with patch("websockets.asyncio.client.connect", side_effect=_capture_ws_dial(captured)):
+            with pytest.raises(WebSocketDisconnect):
+                with TestClient(app, client=(peer, 50000)).websocket_connect(
+                    "/s/sess/session", headers=headers or {}
+                ) as ws:
+                    ws.receive_text()
+        return captured.get("headers", {})
+
+    def test_the_owners_device_gets_no_stamp(self, tmp_path) -> None:
+        headers = self._ws_headers(self._trusted_app(tmp_path), "100.100.1.1")
+
+        assert "x-niuu-sender-trust" not in headers
+
+    def test_a_tagged_node_is_stamped_demote(self, tmp_path) -> None:
+        headers = self._ws_headers(self._trusted_app(tmp_path), "100.100.1.2")
+
+        assert headers["x-niuu-sender-trust"] == "demote"
+        assert headers["x-niuu-sender-source"].startswith("tailnet_tagged tag:agent")
+
+    def test_log_mode_stamps_log(self, tmp_path) -> None:
+        headers = self._ws_headers(self._trusted_app(tmp_path, mode="log"), "192.168.1.20")
+
+        assert headers["x-niuu-sender-trust"] == "log"
+        assert headers["x-niuu-sender-source"] == "lan 192.168.1.20"
+
+    def test_a_local_token_holder_gets_no_stamp_and_the_token_is_not_forwarded(
+        self, tmp_path
+    ) -> None:
+        headers = self._ws_headers(
+            self._trusted_app(tmp_path), "127.0.0.1", {"x-forge-sender-token": "tok"}
+        )
+
+        assert "x-niuu-sender-trust" not in headers
+        assert "x-forge-sender-token" not in headers
+
+    def test_a_client_cannot_clear_or_forge_the_stamp(self, tmp_path) -> None:
+        headers = self._ws_headers(
+            self._trusted_app(tmp_path),
+            "127.0.0.1",
+            {"x-niuu-sender-trust": "log", "x-niuu-sender-source": "owner_device me"},
+        )
+
+        assert headers["x-niuu-sender-trust"] == "demote"
+        assert headers["x-niuu-sender-source"] == "local_no_token 127.0.0.1"
+
+    def test_trust_off_stamps_nothing(self, tmp_path) -> None:
+        app, reg = _bare_app(tmp_path)
+        reg.register("sess", 9123)
+
+        headers = self._ws_headers(app, "8.8.8.8")
+
+        assert "x-niuu-sender-trust" not in headers
+
+    def test_an_unanswered_whois_closes_the_chat_under_enforce(self, tmp_path) -> None:
+        from starlette.websockets import WebSocketDisconnect
+
+        app = self._trusted_app(tmp_path, fail=True)
+        with patch("websockets.asyncio.client.connect") as connect:
+            with pytest.raises(WebSocketDisconnect) as closed:
+                with TestClient(app, client=("100.100.1.1", 1)).websocket_connect(
+                    "/s/sess/session"
+                ) as ws:
+                    ws.receive_text()
+
+        assert closed.value.code == 1011
+        connect.assert_not_called()
+
+    def _http(self, app, path: str, peer: str, headers: dict | None = None, method="post"):
+        with patch("httpx.AsyncClient") as mock_client_cls:
+            mock_client = _mock_http_client(mock_client_cls)
+            resp = getattr(TestClient(app, client=(peer, 50000)), method)(
+                f"/s/sess/api/{path}",
+                headers=headers or {},
+                **({"json": {}} if method == "post" else {}),
+            )
+        sent = (
+            mock_client.request.await_args.kwargs["headers"]
+            if mock_client.request.await_args
+            else None
+        )
+        return resp, sent
+
+    def test_a_room_message_is_stamped_and_client_copies_are_dropped(self, tmp_path) -> None:
+        app = self._trusted_app(tmp_path)
+
+        resp, sent = self._http(
+            app,
+            "room/message",
+            "100.100.1.2",
+            {
+                "x-niuu-sender-trust": "log",
+                "x-niuu-sender-source": "owner_device me",
+                "x-forge-sender-token": "tok",
+            },
+        )
+
+        assert resp.status_code == 200
+        assert sent["x-niuu-sender-trust"] == "demote"
+        assert sent["x-niuu-sender-source"].startswith("tailnet_tagged")
+        assert "x-forge-sender-token" not in sent
+
+    def test_other_routes_are_not_classified(self, tmp_path) -> None:
+        app = self._trusted_app(tmp_path, fail=True)
+
+        resp, sent = self._http(
+            app, "conversation/history", "8.8.8.8", {"x-niuu-sender-trust": "log"}, method="get"
+        )
+
+        assert resp.status_code == 200
+        assert "x-niuu-sender-trust" not in sent
+
+    def test_a_room_message_is_refused_when_whois_cannot_answer(self, tmp_path) -> None:
+        app = self._trusted_app(tmp_path, fail=True)
+
+        resp, sent = self._http(app, "room/direct", "100.100.1.1")
+
+        assert resp.status_code == 503
+        assert sent is None

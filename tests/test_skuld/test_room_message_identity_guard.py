@@ -116,3 +116,52 @@ async def test_room_direct_denies_when_target_has_pending_reply_and_role_is_belo
         await send_directed_room_message(_request("viewer"), body)
     assert exc_info.value.status_code == 403
     fake.handle_directed_room_message.assert_not_awaited()
+
+
+# LEX-3153: a room message from a connection the session proxy stamped.
+
+
+def _stamped(action: str):
+    return SimpleNamespace(
+        headers={
+            "x-niuu-room-role": "owner",
+            "x-niuu-sender-trust": action,
+            "x-niuu-sender-source": "tailnet_tagged tag:agent",
+        }
+    )
+
+
+async def test_a_demoted_room_message_is_refused(monkeypatch):
+    from fastapi import HTTPException
+
+    fake = _fake_broker(monkeypatch)
+
+    with pytest.raises(HTTPException) as refused:
+        await send_room_message(_stamped("demote"), _RoomMessageRequest(content="hello"))
+
+    assert refused.value.status_code == 403
+    fake.handle_human_room_message.assert_not_awaited()
+
+
+async def test_a_demoted_directed_room_message_is_refused(monkeypatch):
+    from fastapi import HTTPException
+
+    fake = _fake_broker(monkeypatch)
+
+    with pytest.raises(HTTPException):
+        await send_directed_room_message(
+            _stamped("demote"),
+            _DirectedRoomMessageRequest(target_peer_id="peer-1", content="hello"),
+        )
+
+    fake.handle_directed_room_message.assert_not_awaited()
+
+
+async def test_a_logged_room_message_goes_through(monkeypatch, caplog):
+    fake = _fake_broker(monkeypatch)
+
+    with caplog.at_level("WARNING", logger="niuu.domain.services.sender_trust"):
+        await send_room_message(_stamped("log"), _RoomMessageRequest(content="hello"))
+
+    fake.handle_human_room_message.assert_awaited_once()
+    assert "path=room/message" in caplog.text

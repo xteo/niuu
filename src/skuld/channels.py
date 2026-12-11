@@ -237,6 +237,7 @@ class WebSocketChannel(MessageChannel):
         history_protocol: int = 0,
         history_bootstrap_max_frames: int = 256,
         room_role: str = "owner",
+        sender_trust: tuple[str, str] | None = None,
     ) -> None:
         """Initialize with a FastAPI WebSocket instance.
 
@@ -253,8 +254,13 @@ class WebSocketChannel(MessageChannel):
                 other construction site (none currently exist outside
                 handle_websocket) keeps today's unrestricted behavior rather
                 than silently becoming the least-privileged role.
+            sender_trust: ``(action, source)`` the session proxy stamped when this
+                connection came from an unidentified source (LEX-3153): action
+                ``log`` or ``demote``; ``None`` when the source is identified or
+                sender trust is off.
         """
         self._ws = ws
+        self._sender_trust = sender_trust
         self._closed = False
         self._show_internal = show_internal
         self._open_block_type: str | None = None
@@ -364,6 +370,11 @@ class WebSocketChannel(MessageChannel):
     def room_role(self) -> str:
         """The verified room role resolved for this connection."""
         return self._room_role
+
+    @property
+    def sender_trust(self) -> tuple[str, str] | None:
+        """The proxy's sender-trust stamp for this connection, if any (LEX-3153)."""
+        return self._sender_trust
 
 
 # ---------------------------------------------------------------------------

@@ -39,6 +39,7 @@ from niuu.domain.message_sender import (
     user_sender,
 )
 from niuu.domain.outcome import parse_outcome_block
+from niuu.domain.services.sender_trust import judge_stamped_sender
 from niuu.domain.text_projection import projection_revision
 from niuu.domain.transcript_reducer import (
     TURN_INTERRUPTED_KIND,
@@ -336,7 +337,13 @@ def _describe_browser_content_block(block: dict[str, Any]) -> str | None:
 
 
 def _browser_message_sender(
-    data: dict, content: str, request_id: str | None, *, role: str, from_telegram: bool
+    data: dict,
+    content: str,
+    request_id: str | None,
+    *,
+    role: str,
+    from_telegram: bool,
+    trust: tuple[str, str] | None = None,
 ) -> tuple[dict[str, Any], str, str]:
     """Return ``(sender, turn text, model text)`` for an inbound message (LEX-1910).
 
@@ -347,6 +354,10 @@ def _browser_message_sender(
     heads it, so the stored turn is always what the model received. A frame
     without a sender is the owner's Telegram channel or a client request id (the
     user), or an unknown sender.
+
+    ``trust`` is the session proxy's stamp for a connection from an unidentified
+    source (LEX-3153): a human sender it names is refused under ``demote``, and
+    one inferred from its request id is recorded as the unidentified sender.
     """
     named = data.get(SENDER_KEY)
     display = data.get("display_content")
@@ -357,7 +368,9 @@ def _browser_message_sender(
         if display is not None:
             raise SenderError("display_content needs the sender that heads it")
         sender = user_sender() if from_telegram else sender_for_request_id(request_id)
+        sender = judge_stamped_sender(trust, sender, explicit=False, path="ws/session")
         return sender, content, text_for_model(sender, content)
+    sender = judge_stamped_sender(trust, sender, explicit=True, path="ws/session")
     if display is None:
         return sender, content, text_for_model(sender, content)
     if not isinstance(display, str) or text_for_model(sender, display) != content:
@@ -4326,6 +4339,15 @@ class Broker(
         "discover_slash_commands": "slash_commands",
     }
 
+    def _sender_trust_for(self, sender_ws: WebSocket | None) -> tuple[str, str] | None:
+        """The session proxy's sender-trust stamp for *sender_ws*'s channel (LEX-3153)."""
+        if sender_ws is None:
+            return None
+        for ch in self._channels.channels:
+            if isinstance(ch, WebSocketChannel) and ch.ws is sender_ws:
+                return ch.sender_trust
+        return None
+
     def _room_role_for(self, sender_ws: WebSocket | None) -> str:
         """Return the verified room role for the channel behind *sender_ws*.
 
@@ -4534,6 +4556,15 @@ class Broker(
                 if content and self._human_input_only:
                     # A bare steer carries no sender; send it as a message so it is checked.
                     raise HumanInputOnlyError(self._human_input_refusal(None))
+                if content:
+                    # A steer reaches the model as the owner's guidance, unheaded, so a
+                    # connection from an unidentified source may not steer (LEX-3153).
+                    judge_stamped_sender(
+                        self._sender_trust_for(sender_ws),
+                        user_sender(),
+                        explicit=True,
+                        path="ws/steer",
+                    )
                 if content:
                     await self._transport.send_control("steer", content=content)
 
@@ -4837,6 +4868,7 @@ class Broker(
                         request_id,
                         role=actual_role,
                         from_telegram=sender_ws is None,
+                        trust=self._sender_trust_for(sender_ws),
                     )
                 except SenderError as exc:
                     logger.info("_dispatch_browser_message: refused sender: %s", exc)
