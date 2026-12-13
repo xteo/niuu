@@ -18,6 +18,14 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from niuu.adapters.inbound.session_file_stream import (
+    IDENTITY_ENCODING,
+    body_headers,
+    open_stream,
+    read_and_close,
+    relay_stream,
+    stream_timeout,
+)
 from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.history_paging import InvalidHistoryCursorError
 from niuu.domain.json_text import json_text_safe
@@ -1636,6 +1644,8 @@ def create_router(
     project_service=None,
     runtime_build: dict | None = None,
     runtime_health_timeout: float = 3.0,
+    session_file_connect_timeout: float = 10.0,
+    session_file_read_timeout: float = 60.0,
     history_max_turns: int = 15,
     history_max_bytes: int = 256 * 1024,
     session_participant_service: SessionParticipantService,
@@ -3141,12 +3151,13 @@ def create_router(
                 detail=str(e) or "Session archive service not available",
             ) from None
 
-    async def _proxy_session_api(
-        request: Request,
-        session_id: UUID,
-        *path_segments: str,
-        timeout: float = 30.0,
-    ) -> httpx.Response:
+    #: Streamed downloads and uploads (LEX-3349): a connect limit and a limit on the
+    #: gap between chunks, never on the whole transfer.
+    session_file_timeout = stream_timeout(
+        connect_seconds=session_file_connect_timeout, read_seconds=session_file_read_timeout
+    )
+
+    async def _session_api_target(session_id: UUID) -> str:
         try:
             _, base_url = await forge.get_session_proxy_target(session_id)
         except LookupError:
@@ -3159,12 +3170,91 @@ def create_router(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Session {session_id} has no active endpoint",
             ) from None
+        return base_url
 
+    def _session_api_headers(request: Request) -> dict[str, str]:
         headers: dict[str, str] = {}
         for name in ("authorization", "content-type", "accept"):
             value = request.headers.get(name)
             if value:
                 headers[name] = value
+        return headers
+
+    def _session_api_refusal(
+        session_id: UUID, response: httpx.Response, path_segments: tuple[str, ...]
+    ) -> HTTPException:
+        """A broker's error answer as the caller sees it: 502."""
+        logger.warning(
+            "Session API proxy failed for session %s path=%s status=%d",
+            _sanitize_log(session_id),
+            _sanitize_log("/".join(path_segments)),
+            response.status_code,
+        )
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to fetch session API: {response.status_code}",
+        )
+
+    def _session_pod_unreachable(
+        session_id: UUID, path_segments: tuple[str, ...], error: httpx.RequestError
+    ) -> HTTPException:
+        logger.warning(
+            "Session API proxy connection failed for session %s path=%s: %s",
+            _sanitize_log(session_id),
+            _sanitize_log("/".join(path_segments)),
+            _sanitize_log(error),
+        )
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not connect to session pod: {error}",
+        )
+
+    async def _stream_session_api(
+        request: Request,
+        session_id: UUID,
+        *path_segments: str,
+    ) -> tuple[httpx.Response, httpx.AsyncClient]:
+        """GET the broker's ``/api/<path>`` as a stream (LEX-3349).
+
+        Returns the open 2xx response and its client, for :func:`relay_stream` to relay
+        and close. An error answer maps exactly as in ``_proxy_session_api``; both are
+        closed before it is raised."""
+        base_url = await _session_api_target(session_id)
+        headers = {**_session_api_headers(request), **IDENTITY_ENCODING}
+        try:
+            proxy_url, routing_headers = _http_proxy_target(
+                _session_proxy_url(base_url, "api", *path_segments)
+            )
+        except httpx.RequestError as e:
+            raise _session_pod_unreachable(session_id, path_segments, e) from None
+        headers.update(routing_headers)
+        client = httpx.AsyncClient(timeout=session_file_timeout, follow_redirects=True)
+        try:
+            upstream = await open_stream(
+                client,
+                "GET",
+                proxy_url,
+                params=list(request.query_params.multi_items()),
+                headers=headers,
+            )
+        except httpx.RequestError as e:
+            raise _session_pod_unreachable(session_id, path_segments, e) from None
+        if upstream.is_success:
+            return upstream, client
+        try:
+            await read_and_close(upstream, client)
+        except httpx.RequestError as e:
+            raise _session_pod_unreachable(session_id, path_segments, e) from None
+        raise _session_api_refusal(session_id, upstream, path_segments) from None
+
+    async def _proxy_session_api(
+        request: Request,
+        session_id: UUID,
+        *path_segments: str,
+        timeout: float | httpx.Timeout = 30.0,
+    ) -> httpx.Response:
+        base_url = await _session_api_target(session_id)
+        headers = _session_api_headers(request)
         body = await request.body()
         try:
             proxy_url, routing_headers = _http_proxy_target(
@@ -3182,27 +3272,9 @@ def create_router(
                 response.raise_for_status()
                 return response
         except httpx.HTTPStatusError as e:
-            logger.warning(
-                "Session API proxy failed for session %s path=%s status=%d",
-                _sanitize_log(session_id),
-                _sanitize_log("/".join(path_segments)),
-                e.response.status_code,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to fetch session API: {e.response.status_code}",
-            ) from None
+            raise _session_api_refusal(session_id, e.response, path_segments) from None
         except httpx.RequestError as e:
-            logger.warning(
-                "Session API proxy connection failed for session %s path=%s: %s",
-                _sanitize_log(session_id),
-                _sanitize_log("/".join(path_segments)),
-                _sanitize_log(e),
-            )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Could not connect to session pod: {e}",
-            ) from None
+            raise _session_pod_unreachable(session_id, path_segments, e) from None
 
     @router.get("/sessions/{session_id}/files", tags=["Sessions"])
     async def list_session_files(
@@ -3219,15 +3291,19 @@ def create_router(
         request: Request,
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> Response:
-        """Download a file from a live session through the owning Skuld broker."""
-        response = await _proxy_session_api(request, session_id, "files", "download")
-        headers = {}
-        disposition = response.headers.get("content-disposition")
+        """Download a file from a live session through the owning Skuld broker.
+
+        Streamed as it arrives (LEX-3349): no total time limit, no copy in memory."""
+        upstream, client = await _stream_session_api(request, session_id, "files", "download")
+        headers = body_headers(upstream.headers)
+        disposition = upstream.headers.get("content-disposition")
         if disposition:
             headers["content-disposition"] = disposition
-        return Response(
-            content=response.content,
-            media_type=response.headers.get("content-type", "application/octet-stream"),
+        return await relay_stream(
+            upstream,
+            client,
+            label=f"download of session {_sanitize_log(session_id)}",
+            media_type=upstream.headers.get("content-type", "application/octet-stream"),
             headers=headers,
         )
 
@@ -3237,15 +3313,22 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
         file_id: str = Path(description="Opaque presented-file id (present-file command)"),
     ) -> Response:
-        """Download a presented file (present-file command) by opaque id via the owning broker."""
-        response = await _proxy_session_api(request, session_id, "files", "presented", file_id)
-        headers = {}
-        disposition = response.headers.get("content-disposition")
+        """Download a presented file (present-file command) by opaque id via the owning broker.
+
+        Streamed as it arrives (LEX-3349): a session on a slow link sends a large file
+        for minutes, and the caller gets the bytes as they come."""
+        upstream, client = await _stream_session_api(
+            request, session_id, "files", "presented", file_id
+        )
+        headers = body_headers(upstream.headers)
+        disposition = upstream.headers.get("content-disposition")
         if disposition:
             headers["content-disposition"] = disposition
-        return Response(
-            content=response.content,
-            media_type=response.headers.get("content-type", "application/octet-stream"),
+        return await relay_stream(
+            upstream,
+            client,
+            label=f"presented file {_sanitize_log(file_id)} of session {_sanitize_log(session_id)}",
+            media_type=upstream.headers.get("content-type", "application/octet-stream"),
             headers=headers,
         )
 
@@ -3255,7 +3338,9 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Upload one or more files to a live session through the owning Skuld broker."""
-        response = await _proxy_session_api(request, session_id, "files", "upload")
+        response = await _proxy_session_api(
+            request, session_id, "files", "upload", timeout=session_file_timeout
+        )
         payload = response.json()
         return payload if isinstance(payload, dict) else {"entries": []}
 
@@ -3265,7 +3350,9 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Write a file body to a live session through the owning Skuld broker."""
-        response = await _proxy_session_api(request, session_id, "files", "upload")
+        response = await _proxy_session_api(
+            request, session_id, "files", "upload", timeout=session_file_timeout
+        )
         payload = response.json()
         return payload if isinstance(payload, dict) else {}
 

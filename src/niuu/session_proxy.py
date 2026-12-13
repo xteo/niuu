@@ -16,12 +16,92 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket
 from starlette.responses import JSONResponse, Response
 
 from identity.adapters.http_auth import extract_principal
-from niuu.config import NiuuSettings
+from niuu.adapters.inbound.session_file_stream import (
+    decoded_body_headers,
+    end_to_end_headers,
+    open_stream,
+    read_and_close,
+    relay_stream,
+    stream_timeout,
+)
+from niuu.config import NiuuSettings, SessionFileStreamConfig
 from niuu.domain.models import Principal
 from niuu.ports.session_proxy import SessionProxyTarget
 from niuu.room_access import ROOM_ROLE_HEADER, ROOM_ROLE_RANK, required_role_for_route
 
 logger = logging.getLogger(__name__)
+
+#: How long the proxy waits for a session broker's HTTP answer (the existing value). A
+#: session's file routes use ``session_file_stream``.
+PROXY_READ_TIMEOUT_SECONDS = 30.0
+
+#: The broker routes that carry a session's files (LEX-3349): the configured
+#: ``session_file_stream`` timeouts apply to them, a short limit to every other call.
+_FILE_BODY_ROUTES = (
+    ("GET", re.compile(r"files/download")),
+    ("GET", re.compile(r"files/presented/[^/]+")),
+    ("POST", re.compile(r"files/upload")),
+    ("PUT", re.compile(r"files/upload")),
+)
+
+
+def _is_file_body_route(method: str, path: str) -> bool:
+    """Whether *method* on the broker's ``/api/<path>`` carries a session's file."""
+    return any(method == m and pattern.fullmatch(path) for m, pattern in _FILE_BODY_ROUTES)
+
+
+def _log_broker_failure(session_id: str, method: str, path: str, reason: str, detail: str) -> None:
+    """One line saying why a proxied call to a session broker failed."""
+    logger.warning(
+        "Session %s broker failed %s %s: %s (%s)",
+        _sanitize_log(session_id),
+        method,
+        path,
+        reason,
+        _sanitize_log(detail),
+    )
+
+
+def _fired_limit(exc: Exception, timeout: httpx.Timeout) -> str:
+    """Which limit of *timeout* *exc* hit, named for the log."""
+    if isinstance(exc, httpx.ConnectTimeout):
+        return f"could not connect within {timeout.connect:g} s"
+    if isinstance(exc, httpx.PoolTimeout):
+        return f"no free connection within {timeout.pool:g} s"
+    if isinstance(exc, httpx.WriteTimeout):
+        return f"could not send within {timeout.write:g} s"
+    return f"no answer within {timeout.read:g} s"
+
+
+def _broker_timeout(
+    session_id: str, method: str, path: str, exc: Exception, *, timeout: httpx.Timeout
+) -> JSONResponse:
+    _log_broker_failure(session_id, method, path, _fired_limit(exc, timeout), type(exc).__name__)
+    return JSONResponse({"detail": "Skuld broker did not answer in time"}, status_code=504)
+
+
+def _broker_unreachable(session_id: str, method: str, path: str, exc: Exception) -> JSONResponse:
+    _log_broker_failure(session_id, method, path, "could not connect", str(exc))
+    return JSONResponse({"detail": "Skuld broker not ready"}, status_code=502)
+
+
+def _broker_transport_failed(
+    session_id: str, method: str, path: str, exc: Exception
+) -> JSONResponse:
+    # A broker that dropped mid-response (crash, protocol error): name it too.
+    _log_broker_failure(session_id, method, path, "transport failed", repr(exc))
+    return JSONResponse({"detail": "Skuld broker connection failed"}, status_code=502)
+
+
+def _broker_detail(response: httpx.Response) -> str:
+    """The broker's own error detail, when it gave one."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return response.reason_phrase or "no detail"
+    if isinstance(payload, dict) and payload.get("detail"):
+        return str(payload["detail"])
+    return response.reason_phrase or "no detail"
 
 
 def _configured_cors_origins() -> list[str]:
@@ -722,14 +802,28 @@ def _session_http_connect_url(target: SessionProxyTarget, path: str) -> tuple[st
     return url, service.netloc
 
 
-def register_session_proxy_routes(app: FastAPI, skuld_reg: SkuldPortRegistry) -> None:
+def register_session_proxy_routes(
+    app: FastAPI,
+    skuld_reg: SkuldPortRegistry,
+    *,
+    session_file_stream: SessionFileStreamConfig | None = None,
+) -> None:
     """Register the ``/s/{session_id}`` session-proxy routes on *app*.
 
     Shared by the mini-mode root app and the standalone Volundr deployment
     (K8s), where no CLI root app exists to terminate the browser's session
     traffic. Sessions resolve first by local broker port, then through the
     registry's target resolver (e.g. the OpenShell gateway).
+
+    *session_file_stream* (the platform config's ``session_file_stream``) times a
+    session's file routes; this hop dials the session's broker, which can be the
+    lossy link a large file crosses slowly (LEX-3349).
     """
+    file_stream = session_file_stream or SessionFileStreamConfig()
+    file_timeout = stream_timeout(
+        connect_seconds=file_stream.connect_timeout_seconds,
+        read_seconds=file_stream.read_timeout_seconds,
+    )
 
     @app.websocket("/s/{session_id}/session")
     async def skuld_ws_proxy(
@@ -856,25 +950,65 @@ def register_session_proxy_routes(app: FastAPI, skuld_reg: SkuldPortRegistry) ->
             headers["Host"] = service_host
         body = await request.body()
 
-        try:
-            async with httpx.AsyncClient(timeout=30) as client:
-                resp = await client.request(
-                    method=request.method,
-                    url=url,
-                    params=params,
-                    headers=headers,
-                    content=body if body else None,
+        # A session's files are timed by ``session_file_stream`` (a gap between chunks,
+        # no total); every other call keeps the short limit.
+        file_route = _is_file_body_route(request.method, unquoted_path)
+        timeout = file_timeout if file_route else httpx.Timeout(PROXY_READ_TIMEOUT_SECONDS)
+        request_kwargs = {"params": params, "headers": headers, "content": body or None}
+
+        # A GET's answer streams (LEX-3349): a session on a slow link sends a large file
+        # for minutes, and buffering it here made the caller's wait for headers a
+        # whole-file time limit.
+        if request.method == "GET":
+            client = httpx.AsyncClient(timeout=timeout)
+            try:
+                streamed = await open_stream(client, "GET", url, **request_kwargs)
+            except httpx.TimeoutException as exc:
+                return _broker_timeout(session_id, request.method, proxy_path, exc, timeout=timeout)
+            except httpx.ConnectError as exc:
+                return _broker_unreachable(session_id, request.method, proxy_path, exc)
+            except httpx.TransportError as exc:
+                return _broker_transport_failed(session_id, request.method, proxy_path, exc)
+            if streamed.status_code < 500:
+                return await relay_stream(
+                    streamed,
+                    client,
+                    label=f"session {_sanitize_log(session_id)} broker GET {proxy_path}",
+                    headers=end_to_end_headers(streamed),
                 )
+            try:
+                await read_and_close(streamed, client)
+            except httpx.TimeoutException as exc:
+                return _broker_timeout(session_id, request.method, proxy_path, exc, timeout=timeout)
+            except httpx.TransportError as exc:
+                return _broker_transport_failed(session_id, request.method, proxy_path, exc)
+            _log_broker_failure(
+                session_id,
+                request.method,
+                proxy_path,
+                f"broker answered {streamed.status_code}",
+                _broker_detail(streamed),
+            )
+            return Response(
+                content=streamed.content,
+                status_code=streamed.status_code,
+                headers=decoded_body_headers(streamed),
+            )
+
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.request(method=request.method, url=url, **request_kwargs)
             return Response(
                 content=resp.content,
                 status_code=resp.status_code,
-                headers=dict(resp.headers),
+                headers=decoded_body_headers(resp),
             )
-        except httpx.ConnectError:
-            return JSONResponse(
-                {"detail": "Skuld broker not ready"},
-                status_code=502,
-            )
+        except httpx.TimeoutException as exc:
+            return _broker_timeout(session_id, request.method, proxy_path, exc, timeout=timeout)
+        except httpx.ConnectError as exc:
+            return _broker_unreachable(session_id, request.method, proxy_path, exc)
+        except httpx.TransportError as exc:
+            return _broker_transport_failed(session_id, request.method, proxy_path, exc)
 
     @app.get("/s/{session_id}/health", include_in_schema=False)
     async def skuld_health_proxy(request: Request, session_id: str) -> Response:

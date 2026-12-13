@@ -37,6 +37,7 @@ from niuu.config import (
     GitLabInstance,
     HttpAuthAdapterConfig,
     InstanceRegistryConfig,
+    SessionFileStreamConfig,
 )
 from niuu.config_models import (
     DatabaseConfig,
@@ -2476,6 +2477,10 @@ class Settings(BaseSettings):
 
     projects: ProjectsConfig = Field(default_factory=ProjectsConfig)
     runtime_health_timeout_seconds: float = Field(default=3.0, gt=0)
+    session_file_stream: SessionFileStreamConfig = Field(
+        default_factory=SessionFileStreamConfig,
+        description="Timeouts for session downloads, presented files and uploads relayed by Forge.",
+    )
     forge_stream_remote_timeout_seconds: float = Field(
         default=45.0,
         gt=0,

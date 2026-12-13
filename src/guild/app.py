@@ -268,6 +268,12 @@ def create_app(
                         forge_stream_keepalive_seconds=(
                             loaded_settings.forge_stream_keepalive_seconds
                         ),
+                        session_file_connect_timeout_seconds=(
+                            loaded_settings.session_file_stream.connect_timeout_seconds
+                        ),
+                        session_file_read_timeout_seconds=(
+                            loaded_settings.session_file_stream.read_timeout_seconds
+                        ),
                         forge_stream_queue_maxsize=loaded_settings.forge_stream_queue_maxsize,
                     )
                 )
