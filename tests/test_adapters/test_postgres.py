@@ -634,3 +634,26 @@ async def test_update_returns_winning_activity_tuple(repository, mock_pool, samp
     assert actual.last_active == since
     sql = mock_pool.fetchrow.call_args.args[0]
     assert sql.count("$27 >= activity_state_since") == 4
+
+
+class TestPostgresSessionRepositoryForgeMcpGrants:
+    """update_forge_mcp_grants replaces only the grants key (LEX-1506)."""
+
+    async def test_sets_only_the_grants_key(
+        self, repository: PostgresSessionRepository, mock_pool, sample_session, sample_row
+    ):
+        sample_row["workload_config"] = '{"forge_mcp": {"grants": ["message"], "launch_id": "abc"}}'
+        mock_pool.fetchrow.return_value = sample_row
+        now = datetime.now(UTC)
+
+        result = await repository.update_forge_mcp_grants(sample_session.id, ["message"], now)
+
+        sql, session_id, grants, stamp = mock_pool.fetchrow.call_args[0]
+        assert "jsonb_set(" in sql and "'{forge_mcp}'" in sql
+        assert "jsonb_build_object('grants', $2::jsonb)" in sql
+        assert (session_id, grants, stamp) == (sample_session.id, '["message"]', now)
+        assert result.workload_config["forge_mcp"] == {"grants": ["message"], "launch_id": "abc"}
+
+    async def test_missing_session_is_none(self, repository: PostgresSessionRepository, mock_pool):
+        mock_pool.fetchrow.return_value = None
+        assert await repository.update_forge_mcp_grants(uuid4(), [], datetime.now(UTC)) is None
