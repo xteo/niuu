@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -67,6 +67,12 @@ def setup():
     )
     runtime.ready.return_value = True
     runtime.target.return_value = SessionProxyTarget("http://127.0.0.1:9000", "127.0.0.1", 9000)
+    # Synchronous, as VmRuntime declares it: the start gets this start's bootstrap.
+    runtime.for_forge_launch = MagicMock(
+        side_effect=lambda lease, bootstrap, launch_id: bootstrap.model_copy(
+            update={"commands": (*bootstrap.commands, ("launch", str(launch_id)))}
+        )
+    )
     manager = VmPodManager(
         profile="small", pool_id="pool", max_machines=1, poll_interval_seconds=0.001
     )
@@ -91,6 +97,9 @@ async def test_start_proxy_stop_preserves_before_disposal_and_resumes(setup):
     assert "bootstrap" not in lease.model_dump_json().replace("bootstrap_ref", "").replace(
         "bootstrap_owner", ""
     ).replace("session_bootstrap_ref", "")
+    # The runtime starts with this start's bootstrap (no credential launch here).
+    started = runtime.start.await_args.args[1]
+    assert started.commands == (("true",), ("launch", "None"))
     # Starting the same session uses its existing, persisted bootstrap and allocation.
     await manager.start(session, spec)
     assert len(repository.leases) == 1
