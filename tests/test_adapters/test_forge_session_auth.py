@@ -35,7 +35,7 @@ from volundr.adapters.inbound.forge_session_auth import (
     require_bound_session,
     session_token_in,
 )
-from volundr.domain.models import SessionStatus
+from volundr.domain.models import Principal, SessionStatus
 
 
 @pytest.fixture
@@ -68,7 +68,12 @@ class TestPolicyTable:
             ),
             ("POST", "/sessions/S/messages", FORGE_SESSION_MESSAGE_SCOPE, Binding.PEER),
             ("POST", "/sessions", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.NONE),
-            ("GET", "/projects/p-1", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.NONE),
+            (
+                "GET",
+                "/projects/0b9e1f7a-1c2d-4e5f-8a9b-0c1d2e3f4a5b",
+                FORGE_SESSION_LIFECYCLE_SCOPE,
+                Binding.NONE,
+            ),
             ("POST", "/sessions/S/start", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.PEER),
             ("POST", "/sessions/S/stop", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.PEER),
             ("POST", "/sessions/S/log", FORGE_NOTIFY_SCOPE, Binding.OWN),
@@ -106,9 +111,10 @@ class TestPolicyTable:
             ("GET", "/sessions/"),
             ("GET", "/projects"),
             ("POST", "/projects"),
-            ("PATCH", "/projects/p-1"),
-            ("DELETE", "/projects/p-1"),
-            ("GET", "/projects/p-1/sessions"),
+            ("GET", "/projects/search"),  # a project id is a UUID
+            ("PATCH", "/projects/0b9e1f7a-1c2d-4e5f-8a9b-0c1d2e3f4a5b"),
+            ("DELETE", "/projects/0b9e1f7a-1c2d-4e5f-8a9b-0c1d2e3f4a5b"),
+            ("GET", "/projects/0b9e1f7a-1c2d-4e5f-8a9b-0c1d2e3f4a5b/sessions"),
         ],
     )
     def test_everything_else_is_denied(self, method, path) -> None:
@@ -324,7 +330,9 @@ class TestRouteFamilies:
         if grants:
             stored = await forge.sessions.get(own.id)
             config = {"forge_mcp": {"grants": list(grants)}}
-            await forge.sessions.update(stored.model_copy(update={"workload_config": config}))
+            await forge.sessions.update(
+                stored.model_copy(update={"workload_config": config}), opens_launch=True
+            )
         credential = await forge.start(own)
         return own, peer, credential.token
 
@@ -437,16 +445,62 @@ class TestRouteFamilies:
             )
             assert response.status_code == 403, path
 
-    async def test_reading_a_project_to_join_it_needs_the_lifecycle_grant(self, forge) -> None:
-        project = f"{PREFIX}/projects/{uuid.uuid4()}"
+    async def test_reading_a_project_to_join_it_needs_the_lifecycle_grant(self) -> None:
+        from volundr.domain.projects import ForgeProject
+
+        forge = build_forge_app(projects=True)
+        stored = ForgeProject(name="Lane home", owner_id=OWNER, tenant_id=TENANT)
+        await forge.app.state.project_service.repository.register(stored)
+        project = f"{PREFIX}/projects/{stored.id}"
         _, _, plain = await self._pair(forge)
         refused = forge.client.get(project, headers=bearer(plain))
         assert refused.status_code == 403
-        assert "may not call" in refused.json()["detail"] or "scope" in refused.json()["detail"]
+        # The allow-list refuses it for the scope (the route is listed, the grant is not held).
+        assert refused.json()["detail"] == (
+            f"Token is missing the required scope: {FORGE_SESSION_LIFECYCLE_SCOPE}"
+        )
 
         _, _, granted = await self._pair(forge, "lifecycle")
-        # Admitted: Volundr answers for the project itself (here: there is none).
-        assert forge.client.get(project, headers=bearer(granted)).status_code != 403
+        # Admitted, and answered by the projects service itself.
+        answer = forge.client.get(project, headers=bearer(granted))
+        assert answer.status_code == 200, answer.text
+        assert answer.json()["id"] == str(stored.id)
+
+    async def test_the_project_route_itself_requires_the_lifecycle_grant(self) -> None:
+        """Behind the allow-list, the route still checks the scope itself (review r1, L1)."""
+        from unittest.mock import AsyncMock
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from tests.test_projects.conftest import MemoryProjects
+        from volundr.adapters.inbound.rest_projects import create_projects_router
+        from volundr.domain.project_ports import ProjectWorkspace
+        from volundr.domain.projects import ForgeProject
+        from volundr.domain.services.projects import ProjectService
+
+        forge = build_forge_app()
+        service = ProjectService(
+            MemoryProjects(),
+            AsyncMock(spec=ProjectWorkspace),
+            forge.session_service,
+            instance_id="thor",
+        )
+        stored = ForgeProject(name="Lane home", owner_id=OWNER, tenant_id=TENANT)
+        await service.repository.register(stored)
+
+        async def owner(_request):
+            return Principal(user_id=OWNER, email="", tenant_id=TENANT, roles=[])
+
+        app = FastAPI()  # no session middleware: only the route's own check applies
+        app.include_router(create_projects_router(service, owner))
+        client = TestClient(app)
+        _, _, plain = await self._pair(forge)
+        _, _, granted = await self._pair(forge, "lifecycle")
+
+        refused = client.get(f"/projects/{stored.id}", headers=bearer(plain))
+        assert refused.status_code == 403
+        assert client.get(f"/projects/{stored.id}", headers=bearer(granted)).status_code == 200
 
     async def test_lifecycle_with_the_grant(self, forge) -> None:
         own, peer, token = await self._pair(forge, "lifecycle")
@@ -566,7 +620,8 @@ class TestCreateWithGrants:
         own = await forge.session("own")
         stored = await forge.sessions.get(own.id)
         await forge.sessions.update(
-            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["lifecycle"]}}})
+            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["lifecycle"]}}}),
+            opens_launch=True,
         )
         token = (await forge.start(own)).token
         before = len(await forge.sessions.list())
