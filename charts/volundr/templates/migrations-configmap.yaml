@@ -2293,6 +2293,13 @@ data:
         ON forge_notification_reads (notification_id);
   000086_forge_notification_reads.down.sql: |
     DROP TABLE IF EXISTS forge_notification_reads;
+  000087_compute_lease_launch_mark.up.sql: |
+    -- The marker of the launch a VM runtime was started for (LEX-3383): a session id and
+    -- a SHA-256 of the launch id, never the id itself. A column of its own, not the lease
+    -- payload, so older controllers (ComputeLease forbids extra fields) still read every lease.
+    ALTER TABLE compute_leases ADD COLUMN IF NOT EXISTS runtime_launch_mark TEXT;
+  000087_compute_lease_launch_mark.down.sql: |
+    ALTER TABLE compute_leases DROP COLUMN IF EXISTS runtime_launch_mark;
   lineage-aliases.json: |
     {
       "000050_session_definition.up.sql": [
