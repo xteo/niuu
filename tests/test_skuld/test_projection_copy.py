@@ -365,12 +365,20 @@ def test_overlapping_reads_never_use_more_slots_than_there_are():
     assert slots.health()["in_use"] == 1
 
 
-def test_a_late_none_does_not_free_the_slot_of_a_newer_copy():
+@pytest.mark.parametrize("newer", ["held", "no answer", "error"])
+def test_a_late_none_does_not_free_the_slot_of_a_newer_copy(newer):
+    """Without a good answer the newer read may have left a copy just as well."""
     slots = ConversationCopySlots(max_sessions=1)
     while_writing, afterwards = slots.take("a"), slots.take("a")
-    slots.answered(afterwards, 200, "held")
+    if newer == "held":
+        slots.answered(afterwards, 200, "held")
+    elif newer == "no answer":
+        slots.lost(afterwards)
+    else:
+        slots.answered(afterwards, 500, None)
     slots.answered(while_writing, 200, "none")
     assert slots.health()["in_use"] == 1
+    assert slots.take("b") is None
 
 
 async def test_the_counted_size_is_close_to_the_measured_one(tmp_path):

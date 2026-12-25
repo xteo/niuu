@@ -29,8 +29,8 @@ class _Slot:
     reads: int = 0
     #: Until when the broker may hold a copy.
     copy_until: float = 0.0
-    #: Answers so far that said the broker holds a copy.
-    held_answers: int = 0
+    #: How often a read ended with a copy that exists or may exist.
+    copies_reported: int = 0
 
     def in_use(self, now: float) -> bool:
         return self.reads > 0 or self.copy_until > now
@@ -43,7 +43,7 @@ class CopyRequest:
 
     session_id: str
     seconds: float
-    held_answers: int
+    copies_reported: int
 
 
 class ConversationCopySlots:
@@ -80,7 +80,7 @@ class ConversationCopySlots:
                 return None
             self._slots[session_id] = slot = _Slot()
         slot.reads += 1
-        return CopyRequest(session_id, self._seconds, slot.held_answers)
+        return CopyRequest(session_id, self._seconds, slot.copies_reported)
 
     def answered(self, request: CopyRequest, status_code: int, header: str | None) -> None:
         """The broker (or the proxy before it) answered.
@@ -94,16 +94,18 @@ class ConversationCopySlots:
             return
         slot = self._slots[request.session_id]
         if header == "held":
-            slot.held_answers += 1
+            slot.copies_reported += 1
             slot.copy_until = self._clock() + self._seconds
-        elif slot.held_answers == request.held_answers:
-            # Reads overlap: one answered "held" since this one began may be the later one.
+        elif slot.copies_reported == request.copies_reported:
+            # Reads overlap: one that ended with a copy, or without an answer, since this one
+            # began may be the later one.
             slot.copy_until = 0.0
         self._end(slot)
 
     def lost(self, request: CopyRequest) -> None:
         """No answer, though the broker may have read the request: it may hold a copy."""
         slot = self._slots[request.session_id]
+        slot.copies_reported += 1
         slot.copy_until = self._clock() + self._seconds
         self._end(slot)
 
