@@ -120,12 +120,14 @@ class ProjectionCopy:
     def read(self, broker: object, *, keep_seconds: float) -> ConversationProjection:
         """The current projection. No await in here, so nothing changes in between."""
         if keep_seconds > self._max_seconds:
+            if not self._counts["shortened"]:  # once; /health has the count
+                logger.warning(
+                    "Reads ask to keep the conversation rows %s s; "
+                    "conversation_copy_max_seconds=%s",
+                    keep_seconds,
+                    self._max_seconds,
+                )
             self._counts["shortened"] += 1
-            logger.warning(
-                "A read asks to keep the conversation rows %s s; conversation_copy_max_seconds=%s",
-                keep_seconds,
-                self._max_seconds,
-            )
             keep_seconds = self._max_seconds
         turns = broker._conversation_turns
         if broker._serialize_in_progress_turn() is not None:

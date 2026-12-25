@@ -6307,11 +6307,11 @@ def create_router(
                     # An older broker ignores these: its answer has no listing facts, and
                     # the message's place comes from a listing read.
                     params.update(position=1, context_after=item.context_after or 0)
-                copy_request = conversation_copies.take(str(session_id))
-                if copy_request is not None:
-                    # An older broker ignores this and builds its rows for every read.
-                    params["keep_seconds"] = copy_request.seconds
                 async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=3.0)) as client:
+                    copy_request = conversation_copies.take(str(session_id))
+                    if copy_request is not None:
+                        # An older broker ignores this and builds its rows for every read.
+                        params["keep_seconds"] = copy_request.seconds
                     try:
                         response = await client.get(proxy_url, headers=headers, params=params)
                     except BaseException as exc:

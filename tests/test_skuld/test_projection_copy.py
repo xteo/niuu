@@ -319,11 +319,11 @@ def test_slots_are_limited_freed_and_renewed(caplog):
     assert (a.seconds, b.seconds) == (100, 100)
     with caplog.at_level(logging.WARNING):
         assert [slots.take("c") for _ in range(3)] == [None] * 3
-    assert slots.health() == {"limit": 2, "in_use": 2, "refused": 3}
-    assert caplog.text.count("conversation_copy_sessions") == 1, "one warning, not one per read"
-
-    slots.answered(a, 200, "none")  # short, or an agent is writing: no copy
-    c = slots.take("c")
+        slots.answered(a, 200, "none")  # short, or an agent is writing: no copy
+        c = slots.take("c")
+        assert slots.take("a") is None
+    assert slots.health() == {"limit": 2, "in_use": 2, "refused": 4}
+    assert caplog.text.count("conversation_copy_sessions") == 1, "not one for every read"
 
     clock.now = 90.0
     slots.answered(b, 200, "held")  # the broker's time starts at this read
@@ -334,20 +334,35 @@ def test_slots_are_limited_freed_and_renewed(caplog):
     assert slots.take("d") is not None
 
 
-def test_an_older_broker_gives_its_slot_back():
+@pytest.mark.parametrize("status_code", [200, 404])
+def test_an_older_broker_gives_its_slot_back(status_code):
     slots = ConversationCopySlots(max_sessions=1)
-    slots.answered(slots.take("old"), 200, None)
+    slots.answered(slots.take("old"), status_code, None)
     assert slots.take("new") is not None
 
 
-def test_polling_a_broker_that_is_gone_does_not_keep_its_slot():
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+@pytest.mark.parametrize("held_before", [True, False])
+def test_polling_a_broker_that_is_gone_does_not_keep_its_slot(held_before, order):
+    """Clients send several reads at once, so they overlap and end in any order."""
     clock = _Clock()
     slots = ConversationCopySlots(max_sessions=1, seconds=100, clock=clock)
-    slots.answered(slots.take("a"), 200, "held")
-    for clock.now in (30.0, 60.0, 90.0):
-        slots.unreached(slots.take("a"))
-    clock.now = 101.0
-    assert slots.health()["in_use"] == 0
+    if held_before:
+        slots.answered(slots.take("a"), 200, "held")
+    for clock.now in (30.0, 60.0, 90.0, 120.0):
+        pair = [slots.take("a"), slots.take("a")]
+        for index in order:
+            slots.unreached(pair[index])
+        assert slots.health()["in_use"] == (held_before and clock.now < 100)
+
+
+def test_overlapping_reads_never_use_more_slots_than_there_are():
+    slots = ConversationCopySlots(max_sessions=1)
+    older, newer = slots.take("a"), slots.take("a")
+    slots.answered(older, 200, "none")
+    assert slots.take("b") is None, "the newer read may still be answered with held"
+    slots.answered(newer, 200, "held")
+    assert slots.health()["in_use"] == 1
 
 
 def test_a_late_none_does_not_free_the_slot_of_a_newer_copy():

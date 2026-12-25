@@ -666,7 +666,7 @@ async def get_conversation_history(
             listing = {
                 **listing_facts(turns),
                 "index": index,
-                "following": elide_turns(json_text_safe(following)),
+                "following": json_text_safe(elide_turns(following)),
             }
         turns = [target]
     listed = len(turns)

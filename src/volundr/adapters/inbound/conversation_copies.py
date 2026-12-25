@@ -4,10 +4,10 @@ A broker is a process of its own and does not know how many others hold a copy. 
 it asks a broker to keep one only while a slot is free, so all sessions together hold at
 most ``max_sessions`` times the broker's ``conversation_copy_max_bytes``.
 
-A slot is taken before the request goes out and lives at least as long as the copy it
-stands for: the broker drops its copy ``seconds`` after the last read that asked for one,
-and the slot starts anew when that read is answered. After a restart Forge knows no slots,
-so for the first ``seconds`` the old copies come on top.
+A slot is in use while a read that asks for a copy is under way, and as long as there may
+be a copy: the broker drops it ``seconds`` after the last read that asked for one, and that
+time starts here when the read is answered, so never earlier. After a restart Forge knows
+no slots, so for the first ``seconds`` the old copies come on top.
 """
 
 from __future__ import annotations
@@ -25,21 +25,25 @@ DEFAULT_COPY_SECONDS = 300.0
 
 @dataclass
 class _Slot:
-    until: float
+    #: Reads under way that asked for a copy.
+    reads: int = 0
+    #: Until when the broker may hold a copy.
+    copy_until: float = 0.0
     #: Answers so far that said the broker holds a copy.
     held_answers: int = 0
+
+    def in_use(self, now: float) -> bool:
+        return self.reads > 0 or self.copy_until > now
 
 
 @dataclass(frozen=True)
 class CopyRequest:
-    """One read that asks its broker to keep a copy."""
+    """One read that asks its broker to keep a copy. It ends with ``answered``, ``lost`` or
+    ``unreached``, exactly once."""
 
     session_id: str
     seconds: float
-    until: float
     held_answers: int
-    #: Until when the slot was held before this read; None when this read took it.
-    previous: float | None
 
 
 class ConversationCopySlots:
@@ -57,7 +61,7 @@ class ConversationCopySlots:
         self._clock = clock
         self._slots: dict[str, _Slot] = {}
         self._refused = 0
-        self._full = False
+        self._next_warning = 0.0
 
     def health(self) -> dict[str, int]:
         """For the health answer: the limit, the slots in use and the reads without one."""
@@ -69,65 +73,58 @@ class ConversationCopySlots:
         if self._max_sessions <= 0:
             return None  # switched off
         now = self._expire()
-        until = now + self._seconds
         slot = self._slots.get(session_id)
         if slot is None:
             if len(self._slots) >= self._max_sessions:
-                self._refuse()
+                self._refuse(now)
                 return None
-            self._slots[session_id] = slot = _Slot(until)
-            previous = None
-        else:
-            previous, slot.until = slot.until, until
-        return CopyRequest(session_id, self._seconds, until, slot.held_answers, previous)
+            self._slots[session_id] = slot = _Slot()
+        slot.reads += 1
+        return CopyRequest(session_id, self._seconds, slot.held_answers)
 
     def answered(self, request: CopyRequest, status_code: int, header: str | None) -> None:
         """The broker (or the proxy before it) answered.
 
-        ``held`` starts the slot's time anew. ``none`` frees it: the conversation is short,
-        or an agent is writing. So does a good answer without the header, from a broker that
-        is older than this. Any other answer says nothing, so there may be a copy.
+        ``none`` means there is no copy: the conversation is short, or an agent is writing.
+        So does an answer without the header, a good one or "not found": it comes from a
+        broker that is older than this, or from the proxy. An error says nothing.
         """
-        if header == "held":
-            slot = self._slots.setdefault(request.session_id, _Slot(0))
-            slot.until = self._clock() + self._seconds
-            slot.held_answers += 1
-            return
-        if header is None and status_code != 200:
+        if header is None and status_code not in (200, 404):
             self.lost(request)
             return
-        slot = self._slots.get(request.session_id)
-        # Reads overlap: one that was answered "held" since this one began may be the later.
-        if slot is not None and slot.held_answers == request.held_answers:
-            del self._slots[request.session_id]
+        slot = self._slots[request.session_id]
+        if header == "held":
+            slot.held_answers += 1
+            slot.copy_until = self._clock() + self._seconds
+        elif slot.held_answers == request.held_answers:
+            # Reads overlap: one answered "held" since this one began may be the later one.
+            slot.copy_until = 0.0
+        self._end(slot)
 
     def lost(self, request: CopyRequest) -> None:
         """No answer, though the broker may have read the request: it may hold a copy."""
-        slot = self._slots.setdefault(request.session_id, _Slot(0))
-        slot.until = self._clock() + self._seconds
+        slot = self._slots[request.session_id]
+        slot.copy_until = self._clock() + self._seconds
+        self._end(slot)
 
     def unreached(self, request: CopyRequest) -> None:
-        """The broker never got the request, so the slot is as it was before."""
-        slot = self._slots.get(request.session_id)
-        if slot is None or slot.until != request.until:
-            return
-        if request.previous is None:
-            del self._slots[request.session_id]
-            return
-        slot.until = request.previous
+        """The broker never got the request, so whether it holds a copy is as before."""
+        self._end(self._slots[request.session_id])
+
+    def _end(self, slot: _Slot) -> None:
+        slot.reads -= 1
+        self._expire()
 
     def _expire(self) -> float:
         now = self._clock()
-        self._slots = {sid: slot for sid, slot in self._slots.items() if slot.until > now}
-        if len(self._slots) < self._max_sessions:
-            self._full = False
+        self._slots = {sid: slot for sid, slot in self._slots.items() if slot.in_use(now)}
         return now
 
-    def _refuse(self) -> None:
+    def _refuse(self, now: float) -> None:
         self._refused += 1
-        if self._full:
-            return
-        self._full = True  # one warning each time they run out; /health has the count
+        if now < self._next_warning:
+            return  # /health has the count
+        self._next_warning = now + self._seconds
         logger.warning(
             "All %d conversation copies are in use (conversation_copy_sessions): the "
             "conversations of further sessions are built for every read",

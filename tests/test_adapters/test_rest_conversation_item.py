@@ -167,9 +167,10 @@ async def test_a_message_the_broker_lost_comes_from_the_log(tmp_path):
 async def test_a_tool_result_that_is_not_valid_unicode_changes_no_source(tmp_path, live):
     """Its size could not be measured, so the broker failed every shallow read and the
     listing came from the log while the message came from the broker."""
-    turns = [unreadable_result(), *every_kind_of_row()]
+    halves = agent("a-halves", "look", [call("t-h"), answer("t-h", "\ud83d\ude00" * 1000)])
+    turns = [unreadable_result(), halves, *every_kind_of_row()]
     broker = make_broker(tmp_path, turns) if live else None
-    async with open_reads(broker, durable=turns[3:] if live else turns) as reads:
+    async with open_reads(broker, durable=turns[4:] if live else turns) as reads:
         rows = await _listing(reads)
         assert len(rows) > len(turns), "the complete listing"
         window = (await reads.get(detail="shallow", limit=len(rows))).json()["turns"]
