@@ -135,6 +135,8 @@ class _KeyedSend:
     result: dict[str, Any]
     receipt: asyncio.Future[bool] | None
     stored: bool
+    #: The log entry; its number can still change until Forge stores it.
+    entry: dict[str, Any] | None = None
 
 
 class BrokerForgeMcpHost(ForgeMcpHost):
@@ -297,6 +299,8 @@ class BrokerForgeMcpHost(ForgeMcpHost):
                 self._keyed_refused.add(turn_id)
                 return None
             sent.stored = True
+            if sent.entry is not None:
+                sent.result["session_seq"] = sent.entry["seq"]
         return {**sent.result, "state": STATE_DUPLICATE}
 
     async def _forge_copy(self, turn_id: str) -> dict[str, Any] | None:
@@ -424,7 +428,7 @@ class BrokerForgeMcpHost(ForgeMcpHost):
                 result["attachments_error_code"] = STORAGE_FULL_CODE
         if keyed:
             self._keyed_sends[turn_id] = _KeyedSend(
-                result=dict(result), receipt=receipt, stored=bool(stored)
+                result=dict(result), receipt=receipt, stored=bool(stored), entry=entry
             )
         return result
 

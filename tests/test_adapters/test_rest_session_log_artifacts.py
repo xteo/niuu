@@ -103,7 +103,7 @@ async def test_conflicting_seq_is_never_projected():
 
     assert response.json()["conflicts"] == [1]
     assert await _rows(repo) == []
-    assert log.read_back == []
+    assert log.read_back == [[1]]  # only to see whether a conflict marker holds the seq
 
 
 async def test_store_outage_asks_the_producer_to_retry():

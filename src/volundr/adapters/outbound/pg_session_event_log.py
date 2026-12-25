@@ -39,7 +39,12 @@ from volundr.domain.history_import import (
     HistoryImportValidationError,
 )
 from volundr.domain.models import SessionLogEntry
-from volundr.domain.ports import SessionEventLogRepository, _log_entries_conflict
+from volundr.domain.ports import (
+    SessionEventLogRepository,
+    TakenSeqs,
+    _log_entries_conflict,
+    taken_seqs,
+)
 from volundr.domain.session_usage import (
     fold_usage,
     observation,
@@ -136,6 +141,14 @@ _IMPORT_INSERT_SQL = """INSERT INTO session_event_log
 
 _HISTORY_IMPORT_IDLE_STATUSES = frozenset({"created", "stopped", "failed"})
 _HISTORY_IMPORT_CHROME_KINDS = ("init", "capabilities", "available_commands")
+
+
+def _has_usage(entries: list[SessionLogEntry]) -> bool:
+    return any(
+        observation(e.payload, seq=e.seq, at=e.ts) is not None
+        or runtime_choice(e.payload) is not None
+        for e in entries
+    )
 
 
 class PostgresSessionEventLog(SessionEventLogRepository):
@@ -259,11 +272,7 @@ class PostgresSessionEventLog(SessionEventLogRepository):
         # The COUNT guard preserves orphan-log writes (there is deliberately no FK).
         entries = sorted(entries, key=lambda e: (str(e.session_id), e.seq))
         args = [self._entry_to_args(e) for e in entries]
-        has_usage = any(
-            observation(e.payload, seq=e.seq, at=e.ts) is not None
-            or runtime_choice(e.payload) is not None
-            for e in entries
-        )
+        has_usage = _has_usage(entries)
         try:
             await self._append_batch(args, entries, has_usage=has_usage)
         except asyncpg.exceptions.UntranslatableCharacterError:
@@ -276,6 +285,54 @@ class PostgresSessionEventLog(SessionEventLogRepository):
             await self._append_batch(scrubbed, entries, has_usage=has_usage)
         return len(entries)
 
+    async def append_unless_taken(
+        self, session_id: UUID, entries: list[SessionLogEntry]
+    ) -> TakenSeqs | None:
+        """Insert, then look whose rows the seqs hold; roll back when one is not ours.
+
+        One transaction, under the session-row lock every insert takes, so no writer can
+        come in between. The usual batch costs one small read and no payload.
+        """
+        entries = sorted(entries, key=lambda e: e.seq)
+        args = [self._entry_to_args(e) for e in entries]
+        try:
+            return await self._append_unless_taken(session_id, args, entries)
+        except asyncpg.exceptions.UntranslatableCharacterError:
+            logger.warning("session_event_log insert hit untranslatable char; retrying scrubbed")
+            scrubbed = [self._force_scrub_args(a) for a in args]
+            return await self._append_unless_taken(session_id, scrubbed, entries)
+
+    async def _append_unless_taken(
+        self, session_id: UUID, args: list[tuple], entries: list[SessionLogEntry]
+    ) -> TakenSeqs | None:
+        async with self._pool.acquire() as conn:
+            transaction = conn.transaction()
+            await transaction.start()
+            try:
+                await self._insert_batch(conn, args, entries, has_usage=_has_usage(entries))
+                clash = taken_seqs(entries, await self._stored_times(conn, session_id, entries))
+            except BaseException:
+                await transaction.rollback()
+                raise
+            if clash is None:
+                await transaction.commit()
+                return None
+            await transaction.rollback()
+            # Without this batch's own rows: what is left of ours is from an earlier try.
+            return taken_seqs(entries, await self._stored_times(conn, session_id, entries))
+
+    @staticmethod
+    async def _stored_times(
+        conn: asyncpg.Connection, session_id: UUID, entries: list[SessionLogEntry]
+    ) -> dict[int, datetime]:
+        rows = await conn.fetch(
+            """SELECT seq, ts FROM session_event_log
+               WHERE session_id = $1 AND seq = ANY($2::bigint[])""",
+            session_id,
+            [e.seq for e in entries],
+        )
+        return {row["seq"]: row["ts"] for row in rows}
+
     async def _append_batch(
         self, args: list[tuple], entries: list[SessionLogEntry], *, has_usage: bool
     ) -> None:
@@ -287,32 +344,46 @@ class PostgresSessionEventLog(SessionEventLogRepository):
         # apply it twice. Ordinary frames retain the existing executemany path.
         async with self._pool.acquire() as conn:
             async with conn.transaction():
-                # A resent batch must not apply an old switch again over a newer
-                # choice (a PUT): only frames this insert stores are recorded.
-                choices = [e for e in entries if runtime_choice(e.payload) is not None]
-                stored = (
-                    {
-                        (row["session_id"], row["seq"])
-                        for row in await conn.fetch(
-                            """SELECT session_id, seq FROM session_event_log
-                           WHERE (session_id, seq) IN (
-                             SELECT * FROM unnest($1::uuid[], $2::bigint[]))""",
-                            [e.session_id for e in choices],
-                            [e.seq for e in choices],
-                        )
-                    }
-                    if choices
-                    else set()
+                await self._insert_batch(conn, args, entries, has_usage=True)
+
+    async def _insert_batch(
+        self,
+        conn: asyncpg.Connection,
+        args: list[tuple],
+        entries: list[SessionLogEntry],
+        *,
+        has_usage: bool,
+    ) -> None:
+        """Insert inside the caller's transaction, with the usage summary when it has any."""
+        if not has_usage:
+            await conn.executemany(_INSERT_SQL, args)
+            return
+        # A resent batch must not apply an old switch again over a newer
+        # choice (a PUT): only frames this insert stores are recorded.
+        choices = [e for e in entries if runtime_choice(e.payload) is not None]
+        stored = (
+            {
+                (row["session_id"], row["seq"])
+                for row in await conn.fetch(
+                    """SELECT session_id, seq FROM session_event_log
+                   WHERE (session_id, seq) IN (
+                     SELECT * FROM unnest($1::uuid[], $2::bigint[]))""",
+                    [e.session_id for e in choices],
+                    [e.seq for e in choices],
                 )
-                await conn.executemany(_INSERT_SQL, args)
-                by_session: dict[UUID, list[int]] = {}
-                for entry in entries:
-                    by_session.setdefault(entry.session_id, []).append(entry.seq)
-                for sid, seqs in by_session.items():
-                    await self._project_usage(conn, sid, seqs)
-                for entry in choices:
-                    if (entry.session_id, entry.seq) not in stored:
-                        await self._record_runtime_choice(conn, entry)
+            }
+            if choices
+            else set()
+        )
+        await conn.executemany(_INSERT_SQL, args)
+        by_session: dict[UUID, list[int]] = {}
+        for entry in entries:
+            by_session.setdefault(entry.session_id, []).append(entry.seq)
+        for sid, seqs in by_session.items():
+            await self._project_usage(conn, sid, seqs)
+        for entry in choices:
+            if (entry.session_id, entry.seq) not in stored:
+                await self._record_runtime_choice(conn, entry)
 
     async def _record_runtime_choice(
         self, conn: asyncpg.Connection, entry: SessionLogEntry
@@ -627,12 +698,26 @@ class PostgresSessionEventLog(SessionEventLogRepository):
                 candidate = candidates.get(stored.seq)
                 if candidate is None:
                     continue
-                if _log_entries_conflict(candidate, stored):
+                # Compared as given first; scrubbed, as it was stored, only when that differs.
+                if _log_entries_conflict(candidate, stored) and _log_entries_conflict(
+                    self._as_stored(candidate), stored
+                ):
                     conflicts.append(stored.seq)
         conflicts.sort()
         return conflicts
 
     # -- Internal helpers -----------------------------------------------------
+
+    @staticmethod
+    def _as_stored(entry: SessionLogEntry) -> SessionLogEntry:
+        """``entry`` after the scrub every insert applies (NUL, lone surrogates)."""
+        return replace(
+            entry,
+            kind=scrub_text(entry.kind),
+            role=scrub_text(entry.role),
+            request_id=scrub_text(entry.request_id),
+            payload=json.loads(dumps_jsonb(entry.payload)),
+        )
 
     @staticmethod
     def _entry_to_args(entry: SessionLogEntry) -> tuple:

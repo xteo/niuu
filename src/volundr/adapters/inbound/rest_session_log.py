@@ -27,9 +27,10 @@ is dropped entirely, exactly as on the streaming paths).
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
@@ -80,6 +81,31 @@ LOG_CONFLICT_REASON = "distinct_payload_same_seq"
 DEFAULT_SHOW_INTERNAL = False
 
 
+#: How many sessions ``/health`` names, and how much of each id: enough to find it.
+HEALTH_CONFLICT_SESSIONS = 20
+HEALTH_SESSION_ID_LENGTH = 8
+
+
+class SequenceConflicts:
+    """How many frames came with a number another frame had, per session, since start."""
+
+    def __init__(self) -> None:
+        self._sessions: Counter[UUID] = Counter()
+
+    def add(self, session_id: UUID, count: int) -> None:
+        self._sessions[session_id] += count
+
+    def health(self) -> dict[str, Any]:
+        """Numbers only: the total, and the sessions with the most."""
+        return {
+            "total": self._sessions.total(),
+            "sessions": {
+                str(session_id)[:HEALTH_SESSION_ID_LENGTH]: count
+                for session_id, count in self._sessions.most_common(HEALTH_CONFLICT_SESSIONS)
+            },
+        }
+
+
 def _gate_entries(entries: list[SessionLogEntry], *, show_internal: bool) -> list[SessionLogEntry]:
     """Apply the shared internal-visibility filter to a batch of raw frames.
 
@@ -104,6 +130,10 @@ def _gate_entries(entries: list[SessionLogEntry], *, show_internal: bool) -> lis
     return gated
 
 
+def _log_safe(session_id: UUID) -> str:
+    return str(session_id).replace("\r", "").replace("\n", "")
+
+
 async def _append_conflict_sentinel(
     log_repository: SessionEventLogRepository,
     *,
@@ -116,9 +146,17 @@ async def _append_conflict_sentinel(
     Mirrors the ``log_gap`` overflow sentinel: a detectable marker frame (NOT
     content — the shared reducer ignores ``log_conflict``) so a reader replaying
     the durable log can SEE that a distinct payload collided with an already-owned
-    seq, instead of the collision vanishing into ON CONFLICT DO NOTHING. The
-    sentinel rides at ``latest_seq + 1`` — its own fresh seq, so it never collides.
+    seq, instead of the collision vanishing into ON CONFLICT DO NOTHING.
+
+    The sentinel rides at ``latest_seq + 1``, which is also the number the producer
+    gives its next frame. That frame then clashes with the sentinel, and one more
+    sentinel for it would take the number after: a chain that costs a frame of every
+    later batch. So a clash with sentinels only adds none; the row that holds the
+    number already marks the loss.
     """
+    owners = await log_repository.read_seqs(session_id, conflicting_seqs)
+    if owners and all(row.kind == LOG_CONFLICT_KIND for row in owners):
+        return
     head = await log_repository.latest_seq(session_id)
     sentinel = SessionLogEntry(
         session_id=session_id,
@@ -156,6 +194,23 @@ class LogBatchRequest(BaseModel):
     """Batch of frames to append (producer retries are idempotent on seq)."""
 
     entries: list[LogEntryIngest] = Field(..., min_length=1, max_length=MAX_LOG_BATCH)
+    renumbers: bool = Field(
+        default=False,
+        description=(
+            "The producer moves frames to free seqs itself: when a seq belongs to another "
+            "frame, store nothing of the batch and answer stored=false."
+        ),
+    )
+
+    def can_renumber(self) -> bool:
+        """Whether a stored row can be told from another frame's: each entry needs its
+        own seq and the emission time the producer repeats on every try."""
+        seqs = {entry.seq for entry in self.entries}
+        return (
+            self.renumbers
+            and len(seqs) == len(self.entries)
+            and all(entry.ts is not None and entry.ts.tzinfo for entry in self.entries)
+        )
 
 
 class LogAppendResponse(BaseModel):
@@ -171,6 +226,17 @@ class LogAppendResponse(BaseModel):
             "swallowed by ON CONFLICT DO NOTHING; a queryable 'log_conflict' sentinel "
             "frame is also appended at the tail so a replaying reader can detect it."
         ),
+    )
+    stored: bool | None = Field(
+        default=None,
+        description="False only for a producer that renumbers: nothing of the batch was stored",
+    )
+    taken: list[int] | None = Field(
+        default=None, description="With stored=false: seqs that belong to other frames"
+    )
+    held: list[int] | None = Field(
+        default=None,
+        description="With stored=false: seqs already stored with this very frame",
     )
 
 
@@ -321,6 +387,7 @@ def create_session_log_router(
     default_show_internal: bool = DEFAULT_SHOW_INTERNAL,
     notification_service: NotificationService | None = None,
     artifact_service: ArtifactService | None = None,
+    sequence_conflicts: SequenceConflicts | None = None,
 ) -> APIRouter:
     """Create the FastAPI router for the durable session event log.
 
@@ -331,8 +398,35 @@ def create_session_log_router(
     With a ``notification_service`` (and a ``session_service`` to resolve the
     session's owner), each append also projects notification turns and final
     replies into the notification feed before it is acknowledged.
+
+    ``sequence_conflicts`` counts clashing seqs for the health page.
     """
     router = APIRouter(prefix=prefix)
+    counts = sequence_conflicts if sequence_conflicts is not None else SequenceConflicts()
+
+    async def _project_before_ack(
+        session: Session, entries: list[SessionLogEntry], conflicts: list[int], now: datetime
+    ) -> None:
+        """Notifications, artifacts and refresh hints of the stored frames."""
+        if notification_service is not None:
+            await _project_notifications_before_ack(
+                notification_service, log_repository, session, entries, conflicts
+            )
+        if artifact_service is not None:
+            await _project_artifacts_before_ack(
+                artifact_service, log_repository, session, entries, conflicts, seen_at=now
+            )
+        # Projection is committed atomically with the durable insert; this is only a refresh hint.
+        if session_service is not None and any(
+            entry.seq not in conflicts and is_final_output(entry.payload) for entry in entries
+        ):
+            await session_service.notify_read_state_changed(entries[0].session_id)
+        if session_service is not None and any(
+            entry.seq not in conflicts
+            and observation(entry.payload, seq=entry.seq, at=entry.ts) is not None
+            for entry in entries
+        ):
+            await session_service.notify_usage_changed(entries[0].session_id)
 
     async def _check_access(request: Request, session_id: UUID, action: str) -> Session:
         if session_service is None:
@@ -355,6 +449,7 @@ def create_session_log_router(
     @router.post(
         "/sessions/{session_id}/log",
         response_model=LogAppendResponse,
+        response_model_exclude_none=True,
         status_code=status.HTTP_201_CREATED,
         tags=["Events"],
         dependencies=[Depends(require_scope(FORGE_NOTIFY_SCOPE))],
@@ -380,6 +475,32 @@ def create_session_log_router(
             )
             for item in data.entries
         ]
+        if data.can_renumber():
+            clash = await log_repository.append_unless_taken(session_id, entries)
+            if clash is not None:
+                logger.warning(
+                    "session_event_log seq(s) %s of session %s belong to other frames; "
+                    "nothing of the batch stored, the producer renumbers it",
+                    clash.taken,
+                    _log_safe(session_id),
+                )
+                counts.add(session_id, len(clash.taken))
+            # The producer drops the frames held from an earlier try, so what that try
+            # may have left undone for them is done now.
+            held = set(clash.held) if clash is not None else set()
+            settled = entries if clash is None else [e for e in entries if e.seq in held]
+            if settled:
+                await _project_before_ack(session, settled, [], now)
+            latest = await log_repository.latest_seq(session_id)
+            if clash is None:
+                return LogAppendResponse(submitted=len(entries), latest_seq=latest)
+            return LogAppendResponse(
+                submitted=0,
+                latest_seq=latest,
+                stored=False,
+                taken=clash.taken,
+                held=clash.held,
+            )
         submitted = await log_repository.append(entries)
         # INV-3c: the hot insert (ON CONFLICT DO NOTHING) silently swallows a
         # DISTINCT payload re-using an already-stored seq. Run the off-hot-path
@@ -388,36 +509,17 @@ def create_session_log_router(
         # collision LOUDLY instead of letting it vanish.
         conflicts = await log_repository.detect_conflicts(entries)
         if conflicts:
-            safe_session_id = str(session_id).replace("\r", "").replace("\n", "")
+            counts.add(session_id, len(conflicts))
             logger.warning(
                 "session_event_log conflict: distinct payload re-used stored seq(s) "
                 "%s for session %s — original frame retained (ON CONFLICT DO NOTHING)",
                 conflicts,
-                safe_session_id,
+                _log_safe(session_id),
             )
             await _append_conflict_sentinel(
                 log_repository, session_id=session_id, conflicting_seqs=conflicts, ts=now
             )
-        # Notifications are projected from the stored rows before the ack.
-        if notification_service is not None:
-            await _project_notifications_before_ack(
-                notification_service, log_repository, session, entries, conflicts
-            )
-        if artifact_service is not None:
-            await _project_artifacts_before_ack(
-                artifact_service, log_repository, session, entries, conflicts, seen_at=now
-            )
-        # Projection is committed atomically with the durable insert; this is only a refresh hint.
-        if session_service is not None and any(
-            entry.seq not in conflicts and is_final_output(entry.payload) for entry in entries
-        ):
-            await session_service.notify_read_state_changed(session_id)
-        if session_service is not None and any(
-            entry.seq not in conflicts
-            and observation(entry.payload, seq=entry.seq, at=entry.ts) is not None
-            for entry in entries
-        ):
-            await session_service.notify_usage_changed(session_id)
+        await _project_before_ack(session, entries, conflicts, now)
         latest = await log_repository.latest_seq(session_id)
         return LogAppendResponse(submitted=submitted, latest_seq=latest, conflicts=conflicts)
 

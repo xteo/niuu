@@ -133,6 +133,26 @@ class TestHealthCheck:
             "quota_refusals": 2,
         }
 
+    def test_health_counts_log_sequence_conflicts_per_session(self):
+        """Numbers only: the total, and the busiest sessions by the start of their id."""
+        from uuid import UUID
+
+        from fastapi.testclient import TestClient
+
+        from volundr.adapters.inbound.rest_session_log import SequenceConflicts
+
+        app = create_app()
+        app.state.event_log_conflicts = conflicts = SequenceConflicts()
+        client = TestClient(app)
+        assert client.get("/health").json()["event_log_conflicts"] == {"total": 0, "sessions": {}}
+
+        for number in range(1, 26):
+            conflicts.add(UUID(int=number << 96), number)
+        body = client.get("/health").json()["event_log_conflicts"]
+
+        assert body["total"] == 325
+        assert body["sessions"] == {f"{number:08x}": number for number in range(25, 5, -1)}
+
     def test_health_reports_notification_attachment_counters(self):
         """LEX-3057 r1: refusals, rate limits, releases and sweeps are monitored."""
         from types import SimpleNamespace

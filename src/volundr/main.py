@@ -84,7 +84,10 @@ from volundr.adapters.inbound.rest_resident_a2a import create_resident_a2a_route
 from volundr.adapters.inbound.rest_resident_runtimes import create_resident_runtimes_router
 from volundr.adapters.inbound.rest_resources import create_resources_router
 from volundr.adapters.inbound.rest_secrets import create_canonical_secrets_router
-from volundr.adapters.inbound.rest_session_log import create_session_log_router
+from volundr.adapters.inbound.rest_session_log import (
+    SequenceConflicts,
+    create_session_log_router,
+)
 from volundr.adapters.inbound.rest_session_participants import (
     create_session_participants_router,
 )
@@ -2065,6 +2068,7 @@ def create_app(
             )
             app.state.artifact_service = artifact_service
             # Durable full-fidelity transcript log: ingest (skuld) + cursor replay
+            app.state.event_log_conflicts = SequenceConflicts()
             session_log_router = create_session_log_router(
                 session_event_log,
                 session_service=session_service,
@@ -2072,6 +2076,7 @@ def create_app(
                 default_show_internal=settings.replay.default_show_internal,
                 notification_service=notification_service,
                 artifact_service=artifact_service,
+                sequence_conflicts=app.state.event_log_conflicts,
             )
             app.include_router(session_log_router)
             app.include_router(create_guild_router(guild_membership, prefix="/api/v1/forge"))
@@ -2392,6 +2397,10 @@ def create_app(
         if message_log is not None:
             # Messages without an entry since this start, and the time of the last one.
             health["message_log"] = message_log.health()
+        conflicts = getattr(app.state, "event_log_conflicts", None)
+        if conflicts is not None:
+            # Frames that came with a number another frame had, per session since start.
+            health["event_log_conflicts"] = conflicts.health()
         gateway = getattr(app.state, "push_gateway", None)
         if gateway is not None:
             # Passive, silent, rate-downgraded, stream-capped, spoken, held (LEX-3067).

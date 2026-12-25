@@ -32,6 +32,12 @@ re-uses a stored seq with a different payload (a `log_conflict`) is never projec
 insert and the delivery scheduling happen in one transaction, so a committed notification
 always has its deliveries scheduled.
 
+A broker that posts `renumbers: true` never loses a frame to a stored seq: Forge stores
+nothing of such a batch, answers `stored: false` with the seqs that are `taken` by other
+frames and `held` by its own, and the broker sends the batch again above `latest_seq`. The
+turn keeps its id, so `notify` answers once. `GET /health` counts these seqs since start
+under `event_log_conflicts`: `total`, and `sessions` by the first eight characters of the id.
+
 The attention key carries the pending `request_id` when the broker reports one. A second
 question raised while a session is already waiting keeps the same `state_since`, and
 without the request id it would be dropped as a duplicate of the first.

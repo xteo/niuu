@@ -241,6 +241,23 @@ class TestDetectConflictsPostgresAdapter:
 
         assert await log.detect_conflicts([candidate]) == []
 
+    async def test_a_frame_stored_scrubbed_is_not_a_conflict(self):
+        # The insert replaces NUL and lone surrogates; the read-back must compare alike,
+        # or a frame that WAS stored reports a clash that never happened.
+        sid = uuid4()
+        text = f"crash{chr(0)}dump{chr(0xD800)}"
+        candidate = _entry(sid, 11, payload={"type": "terminal_frame", "text": text})
+        stored = _entry(
+            sid, 11, payload={"type": "terminal_frame", "text": "crash\ufffddump\ufffd"}
+        )
+        pool = AsyncMock()
+        pool.fetch.return_value = [self._stored_row(stored)]
+        log = PostgresSessionEventLog(pool)
+
+        assert await log.detect_conflicts([candidate]) == []
+        other = _entry(sid, 11, payload={"type": "terminal_frame", "text": text + "!"})
+        assert await log.detect_conflicts([other]) == [11]
+
     async def test_append_hot_path_is_only_conflict_do_nothing_executemany(self):
         # The whole point of INV-3c living on a cold path: appending NEVER reads
         # back. Driving the real append must issue exactly one executemany whose

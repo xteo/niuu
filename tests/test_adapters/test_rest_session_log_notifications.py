@@ -126,6 +126,32 @@ async def test_projects_notification_turns_and_final_replies_once():
     assert log.read_back == [[2, 3], [2, 3]]  # chatter is never read back
 
 
+async def test_a_refused_batch_still_projects_what_an_earlier_try_stored():
+    """The producer drops held frames, so their projection cannot wait for a retry."""
+    client, log, store, _, sessions = _app()
+    session = await _session(sessions)
+    url = f"/api/v1/forge/sessions/{session.id}/log"
+    at = {"ts": "2026-09-23T10:00:00.000001Z"}
+    mine = {**_notification_frame(session.id, 1, "nt_a", "Tests green"), **at}
+    later = {**_notification_frame(session.id, 2, "nt_b", "Shipped"), **at}
+    client.post(url, json={"entries": [mine], "renumbers": True}, headers=HEADERS)
+    store.notifications.clear()  # as if the projection had failed before the answer
+    client.post(url, json={"entries": [_chatter(2)]}, headers=HEADERS)
+
+    answer = client.post(url, json={"entries": [mine, later], "renumbers": True}, headers=HEADERS)
+
+    assert answer.json() == {
+        "submitted": 0,
+        "latest_seq": 2,
+        "conflicts": [],
+        "stored": False,
+        "taken": [2],
+        "held": [1],
+    }
+    assert [n.title for n in store.notifications.values()] == ["Tests green"]
+    assert len(await log.read_after(session.id)) == 2
+
+
 async def test_conflicting_seq_never_projects_the_colliding_payload():
     client, _, store, broadcaster, sessions = _app()
     session = await _session(sessions)

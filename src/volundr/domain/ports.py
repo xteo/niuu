@@ -1441,6 +1441,23 @@ class SessionEventLogRepository(ABC):
                 break
         return kept[:limit]
 
+    async def append_unless_taken(
+        self, session_id: UUID, entries: list[SessionLogEntry]
+    ) -> TakenSeqs | None:
+        """Append one session's batch, or store nothing of it when a seq is another frame's.
+
+        For a producer that renumbers and sends again: ``None`` means all of it is
+        stored. A stored row is the same frame (an earlier try whose answer was lost)
+        when its ``ts``, the producer's own emission time in microseconds, is equal. The
+        content does not decide: it is stored scrubbed. This concrete default suits
+        in-memory fakes; SQL adapters check and insert in one transaction.
+        """
+        stored = await self.read_seqs(session_id, [entry.seq for entry in entries])
+        clash = taken_seqs(entries, {row.seq: row.ts for row in stored})
+        if clash is None:
+            await self.append(entries)
+        return clash
+
     async def import_history(
         self, session_id: UUID, source_id: str, entries: list[SessionLogEntry]
     ) -> int:
@@ -1491,6 +1508,24 @@ class SessionEventLogRepository(ABC):
                     conflicts.append(row.seq)
         conflicts.sort()
         return conflicts
+
+
+@dataclass(frozen=True)
+class TakenSeqs:
+    """Why a batch was not stored: seqs of other frames, and those that hold its own."""
+
+    taken: list[int]
+    held: list[int]
+
+
+def taken_seqs(entries: list[SessionLogEntry], stored: dict[int, datetime]) -> TakenSeqs | None:
+    """Compare a batch with the ``ts`` stored under its seqs; ``None``: no clash."""
+    present = [entry for entry in entries if entry.seq in stored]
+    taken = sorted(entry.seq for entry in present if stored[entry.seq] != entry.ts)
+    if not taken:
+        return None
+    held = sorted(entry.seq for entry in present if stored[entry.seq] == entry.ts)
+    return TakenSeqs(taken=taken, held=held)
 
 
 def _log_entries_conflict(candidate: SessionLogEntry, stored: SessionLogEntry) -> bool:

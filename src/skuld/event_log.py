@@ -35,6 +35,11 @@ class EventLogRejectedError(RuntimeError):
     """
 
 
+def _last_seq(entry: dict) -> int:
+    """The last number ``entry`` covers: a gap marker stands for the whole range it lost."""
+    return entry["payload"]["last_seq"] if entry["kind"] == "log_gap" else entry["seq"]
+
+
 class _EventLogHeadUnavailableError(Exception):
     """The event-log head fetch failed in a way a retry can fix (network, 5xx, 401, 408, 429)."""
 
@@ -480,15 +485,20 @@ class EventLogMixin:
                 future.set_result(stored and entry["seq"] not in conflicts)
 
     @staticmethod
-    def _append_conflicts(response: httpx.Response) -> frozenset[int]:
-        """Seqs Forge reported as conflicting (stored frame differs from ours)."""
+    def _append_answer(response: httpx.Response) -> dict:
+        """Volundr's answer to an append; empty when it is not a JSON object."""
         try:
             body = response.json()
         except ValueError:
+            return {}
+        return body if isinstance(body, dict) else {}
+
+    @staticmethod
+    def _seqs(value: Any) -> frozenset[int]:
+        """The numbers in one list of the answer (absent or malformed: none)."""
+        if not isinstance(value, list):
             return frozenset()
-        if not isinstance(body, dict) or not isinstance(body.get("conflicts"), list):
-            return frozenset()
-        return frozenset(seq for seq in body["conflicts"] if isinstance(seq, int))
+        return frozenset(seq for seq in value if type(seq) is int)
 
     async def _await_event_log_receipt(
         self, future: asyncio.Future[bool], timeout_s: float
@@ -639,64 +649,137 @@ class EventLogMixin:
         """
         return status >= 500 or status in (401, 408, 429)
 
-    async def _flush_event_log(self) -> None:
-        """Serialize flushes and acknowledge only the sequence range actually sent."""
+    #: Posts per flush while Volundr answers that a number is taken; then the next flush.
+    EVENT_LOG_RENUMBER_ATTEMPTS = 3
+
+    async def _flush_event_log(self) -> bool:
+        """Serialize flushes and acknowledge only the sequence range actually sent.
+
+        ``renumbers`` tells Volundr that this broker can move frames: when one of the
+        numbers belongs to another frame it stores nothing of the batch and says which
+        (``stored: false``), and the batch goes out again at once under free numbers.
+        A Volundr that does not know the field stores what it can, as it always did.
+
+        True when every attempt met a taken number: the batch waits renumbered.
+        """
         if not self.volundr_api_url:
-            return
+            return False
         async with self._event_log_lock:
-            batch = self._event_log_buffer[: self._settings.event_log_batch_size]
-            if not batch:
-                return
+            for _ in range(self.EVENT_LOG_RENUMBER_ATTEMPTS):
+                if not await self._post_event_log_batch():
+                    return False
+            return True
 
-            client = await self._get_http_client()
-            path = self.FORGE_LOG_PATH_TEMPLATE.format(sid=self.session_id)
-            try:
-                response = await client.post(path, json={"entries": batch})
-            except Exception:
-                logger.debug("event log POST failed — will retry", exc_info=True)
-                return
-            if response.status_code >= 300:
-                if not self._is_transient_status(response.status_code):
-                    raise EventLogRejectedError(
-                        f"Volundr rejected the durable event log for session {self.session_id} "
-                        f"({response.status_code}): {response.text[:200]}. Retrying cannot fix "
-                        "this — session.id must be the Volundr session UUID and the broker's "
-                        "credentials must be valid. Fix the config, or unset volundr_api_url / "
-                        "set event_log_enabled: false to run without a durable log."
-                    )
-                logger.debug(
-                    "event log POST rejected (%d): %s — will retry",
-                    response.status_code,
-                    response.text[:200],
-                )
-                return
+    async def _post_event_log_batch(self) -> bool:
+        """Send the first batch; True when its frames were renumbered and must go out again."""
+        batch = self._event_log_buffer[: self._settings.event_log_batch_size]
+        if not batch:
+            return False
 
-            # Enqueue is synchronous and can overflow the buffer during the POST.
-            # Its prefix may now contain NEW frames, so deleting len(batch) loses
-            # unsent output. Acknowledge the sent prefix by seq, trimming any gap
-            # created in flight so it cannot collide with a now-persisted row.
-            if self._event_log_receipts:
-                self._settle_event_log_receipts(
-                    batch, stored=True, conflicts=self._append_conflicts(response)
+        client = await self._get_http_client()
+        path = self.FORGE_LOG_PATH_TEMPLATE.format(sid=self.session_id)
+        try:
+            response = await client.post(path, json={"entries": batch, "renumbers": True})
+        except Exception:
+            logger.debug("event log POST failed — will retry", exc_info=True)
+            return False
+        if response.status_code >= 300:
+            if not self._is_transient_status(response.status_code):
+                raise EventLogRejectedError(
+                    f"Volundr rejected the durable event log for session {self.session_id} "
+                    f"({response.status_code}): {response.text[:200]}. Retrying cannot fix "
+                    "this — session.id must be the Volundr session UUID and the broker's "
+                    "credentials must be valid. Fix the config, or unset volundr_api_url / "
+                    "set event_log_enabled: false to run without a durable log."
                 )
-            acknowledged = max(
-                entry["payload"]["last_seq"] if entry["kind"] == "log_gap" else entry["seq"]
-                for entry in batch
+            logger.debug(
+                "event log POST rejected (%d): %s — will retry",
+                response.status_code,
+                response.text[:200],
             )
-            remaining = []
-            for entry in self._event_log_buffer:
-                if entry["seq"] > acknowledged:
-                    remaining.append(entry)
-                    continue
-                if entry["kind"] != "log_gap":
-                    continue
-                gap = entry["payload"]
-                if gap["last_seq"] <= acknowledged:
-                    continue
-                entry["seq"] = gap["first_seq"] = acknowledged + 1
-                gap["dropped"] = gap["last_seq"] - acknowledged
+            return False
+
+        answer = self._append_answer(response)
+        latest = answer.get("latest_seq")
+        latest = latest if type(latest) is int else 0
+        if answer.get("stored") is False:
+            self._renumber_refused_batch(batch, answer, latest)
+            return True
+
+        # Enqueue is synchronous and can overflow the buffer during the POST.
+        # Its prefix may now contain NEW frames, so deleting len(batch) loses
+        # unsent output. Acknowledge the sent prefix by seq, trimming any gap
+        # created in flight so it cannot collide with a now-persisted row.
+        self._settle_event_log_receipts(
+            batch, stored=True, conflicts=self._seqs(answer.get("conflicts"))
+        )
+        acknowledged = max(_last_seq(entry) for entry in batch)
+        remaining = []
+        for entry in self._event_log_buffer:
+            if entry["seq"] > acknowledged:
                 remaining.append(entry)
-            self._event_log_buffer[:] = remaining
+                continue
+            if entry["kind"] != "log_gap":
+                continue
+            gap = entry["payload"]
+            if gap["last_seq"] <= acknowledged:
+                continue
+            entry["seq"] = gap["first_seq"] = acknowledged + 1
+            gap["dropped"] = gap["last_seq"] - acknowledged
+            remaining.append(entry)
+        self._event_log_buffer[:] = remaining
+        if latest > acknowledged:
+            # Volundr holds rows this broker did not number (an older one marks a clash
+            # with a row of its own there): the frames still to come go above them.
+            self._move_event_log_above(latest, first=acknowledged + 1)
+        return False
+
+    def _renumber_refused_batch(self, batch: list[dict], answer: dict, latest: int) -> None:
+        """Volundr stored nothing: move the batch, and all after it, above the stored rows.
+
+        Frames it already holds from an earlier try (whose answer was lost) are done.
+        The entries stay the same objects, so whoever watches one sees one success.
+        """
+        held = self._seqs(answer.get("held"))
+        taken = self._seqs(answer.get("taken"))
+        done = [entry for entry in batch if entry["seq"] in held]
+        self._settle_event_log_receipts(done, stored=True)
+        done_ids = {id(entry) for entry in done}
+        self._event_log_buffer[:] = [
+            entry for entry in self._event_log_buffer if id(entry) not in done_ids
+        ]
+        logger.warning(
+            "event log numbers %s belong to other frames; renumbering above %d",
+            sorted(taken),
+            latest,
+        )
+        self._move_event_log_above(max(latest, *taken), first=min(taken, default=batch[0]["seq"]))
+
+    def _move_event_log_above(self, head: int, *, first: int) -> None:
+        """Give every buffered frame numbered ``first`` or later a number above ``head``.
+
+        Order is kept, a gap marker keeps the width of its range, and a frame that is
+        above already stays. The counter ends above both, so no later frame gets a
+        number of theirs. Synchronous: no frame can be enqueued half way.
+        """
+        last = head
+        moved: dict[int, int] = {}
+        for entry in self._event_log_buffer:
+            if entry["seq"] < first:
+                continue
+            shift = last + 1 - entry["seq"]
+            if shift > 0:
+                moved[entry["seq"]] = entry["seq"] + shift
+                entry["seq"] += shift
+                if entry["kind"] == "log_gap":
+                    entry["payload"]["first_seq"] += shift
+                    entry["payload"]["last_seq"] += shift
+            last = _last_seq(entry)
+        self._event_log_seq = max(self._event_log_seq, last)
+        # The open turn's id comes from its last frame's number: follow the frame.
+        self._pending_assistant_last_seq = moved.get(
+            self._pending_assistant_last_seq, self._pending_assistant_last_seq
+        )
 
     async def _init_event_log(self) -> None:
         """Resume the seq counter from the backend so restarts don't collide.
@@ -856,26 +939,36 @@ class EventLogMixin:
                 )
             return
         # Final best-effort drain so the last turn isn't lost on shutdown.
+        refused = 0
         for _ in range(self._settings.event_log_max_buffer):
             async with self._event_log_lock:
-                remaining = len(self._event_log_buffer)
-            if remaining == 0:
-                return
-            before = remaining
+                if not self._event_log_buffer:
+                    return
+                front = self._event_log_buffer[0]
             try:
-                await self._flush_event_log()
+                renumbered = await self._flush_event_log()
             except EventLogRejectedError:
                 # Already shutting down — report the loss instead of aborting
                 # the remaining teardown steps.
                 logger.critical(
                     "Durable event log rejected during shutdown — %d frames lost",
-                    remaining,
+                    len(self._event_log_buffer),
                     exc_info=True,
                 )
                 return
             async with self._event_log_lock:
-                if len(self._event_log_buffer) >= before:
-                    return  # made no progress (backend down) — give up
+                if not self._event_log_buffer:
+                    return
+                if self._event_log_buffer[0] is not front:
+                    refused = 0  # progress; frames can still arrive while this drains
+                    continue
+            refused += 1
+            if not renumbered or refused >= self.EVENT_LOG_RENUMBER_ATTEMPTS:
+                break  # no answer (backend down), or another writer is always first
+        logger.critical(
+            "Durable event log drain gave up during shutdown — Volundr did not confirm %d frames",
+            len(self._event_log_buffer),
+        )
 
     async def _emit_pipeline_event(
         self,
