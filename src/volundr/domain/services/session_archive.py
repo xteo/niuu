@@ -27,9 +27,10 @@ from volundr.session_archive import (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from uuid import UUID
 
-    from volundr.domain.models import Session
+    from volundr.domain.models import Session, SessionLogEntry
     from volundr.domain.ports import ArchiveStorePort, SessionEventLogRepository, StoragePort
     from volundr.domain.services.chronicle import ChronicleService
     from volundr.domain.services.session import SessionService
@@ -37,6 +38,27 @@ if TYPE_CHECKING:
 
 class SessionArchiveNotAvailableError(RuntimeError):
     """Raised when a session archive cannot be resolved from workspace storage."""
+
+
+#: ``("tool_use", call id)`` names a call's input, ``("tool_result", call id)`` its content.
+ToolRef = tuple[str, str]
+
+
+def _tool_bodies(entry: SessionLogEntry) -> Iterator[tuple[ToolRef, Any]]:
+    """The tool inputs and results one log row holds: a finished turn's, or a raw frame's."""
+    payload = entry.payload if isinstance(entry.payload, dict) else {}
+    if entry.kind == "conversation.turn":
+        holder, key = payload.get("turn"), "parts"
+    else:
+        holder, key = payload.get("message"), "content"
+    blocks = holder.get(key) if isinstance(holder, dict) else None
+    for block in blocks if isinstance(blocks, list) else []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "tool_use" and block.get("id"):
+            yield ("tool_use", str(block["id"])), block.get("input")
+        elif block.get("type") == "tool_result" and block.get("tool_use_id"):
+            yield ("tool_result", str(block["tool_use_id"])), block.get("content")
 
 
 def _payload_has_turns(payload: Any) -> bool:
@@ -65,6 +87,7 @@ class SessionArchiveService:
         tail_initial_frames: int = 2000,
         tail_growth: int = 2,
         event_log_page_size: int = 5000,
+        tool_rows_sessions: int = 16,
     ) -> None:
         self._session_service = session_service
         self._storage = storage
@@ -83,6 +106,10 @@ class SessionArchiveService:
         self._tail_initial_frames = tail_initial_frames
         self._tail_growth = tail_growth
         self._event_log_page_size = event_log_page_size
+        # session id -> {tool body: seq of the row that holds it}, from the session's last
+        # full rebuild; as many sessions as DurableTranscripts keeps (LEX-3940).
+        self._tool_rows: OrderedDict[UUID, dict[ToolRef, int]] = OrderedDict()
+        self._tool_rows_sessions = tool_rows_sessions
 
     async def resolve_workspace_dir(self, session_id: UUID) -> Path:
         """Resolve the first accessible workspace path for a session."""
@@ -487,6 +514,7 @@ class SessionArchiveService:
                 break
 
         result = rebuild_turns(all_entries)
+        self._remember_tool_rows(session_id, all_entries)
         if not result.turns:
             return None  # preserve the existing None -> fall-through contract
         return {
@@ -494,6 +522,40 @@ class SessionArchiveService:
             "projection_revision": projection_revision(result.turns),
             "is_active": False,
             "last_activity": "",
+        }
+
+    def _remember_tool_rows(self, session_id: UUID, entries: list) -> None:
+        rows: dict[ToolRef, int] = {}
+        finished: set[ToolRef] = set()
+        for entry in entries:
+            is_turn = entry.kind == "conversation.turn"
+            for ref, _ in _tool_bodies(entry):
+                # A finished turn is served verbatim, so its row goes before a raw frame's.
+                if is_turn or ref not in finished:
+                    rows[ref] = int(entry.seq)
+                if is_turn:
+                    finished.add(ref)
+        self._tool_rows[session_id] = rows
+        self._tool_rows.move_to_end(session_id)
+        while len(self._tool_rows) > self._tool_rows_sessions:
+            self._tool_rows.popitem(last=False)
+
+    async def get_tool_bodies(self, session_id: UUID, refs: list[ToolRef]) -> dict[ToolRef, Any]:
+        """These tool inputs and results, read from the log rows the last full rebuild met.
+
+        A body that rebuild did not meet (or a transcript that is not from the event log) is
+        left out. The caller checks what it gets: a rebuild may have changed a body.
+        """
+        known = self._tool_rows.get(session_id, {})
+        seqs = {known[ref] for ref in refs if ref in known}
+        if not seqs or self._event_log_repository is None:
+            return {}
+        wanted = set(refs)
+        return {
+            ref: body
+            for entry in await self._event_log_repository.read_seqs(session_id, sorted(seqs))
+            for ref, body in _tool_bodies(entry)
+            if ref in wanted and known.get(ref) == int(entry.seq)
         }
 
     async def _load_event_log_tail(

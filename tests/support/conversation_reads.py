@@ -310,6 +310,7 @@ async def open_reads(
     broker: Broker | None,
     *,
     durable: list[dict] | None = None,
+    entries: list[SessionLogEntry] | None = None,
     router_options: dict | None = None,
     on_broker_request: Callable[[httpx.Request], httpx.Request | httpx.Response] | None = None,
 ) -> AsyncIterator[Reads]:
@@ -330,7 +331,9 @@ async def open_reads(
         sessions,
         _NoWorkspaceStorage(),
         _archive_store(),
-        event_log_repository=InMemoryEventLog(log_entries(durable or [])),
+        event_log_repository=InMemoryEventLog(
+            log_entries(durable or []) if entries is None else entries
+        ),
     )
     app = FastAPI()
     app.include_router(

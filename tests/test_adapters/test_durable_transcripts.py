@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from uuid import UUID, uuid4
+
+import pytest
 
 from volundr.adapters.inbound.durable_transcripts import DurableTranscripts
 
@@ -132,3 +135,74 @@ async def test_least_recently_used_sessions_are_dropped():
     await cache.shallow(source, b)
 
     assert source.rebuilds == rebuilds + 1
+
+
+# --- one message in full from the kept shallow transcript (LEX-3940) ---
+
+
+class LogSource(FakeSource):
+    """A source whose tool bodies can be read from the log, or not."""
+
+    def __init__(self, seq: int = 7) -> None:
+        super().__init__(seq)
+        self.asked: list = []
+        self.bodies: dict = {("tool_result", "toolu_1"): "x" * 50_000}
+
+    async def get_tool_bodies(self, session_id: UUID, refs: list) -> dict:
+        self.asked.append(refs)
+        return {ref: self.bodies[ref] for ref in refs if ref in self.bodies}
+
+
+async def test_one_message_comes_in_full_without_a_rebuild():
+    source, cache, sid = LogSource(), DurableTranscripts(), uuid4()
+    await cache.shallow(source, sid)
+
+    heavy = await cache.item(source, sid, "t2", shallow=False)
+    light = await cache.item(source, sid, "t1", shallow=False)
+
+    assert json.dumps(heavy.turn) == json.dumps(_transcript()["turns"][1])
+    assert light.turn == _transcript()["turns"][0]
+    assert source.rebuilds == 1
+    assert source.asked == [[("tool_result", "toolu_1")]], "only the elided body is read"
+    assert [row["id"] for row in heavy.listing] == ["t1", "t2"]
+
+
+async def test_a_cold_message_read_rebuilds_once_and_warms_the_listing():
+    source, cache, sid = LogSource(), DurableTranscripts(), uuid4()
+
+    item = await cache.item(source, sid, "t2", shallow=False)
+    await cache.shallow(source, sid)
+    await cache.item(source, sid, "t2", shallow=True)
+
+    assert item.turn == _transcript()["turns"][1]
+    assert (source.rebuilds, source.asked) == (1, [])
+
+
+@pytest.mark.parametrize("found", [None, "x" * 49_999 + "y", ["x" * 50_000]])
+async def test_a_body_that_is_not_proven_the_same_is_rebuilt(found):
+    """Same size and same first characters are not enough."""
+    source, cache, sid = LogSource(), DurableTranscripts(), uuid4()
+    source.bodies = {} if found is None else {("tool_result", "toolu_1"): found}
+    await cache.shallow(source, sid)
+
+    item = await cache.item(source, sid, "t2", shallow=False)
+
+    assert item.turn == _transcript()["turns"][1]
+    assert source.rebuilds == 2
+
+
+async def test_a_message_after_the_log_grew_is_read_from_the_new_log():
+    source, cache, sid = LogSource(), DurableTranscripts(), uuid4()
+    await cache.shallow(source, sid)
+    source.seq = 8
+
+    await cache.item(source, sid, "t2", shallow=False)
+
+    assert source.rebuilds == 2 and source.asked == []
+
+
+async def test_an_unknown_message_is_none_and_costs_no_rebuild():
+    source, cache, sid = LogSource(), DurableTranscripts(), uuid4()
+    await cache.shallow(source, sid)
+    assert (await cache.item(source, sid, "nowhere", shallow=False)).turn is None
+    assert source.rebuilds == 1

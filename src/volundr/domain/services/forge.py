@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from niuu.domain.session_description import DESCRIPTION_FIELDS, SessionDescriptionPatch
 from niuu.forge_mcp.credentials import normalize_grants
@@ -599,6 +599,14 @@ class ForgeService:
         if tail_turns > 0:
             return await self._archive_service.get_transcript(session_id, tail_turns=tail_turns)
         return await self._archive_service.get_transcript(session_id)
+
+    async def get_tool_bodies(
+        self, session_id: UUID, refs: list[tuple[str, str]]
+    ) -> dict[tuple[str, str], Any]:
+        """Tool inputs and results of a rebuilt transcript, read from their log rows."""
+        if self._archive_service is None:
+            raise RuntimeError("Session archive service not available")
+        return await self._archive_service.get_tool_bodies(session_id, refs)
 
     async def get_attachments(self, session_id: UUID) -> dict:
         """The session's document/image index (LEX-1259), from the durable rebuild."""

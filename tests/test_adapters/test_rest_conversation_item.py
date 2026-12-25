@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from unittest.mock import patch
 
 import httpx
@@ -11,17 +12,22 @@ import tests.support.conversation_reads as support
 from skuld import broker_api
 from tests.support.conversation_reads import (
     HEAVY,
+    SESSION_ID,
+    START,
     agent,
     answer,
     answers,
     call,
     every_kind_of_row,
+    log_entries,
     make_broker,
+    many_rows,
     open_reads,
     text,
     user,
     write_open_turn,
 )
+from volundr.domain.models import SessionLogEntry
 
 NEW_BROKER_PARAMS = ("position", "context_after", "legacy_window")
 
@@ -150,6 +156,54 @@ async def test_a_message_the_broker_lost_comes_from_the_log(tmp_path):
         unknown = await reads.get("/turns/nowhere", context_after=2)
     assert body["turn"]["id"] != "a-legacy" and body["index"] is None
     assert unknown.status_code == 404
+
+
+@pytest.mark.parametrize("raw_frames", [False, True])
+async def test_a_stopped_session_reads_its_log_once_for_every_message(tmp_path, raw_frames):
+    """The first read rebuilds; each later one takes the listing kept from it, and only the
+    heavy tool bodies of its own message from the log."""
+    entries = _raw_log(30) if raw_frames else log_entries(many_rows(60))
+    async with open_reads(None, entries=entries) as reads:
+        full = (await reads.get(detail="full")).json()["turns"]
+        rebuild = reads.archive._load_event_log_transcript
+        rebuilds = []
+
+        async def counted(*args, **kwargs):
+            rebuilds.append(args)
+            return await rebuild(*args, **kwargs)
+
+        with patch.object(reads.archive, "_load_event_log_transcript", counted):
+            for index, turn in enumerate(full):
+                body = (await reads.get(f"/turns/{turn['id']}", context_after=2)).json()
+                assert body["turn"] == turn
+                assert (body["index"], body["total_turns"]) == (index, len(full))
+                following = [row["id"] for row in full[index + 1 : index + 3]]
+                assert [row["id"] for row in body["context_turns"]] == following
+    assert len(rebuilds) == 1
+    assert any(len(str(turn)) > 1500 for turn in full)
+
+
+def _raw_log(calls: int) -> list[SessionLogEntry]:
+    """A session that never finished a turn: its messages exist only as raw frames."""
+    frames: list[tuple[str, dict]] = [("user", {"uuid": "u", "message": {"content": "go"}})]
+    for n in range(calls):
+        frames += [
+            ("assistant", {"message": {"content": [call(f"c{n}", command="cat " + "f" * 1500)]}}),
+            ("user", {"message": {"content": [answer(f"c{n}", f"{n} {HEAVY}")]}}),
+        ]
+        if n % 10 == 9:
+            frames.append(("result", {"result": "", "usage": {}}))
+    return [
+        SessionLogEntry(
+            session_id=SESSION_ID,
+            seq=seq,
+            kind=kind,
+            payload={"type": kind, **payload},
+            ts=START + timedelta(seconds=seq),
+            role=None,
+        )
+        for seq, (kind, payload) in enumerate(frames, 1)
+    ]
 
 
 async def test_the_read_time_is_in_the_header(tmp_path):

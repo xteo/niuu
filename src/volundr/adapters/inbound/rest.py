@@ -6225,6 +6225,7 @@ def create_router(
             )
             return out
 
+        broker_answered = False
         t_sess = time.perf_counter()
         session = await forge.get_session(session_id)
         timings["session_lookup_ms"] = round((time.perf_counter() - t_sess) * 1000.0, 1)
@@ -6429,6 +6430,12 @@ def create_router(
             httpx.RequestError,
             _BrokerNotServingError,
         ) as e:
+            # An answer from the broker itself (it does not know the message, say) leaves its
+            # listing the one that is served; without a broker the durable one is.
+            broker_answered = (
+                isinstance(e, httpx.HTTPStatusError)
+                and BROKER_UNAVAILABLE_HEADER not in e.response.headers
+            )
             logger.info(
                 "Falling back to workspace transcript for session %s: %s",
                 _sanitize_log(session_id),
@@ -6439,9 +6446,20 @@ def create_router(
             # tail=N reads only the end of the log (bounded windows), so it is not cached.
             if tail:
                 return _maybe_elide(await forge.get_transcript(session_id, tail_turns=tail))
+            if turn_id is not None:
+                # The kept shallow listing, and only this message in full (LEX-3940).
+                found = await durable_transcripts.item(forge, session_id, turn_id, shallow=shallow)
+                if found.turn is None:
+                    raise HTTPException(404, "History item no longer exists in this projection")
+                if item is not None and not broker_answered:
+                    item.locate(found.listing, found.turn.get("id"))
+                return {
+                    "turn": json_text_safe(elide_turn(found.turn) if shallow else found.turn),
+                    "projection_revision": found.revision,
+                }
             # Shallow reads (every client poll) come from the per-seq cache; a stopped session
             # rebuilds once, not on every poll. Full reads are single-flight per session.
-            if shallow and turn_id is None:
+            if shallow:
                 return _maybe_elide(await durable_transcripts.shallow(forge, session_id))
             return _maybe_elide(await durable_transcripts.full(forge, session_id))
         except RuntimeError as e:
