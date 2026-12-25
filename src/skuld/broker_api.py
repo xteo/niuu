@@ -31,7 +31,12 @@ from pydantic import BaseModel, Field
 from niuu.adapters.identity_headers import parse_roles_header
 from niuu.build_identity import build_identity
 from niuu.domain.broker_contract import BROKER_CONTRACT
-from niuu.domain.conversation_listing import LISTING_KEY, listing_facts, turn_position
+from niuu.domain.conversation_listing import (
+    LISTING_KEY,
+    listing_facts,
+    turn_position,
+    window_bounds,
+)
 from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.history_paging import InvalidHistoryCursorError
 from niuu.domain.json_text import json_text_safe
@@ -48,7 +53,13 @@ from niuu.room_access import ROOM_ROLE_HEADER, ROOM_ROLE_RANK, required_role_for
 from skuld.control_errors import NativeControlDismissError, NativeControlsUnsupportedError
 from skuld.conversation_models import ConversationTurn, turn_record
 from skuld.conversation_read import conversation_rows, wait_history_quiet
-from skuld.conversation_shallow import SHALLOW_DETAIL, elide_turn, elide_turns, is_elided_input
+from skuld.conversation_shallow import (
+    SHALLOW_DETAIL,
+    elide_turn,
+    elide_turns,
+    is_elided_input,
+    shallow_revision,
+)
 from skuld.conversation_snapshot import ConversationSnapshotTooLargeError, prepare_history_page
 from skuld.event_log import FORGE_SESSIONS_PATH
 from skuld.file_routes import register_file_routes
@@ -569,6 +580,8 @@ async def get_conversation_history(
     part_paging: bool = False,
     position: bool = False,
     context_after: int = 0,
+    before: int = 0,
+    legacy_window: bool = False,
 ) -> dict:
     """Return the conversation history with activity state.
 
@@ -583,7 +596,14 @@ async def get_conversation_history(
     ``position=1`` with ``turn_id`` adds the place of that turn in the complete listing and
     the ``context_after`` shallow rows after it (``LISTING_KEY``, for Forge), from the same
     build as the turn itself.
+
+    ``legacy_window=1`` applies ``limit`` and ``before`` to a read without
+    ``history_protocol=2``: only that window is elided, checked and sent, with the facts
+    about the complete listing beside it. Without it ``limit`` has no effect on such a read,
+    as before, so a Forge that slices the complete listing itself still gets it.
     """
+    if legacy_window and (history_protocol == 2 or turn_id is not None or limit < 1 or before < 0):
+        raise HTTPException(400, "legacy_window requires limit, without turn_id or protocol 2")
     if position and turn_id is None:
         raise HTTPException(400, "position requires turn_id")
     if context_after and not position:
@@ -638,6 +658,16 @@ async def get_conversation_history(
                 "following": elide_turns(json_text_safe(following)),
             }
         turns = [target]
+    listed = len(turns)
+    if legacy_window:
+        start, end = window_bounds(listed, limit=limit, before=before)
+        listing = {
+            **listing_facts(turns),
+            "window_offset": start,
+            # What Forge computes over the complete listing in the requested detail.
+            "projection_revision": shallow_revision(turns) if shallow else revision,
+        }
+        turns = turns[start:end]
     last_activity = json_text_safe(last_activity)
     build_ms = (time.perf_counter() - t_build) * 1000.0
 
@@ -650,14 +680,14 @@ async def get_conversation_history(
     prep = {
         "layer": "skuld",
         "shallow": shallow,
-        "turns": len(turns),
+        "turns": listed,
         "build_ms": round(build_ms, 1),
         "elide_ms": round(elide_ms, 1),
     }
     logger.info(
         "[perf] conversation prep shallow=%s turns=%d build=%.1fms elide=%.1fms",
         shallow,
-        len(turns),
+        listed,
         build_ms,
         elide_ms,
     )

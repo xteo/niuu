@@ -23,7 +23,7 @@ from tests.support.conversation_reads import (
     write_open_turn,
 )
 
-NEW_BROKER_PARAMS = ("position", "context_after")
+NEW_BROKER_PARAMS = ("position", "context_after", "legacy_window")
 
 
 def _forget_new_params(request: httpx.Request) -> httpx.Request:

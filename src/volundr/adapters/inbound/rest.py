@@ -43,6 +43,7 @@ from niuu.domain.conversation_listing import (
     listing_facts,
     settled_tail_id,
     turn_position,
+    window_bounds,
 )
 from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.history_paging import InvalidHistoryCursorError
@@ -6114,13 +6115,19 @@ def create_router(
                     ) from exc
                 except ValueError as exc:
                     raise HTTPException(400, "Malformed history cursor") from exc
+            # The broker cut the window itself (LEX-3940): these are its rows and its facts
+            # about the complete listing, computed as below.
+            cut = payload.get(LISTING_KEY)
+            payload = {key: value for key, value in payload.items() if key != LISTING_KEY}
             # Compute over the complete prefix BEFORE pagination/shallow elision.
-            payload = {
-                **payload,
-                "projection_revision": projection_revision(all_turns),
-            }
-            total = len(all_turns)
-            if after >= 0:
+            payload["projection_revision"] = (
+                cut["projection_revision"] if cut else projection_revision(all_turns)
+            )
+            total = cut["total_turns"] if cut else len(all_turns)
+            if cut:
+                turns = all_turns
+                window_offset = cut["window_offset"]
+            elif after >= 0:
                 # P2 incremental window: everything past the client's cached prefix. An `after`
                 # at/beyond the end returns an empty list with the true total — the no-op poll.
                 start = min(after + 1, total)
@@ -6146,8 +6153,7 @@ def create_router(
                         turns = []
                         window_offset = -1
             elif limit > 0:
-                end = max(0, total - before)
-                start = max(0, end - limit)
+                start, end = window_bounds(total, limit=limit, before=before)
                 turns = all_turns[start:end]
                 window_offset = start  # older turns available before this window
             else:
@@ -6274,6 +6280,10 @@ def create_router(
                         params["cursor"] = cursor
                 if turn_id is not None:
                     params["turn_id"] = turn_id
+                elif limit > 0 and after < 0 and history_protocol != 2:
+                    # Only the window crosses to Forge. An older broker ignores these and
+                    # answers with the complete listing, which `_maybe_elide` slices.
+                    params.update(legacy_window=1, limit=limit, before=before)
                 if item is not None:
                     # An older broker ignores these: its answer has no listing facts, and
                     # the message's place comes from a listing read.
@@ -6342,7 +6352,11 @@ def create_router(
                             or turn_id is not None
                         ):
                             live_turns = live.get("turns") if isinstance(live, dict) else None
-                            live_count = len(live_turns) if isinstance(live_turns, list) else 0
+                            live_count = (
+                                _live_listing(live)["total_turns"]
+                                if isinstance(live_turns, list)
+                                else 0
+                            )
                             if live.get("history_protocol") == 2:
                                 live_count = live["total_turns"]
                             live_tail = (

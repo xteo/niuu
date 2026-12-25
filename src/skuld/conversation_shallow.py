@@ -24,6 +24,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from niuu.domain.conversation_timeline import timeline
+from niuu.domain.text_projection import projection_revision
 from niuu.domain.transcript_reducer import TOOL_ENDED_AT
 from skuld.tool_images import image_metadata
 
@@ -106,6 +108,20 @@ def _content_image_info(content: Any) -> tuple[bool, str | None, int | None, int
         first.get("mime_type"),
         _coerce_int(first.get("img_w")),
         _coerce_int(first.get("img_h")),
+    )
+
+
+def shallow_revision(turns: list[dict]) -> str:
+    """``projection_revision(elide_turns(turns))`` without eliding every row.
+
+    An elided tool_result is rebuilt without its observation stamp, so it no longer counts
+    as a timed part.
+    """
+    return projection_revision(
+        turns,
+        timed_part=lambda part: (
+            timeline(part) is not None and elide_tool_result_block(part) is part
+        ),
     )
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
+from collections.abc import Callable
 from typing import Any
 
 from niuu.domain.conversation_timeline import timeline
@@ -34,8 +35,16 @@ def projection_digest(turn: dict) -> str:
     ).hexdigest()
 
 
-def projection_revision(turns: list[dict]) -> str:
-    """Stable across ordinary appends; change when an existing prefix is repaired."""
+def _is_timed(part: object) -> bool:
+    return timeline(part) is not None
+
+
+def projection_revision(turns: list[dict], *, timed_part: Callable[[Any], bool] = _is_timed) -> str:
+    """Stable across ordinary appends; change when an existing prefix is repaired.
+
+    ``timed_part`` says whether a part counts as timed, for a caller that states the
+    revision of these rows in another form without building that form.
+    """
     repairs = []
     for turn in turns:
         if not isinstance(turn, dict):
@@ -50,7 +59,7 @@ def projection_revision(turns: list[dict]) -> str:
         ).hexdigest()[:24]
     timed = any(
         (timeline(turn.get("metadata")) is not None and not is_presented_fragment(turn))
-        or any(timeline(part) is not None for part in turn.get("parts", []))
+        or any(timed_part(part) for part in turn.get("parts", []))
         for turn in turns
         if isinstance(turn, dict)
     )

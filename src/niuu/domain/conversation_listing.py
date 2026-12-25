@@ -13,7 +13,7 @@ from __future__ import annotations
 from typing import Any
 
 LISTING_KEY = "_listing"
-"""Broker answer field with :func:`listing_facts` (and the message's ``index``)."""
+"""Broker answer field with :func:`listing_facts` (and the message's or window's place)."""
 
 
 def _in_progress(turn: dict) -> bool:
@@ -46,6 +46,12 @@ def listing_facts(turns: list) -> dict[str, Any]:
         "last_in_progress": isinstance(last, dict) and _in_progress(last),
         "settled_tail_id": settled_tail_id(turns),
     }
+
+
+def window_bounds(total: int, *, limit: int, before: int) -> tuple[int, int]:
+    """``[start, end)`` of the last ``limit`` rows after skipping ``before`` from the end."""
+    end = max(0, total - before)
+    return max(0, end - limit), end
 
 
 def turn_position(turns: list, turn_id: object) -> int | None:
