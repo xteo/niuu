@@ -76,6 +76,23 @@ def test_full_item_route_is_owner_scoped_and_proxies_exact_item():
     response = client.get("/api/v1/forge/sessions/s2/conversation/turns/row-1", headers=_headers())
     assert response.status_code == 200 and response.json() == payload
     assert route.called
+    assert float(response.headers["x-forge-read-ms"]) >= 0
+
+
+@respx.mock
+def test_full_item_route_passes_the_context_request_to_the_owner():
+    client = owner()
+    payload = {"turn": {"id": "row-1"}, "index": 0, "total_turns": 1, "context_turns": []}
+    route = respx.get("http://beta/api/v1/forge/sessions/s2/conversation/turns/row-1").mock(
+        return_value=Response(200, json=payload)
+    )
+    response = client.get(
+        "/api/v1/forge/sessions/s2/conversation/turns/row-1",
+        headers=_headers(),
+        params={"context_after": 4},
+    )
+    assert response.json() == payload
+    assert dict(route.calls.last.request.url.params) == {"context_after": "4"}
 
 
 @respx.mock

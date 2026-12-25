@@ -10,6 +10,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path as FilePath
 from typing import Any, Literal
@@ -37,6 +38,12 @@ from niuu.domain.bookmark_cursor import (
     encode_reader,
 )
 from niuu.domain.broker_contract import BROKER_CONTRACT, contract_state
+from niuu.domain.conversation_listing import (
+    LISTING_KEY,
+    listing_facts,
+    settled_tail_id,
+    turn_position,
+)
 from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.history_paging import InvalidHistoryCursorError
 from niuu.domain.json_text import json_text_safe
@@ -90,6 +97,7 @@ from skuld.conversation_snapshot import (
     ConversationSnapshotTooLargeError,
     prepare_history_page,
     prepare_recent_snapshot,
+    snapshot_byte_size,
 )
 from skuld.delivery_errors import NATIVE_CONTROL_PENDING_CODE
 from skuld.tool_result_preview import (
@@ -554,19 +562,7 @@ def _last_settled_turn_id(turns: object) -> str | None:
     (e.g. `present_file` deliveries folded vs standalone) still ends on the same settled turn.
     Interrupted-flush rows count as real tail (a crashed turn the live body lost IS a desync).
     """
-    if not isinstance(turns, list):
-        return None
-    for t in reversed(turns):
-        if not isinstance(t, dict):
-            continue
-        if t.get("in_progress") is True:
-            continue
-        metadata = t.get("metadata")
-        if isinstance(metadata, dict) and metadata.get("status") == "in_progress":
-            continue
-        tid = str(t.get("id") or "").strip()
-        return tid or None
-    return None
+    return settled_tail_id(turns)
 
 
 # Sessions with an in-flight background durable-count warm (dedup so a burst of cold polls spawns
@@ -611,15 +607,43 @@ def _live_transcript_is_renderable(payload: object) -> bool:
     """
     if not isinstance(payload, dict) or not isinstance(payload.get("turns"), list):
         return False
-    turns = payload["turns"]
     if payload.get("is_active") or (payload.get("last_activity") or ""):
         return True  # streaming / thinking — keep verbatim
-    if not turns:
+    facts = _live_listing(payload)
+    if not facts["total_turns"]:
         return False
-    has_assistant = any(isinstance(t, dict) and t.get("role") == "assistant" for t in turns)
-    if not has_assistant and len(turns) <= 1:
+    if not facts["has_assistant"] and facts["total_turns"] <= 1:
         return False  # seed-only, not active -> rebuild from the durable log
     return True
+
+
+def _live_listing(payload: dict) -> dict[str, Any]:
+    """Facts about the broker's COMPLETE listing: its own when it sent only part of it."""
+    return payload.get(LISTING_KEY) or listing_facts(payload["turns"])
+
+
+@dataclass
+class _ItemRead:
+    """One message read together with its place in the listing (LEX-3940).
+
+    ``context_after`` rows after the message are wanted (``None``: not asked for). The read
+    fills ``index``, ``total_turns`` and ``following`` and sets ``located`` when ONE build
+    gave both the message and the listing a listing read would have served.
+    """
+
+    context_after: int | None = None
+    located: bool = False
+    index: int | None = None
+    total_turns: int = 0
+    following: list = field(default_factory=list)
+
+    def locate(self, turns: list, resolved_id: object) -> None:
+        """Take the place from a complete listing."""
+        self.index = turn_position(turns, resolved_id)
+        self.total_turns = len(turns)
+        if self.index is not None and self.context_after:
+            self.following = turns[self.index + 1 : self.index + 1 + self.context_after]
+        self.located = True
 
 
 def _live_body_has_in_progress_turn(payload: object) -> bool:
@@ -636,16 +660,9 @@ def _live_body_has_in_progress_turn(payload: object) -> bool:
     """
     if not isinstance(payload, dict):
         return False
-    turns = payload.get("turns")
-    if not isinstance(turns, list) or not turns:
+    if not isinstance(payload.get("turns"), list):
         return False
-    last = turns[-1]
-    if not isinstance(last, dict):
-        return False
-    if last.get("in_progress") is True:
-        return True
-    metadata = last.get("metadata")
-    return isinstance(metadata, dict) and metadata.get("status") == "in_progress"
+    return _live_listing(payload)["last_in_progress"]
 
 
 _session_proxy_url = session_proxy_url
@@ -5869,6 +5886,136 @@ def create_router(
         and the durable-log rebuild fallback (elided here), so the shape is
         identical regardless of which path served the transcript.
         """
+        return await _read_conversation(
+            request,
+            response,
+            session_id,
+            detail=detail,
+            limit=limit,
+            before=before,
+            after=after,
+            max_bytes=max_bytes,
+            after_id=after_id,
+            history_protocol=history_protocol,
+            cursor=cursor,
+            turn_id=turn_id,
+            part_paging=part_paging,
+            tail=tail,
+            since_turn=since_turn,
+        )
+
+    async def _durable_ahead_seq(
+        session_id: UUID, live_count: int, live_tail: str | None, timings: dict[str, float]
+    ) -> int | None:
+        """The log seq at which the durable transcript is known to be fuller than the broker's.
+
+        ``None``: the broker's listing is the one to serve.
+
+        CHEAP GATE + OPTIMISTIC OPEN: detecting a desync (broker serving fewer turns than the
+        durable log) needs the durable turn count, but rebuilding the whole transcript for it
+        is ~4s on a big session. Cache the count keyed on MAX(seq): a warm hit answers
+        instantly; a COLD miss serves the live body NOW and warms the count in the
+        BACKGROUND, so the open never blocks on the rebuild. A real desync (rare; only after
+        a broker resume) self-heals on the next reconcile poll once warm.
+
+        TAIL-ID GATE (2026-07-12, the flip-flop fix): a higher durable count alone is NOT a
+        desync. The rebuild can legitimately SEGMENT the same content into more turns than
+        the live body (verified: `present_file` deliveries were durable-only standalone
+        turns, 31 vs 25 on the same session) — preferring durable then FLIPS the served
+        index space on every idle↔active transition, which a windowed client renders as a
+        full reshuffle and an incremental (`after=`) client renders as PHANTOM re-appended
+        turns. A broker that is genuinely BEHIND (resumed from a stale snapshot, crashed
+        tail) ends on a DIFFERENT last settled turn — so only a tail-id mismatch, not a
+        count surplus, selects the durable body.
+        """
+        sid_str = str(session_id)
+        seq = await forge.durable_latest_seq(session_id)
+        cached = _DURABLE_COUNT_CACHE.get(sid_str)
+        if cached is None or seq <= 0 or cached[0] != seq:
+            # COLD: serve live immediately; warm the count off the request path.
+            timings["fault_c_optimistic"] = 1.0
+            if seq > 0 and sid_str not in _DURABLE_WARMING:
+                _DURABLE_WARMING.add(sid_str)
+                asyncio.create_task(
+                    _warm_durable_count(forge, durable_transcripts, session_id, seq, sid_str)
+                )
+            return None
+        _, durable_count, durable_tail = cached
+        if durable_count > live_count and durable_tail != live_tail:
+            return seq
+        # Warm + live complete (durable not ahead, or same settled tail =
+        # segmentation-only difference) — no rebuild, serve live.
+        timings["fault_c_cached"] = 1.0
+        return None
+
+    async def _locate_live(
+        session_id: UUID, live: dict, item: _ItemRead, timings: dict[str, float]
+    ) -> None:
+        """Take the message's place from the broker's one build.
+
+        Only when a listing read would serve that same listing. Otherwise (an older broker,
+        a seed-only listing, a durable log that is ahead) the item stays unlocated.
+        """
+        listing = live.get(LISTING_KEY)
+        if listing is None or not _live_transcript_is_renderable(live):
+            return
+        streaming = live.get("is_active") or live.get("last_activity")
+        if not streaming and not listing["last_in_progress"]:
+            ahead = await _durable_ahead_seq(
+                session_id, listing["total_turns"], listing["settled_tail_id"], timings
+            )
+            if ahead is not None:
+                return
+        item.index = listing["index"]
+        item.total_turns = listing["total_turns"]
+        item.following = listing["following"]
+        item.located = True
+
+    def _context_rows(rows: list) -> list:
+        """The rows after a message that fit the page budget, nearest first.
+
+        The next row always comes whole, as the newest row of a page does, so an empty list
+        means that nothing follows. What is left out is readable by paging: ``index``,
+        ``total_turns`` and the number of rows say where to go on.
+        """
+        rows = elide_turns(json_text_safe(rows))
+        size = 0
+        for count, row in enumerate(rows):
+            size += snapshot_byte_size(row)
+            if count and size > history_max_bytes:
+                logger.info(
+                    "Message context: %d of %d rows fit conversation_recent_max_bytes=%d",
+                    count,
+                    len(rows),
+                    history_max_bytes,
+                )
+                return rows[:count]
+        return rows
+
+    async def _read_conversation(
+        request: Request,
+        response: Response,
+        session_id: UUID,
+        *,
+        detail: str,
+        limit: int = 0,
+        before: int = 0,
+        after: int = -1,
+        max_bytes: int = 0,
+        after_id: str | None = None,
+        history_protocol: int = 0,
+        cursor: str | None = None,
+        turn_id: str | None = None,
+        part_paging: bool = False,
+        tail: int = 0,
+        since_turn: str | None = None,
+        item: _ItemRead | None = None,
+    ) -> dict:
+        """The conversation read behind the listing, voice and single-message routes.
+
+        ``item`` (with ``turn_id``) also asks for the message's place in the listing; it
+        stays unlocated when that needs a listing read of its own.
+        """
         if detail == VOICE_DETAIL:
             if tail or cursor or before or after >= 0 or after_id or turn_id:
                 raise HTTPException(400, "detail=voice cannot be combined with paging parameters")
@@ -5881,22 +6028,8 @@ def create_router(
                     "(conversation_recent_max_turns)",
                 )
             started = time.perf_counter()
-            page = await get_conversation(
-                request,
-                response,
-                session_id,
-                detail=SHALLOW_DETAIL,
-                limit=0,
-                before=0,
-                after=-1,
-                max_bytes=0,
-                after_id=None,
-                history_protocol=0,
-                cursor=None,
-                turn_id=None,
-                part_paging=False,
-                tail=limit,
-                since_turn=None,
+            page = await _read_conversation(
+                request, response, session_id, detail=SHALLOW_DETAIL, tail=limit
             )
             out = voice_page(page, session_id=str(session_id), limit=limit, since_turn=since_turn)
             response.headers[FORGE_READ_MS_HEADER] = _read_ms(started)
@@ -6141,6 +6274,10 @@ def create_router(
                         params["cursor"] = cursor
                 if turn_id is not None:
                     params["turn_id"] = turn_id
+                if item is not None:
+                    # An older broker ignores these: its answer has no listing facts, and
+                    # the message's place comes from a listing read.
+                    params.update(position=1, context_after=item.context_after or 0)
                 async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=3.0)) as client:
                     response = await client.get(
                         proxy_url,
@@ -6208,48 +6345,16 @@ def create_router(
                             live_count = len(live_turns) if isinstance(live_turns, list) else 0
                             if live.get("history_protocol") == 2:
                                 live_count = live["total_turns"]
-                            # CHEAP GATE + OPTIMISTIC OPEN: detecting a desync (broker serving
-                            # fewer turns than the durable log) needs the durable turn count, but
-                            # rebuilding the whole transcript for it is ~4s on a big session. Cache
-                            # the count keyed on MAX(seq): a warm hit answers instantly; a COLD miss
-                            # serves the live body NOW and warms the count in the BACKGROUND, so the
-                            # open never blocks on the rebuild. A real desync (rare; only after a
-                            # broker resume) self-heals on the next reconcile poll once warm.
-                            sid_str = str(session_id)
-                            seq = await forge.durable_latest_seq(session_id)
-                            cached = _DURABLE_COUNT_CACHE.get(sid_str)
-                            warm = cached is not None and seq > 0 and cached[0] == seq
-                            durable_count = cached[1] if warm and cached else None
-                            durable_tail = cached[2] if warm and cached else None
                             live_tail = (
                                 live.get("history_settled_tail_id")
                                 if live.get("history_protocol") == 2
-                                else _last_settled_turn_id(live_turns)
+                                else _live_listing(live)["settled_tail_id"]
                             )
-                            if durable_count is None:
-                                # COLD: serve live immediately; warm the count off the request path.
-                                timings["fault_c_optimistic"] = 1.0
-                                if seq > 0 and sid_str not in _DURABLE_WARMING:
-                                    _DURABLE_WARMING.add(sid_str)
-                                    asyncio.create_task(
-                                        _warm_durable_count(
-                                            forge, durable_transcripts, session_id, seq, sid_str
-                                        )
-                                    )
-                            elif durable_count > live_count and durable_tail != live_tail:
+                            ahead_seq = await _durable_ahead_seq(
+                                session_id, live_count, live_tail, timings
+                            )
+                            if ahead_seq is not None:
                                 # WARM + desync: rebuild to return the fuller durable body (rare).
-                                #
-                                # TAIL-ID GATE (2026-07-12, the flip-flop fix): a higher durable
-                                # count alone is NOT a desync. The rebuild can legitimately SEGMENT
-                                # the same content into more turns than the live body (verified:
-                                # `present_file` deliveries were durable-only standalone turns, 31
-                                # vs 25 on the same session) — preferring durable then FLIPS the
-                                # served index space on every idle↔active transition, which a
-                                # windowed client renders as a full reshuffle and an incremental
-                                # (`after=`) client renders as PHANTOM re-appended turns. A broker
-                                # that is genuinely BEHIND (resumed from a stale snapshot, crashed
-                                # tail) ends on a DIFFERENT last settled turn — so only a tail-id
-                                # mismatch, not a count surplus, selects the durable body.
                                 t_dur = time.perf_counter()
                                 try:
                                     durable = await (
@@ -6269,7 +6374,9 @@ def create_router(
                                     len(durable_turns) if isinstance(durable_turns, list) else 0
                                 )
                                 rebuilt_tail = _last_settled_turn_id(durable_turns)
-                                _durable_count_cache_put(sid_str, seq, rebuilt, rebuilt_tail)
+                                _durable_count_cache_put(
+                                    str(session_id), ahead_seq, rebuilt, rebuilt_tail
+                                )
                                 if (
                                     durable is not None
                                     and rebuilt > live_count
@@ -6287,10 +6394,8 @@ def create_router(
                                         _sanitize_log(rebuilt_tail),
                                     )
                                     return _maybe_elide(durable)
-                            else:
-                                # Warm + live complete (durable not ahead, or same settled
-                                # tail = segmentation-only difference) — no rebuild, serve live.
-                                timings["fault_c_cached"] = 1.0
+                        if item is not None:
+                            await _locate_live(session_id, live, item, timings)
                         # A freshly-restarted broker already elided at the source;
                         # re-eliding here is idempotent (placeholders have no
                         # content) and lets a long-running broker that predates
@@ -6403,58 +6508,54 @@ def create_router(
         dependencies=[Depends(require_scope(FORGE_SESSION_READ_SCOPE))],
     )
     async def get_conversation_item(
-        request: Request, response: Response, session_id: UUID, turn_id: str
+        request: Request,
+        response: Response,
+        session_id: UUID,
+        turn_id: str,
+        context_after: int | None = Query(
+            None,
+            ge=1,
+            le=history_max_turns,
+            description=(
+                "Also return up to N messages after this one as `context_turns`: oldest "
+                "first, without the message itself, tool bodies elided as in "
+                "`detail=shallow`. An empty list means nothing follows. Fewer than N with "
+                "more following (`index + 1 + len(context_turns) < total_turns`) means the "
+                "rest exceeded the page's byte budget. The field is absent when the message "
+                "is outside the current listing (`index` null)."
+            ),
+        ),
     ) -> dict:
         """Explicit full-item expansion, never used for automatic history recovery.
 
         Also reports where the turn sits (``index`` of ``total_turns``) in the complete
         shallow listing, the same absolute index space the windowed read pages through, so
-        a client can open the transcript at it (``after=index-1``). A live broker may answer
-        the item request with only that turn, so the position is never taken from the item
-        response itself. ``index`` is null when the turn is outside the current listing.
+        a client can open the transcript at it (``after=index-1``). ``index`` is null when
+        the turn is outside the current listing.
+
+        The broker states the place, and the rows after the message, beside the message, so
+        the conversation is built once. A listing read follows only when the broker cannot
+        (an older one) or when its listing is not the one that would be served.
         """
-        item = await get_conversation(
-            request=request,
-            response=response,
-            session_id=session_id,
-            detail="full",
-            limit=0,
-            before=0,
-            after=-1,
-            max_bytes=0,
-            after_id=None,
-            history_protocol=0,
-            cursor=None,
-            turn_id=turn_id,
-            part_paging=False,
-            tail=0,
-            since_turn=None,
+        started = time.perf_counter()
+        item = _ItemRead(context_after=context_after)
+        answer = await _read_conversation(
+            request, response, session_id, detail="full", turn_id=turn_id, item=item
         )
-        listing = await get_conversation(
-            request=request,
-            response=response,
-            session_id=session_id,
-            detail="shallow",
-            limit=0,
-            before=0,
-            after=-1,
-            max_bytes=0,
-            after_id=None,
-            history_protocol=0,
-            cursor=None,
-            turn_id=None,
-            part_paging=False,
-            tail=0,
-            since_turn=None,
-        )
-        turns = listing.get("turns") if isinstance(listing, dict) else None
-        turns = turns if isinstance(turns, list) else []
-        resolved_id = item["turn"]["id"]
-        index = next(
-            (i for i, t in enumerate(turns) if isinstance(t, dict) and t.get("id") == resolved_id),
-            None,
-        )
-        return {**item, "index": index, "total_turns": len(turns), "requested_turn_id": turn_id}
+        if not item.located:
+            listing = await _read_conversation(request, response, session_id, detail=SHALLOW_DETAIL)
+            turns = listing.get("turns") if isinstance(listing, dict) else None
+            item.locate(turns if isinstance(turns, list) else [], answer["turn"]["id"])
+        out = {
+            **answer,
+            "index": item.index,
+            "total_turns": item.total_turns,
+            "requested_turn_id": turn_id,
+        }
+        if context_after is not None and item.index is not None:
+            out["context_turns"] = _context_rows(item.following)
+        response.headers[FORGE_READ_MS_HEADER] = _read_ms(started)
+        return out
 
     if bookmark_service is not None:
         _register_bookmark_routes(

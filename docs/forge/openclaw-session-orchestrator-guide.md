@@ -1142,6 +1142,26 @@ Without `part_paging`, a client never receives a `part_window`, so clients that
 predate it (web-next, earlier iOS/Mac builds) keep working: they get the whole turn,
 deep-elided when that is what fits.
 
+### One message and its surroundings (LEX-3940)
+
+```http
+GET /api/v1/forge/sessions/{session_id}/conversation/turns/{turn_id}?context_after=4
+```
+
+returns the complete message as `turn`, its place as `index` in `total_turns`, and as
+`context_turns` the messages after it: oldest first, shallow, without the message itself.
+`context_after` is 1 to `conversation_recent_max_turns` (422 outside that).
+
+- Without `context_after` the body is what it was. A server without it ignores it, so a
+  missing `context_turns` means "ask as before" (`?limit=…&before=…`).
+- An empty `context_turns` means that nothing follows. The next message always comes
+  whole; further ones only while the list fits `conversation_recent_max_bytes`.
+- When the message is not in the listing that is served, `index` is `null` and there is no
+  `context_turns`.
+- Hidden rows are listed with their `visibility`, as in every other conversation read.
+
+`X-Forge-Read-Ms` says how long the read took on the server.
+
 ### Image tool-result previews
 
 ```http

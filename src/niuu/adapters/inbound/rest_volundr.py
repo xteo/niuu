@@ -5031,10 +5031,12 @@ def create_volundr_router(
     @router.get("/sessions/{session_id}/conversation/turns/{turn_id}")
     async def get_conversation_item(
         request: Request,
+        response_out: Response,
         session_id: str = Path(description="Volundr session identifier"),
         turn_id: str = Path(description="Stable conversation row identity"),
         principal: Principal = Depends(extract_principal),
     ) -> dict[str, Any]:
+        started = time.perf_counter()
         instance, _ = await _find_session_owner(
             service,
             principal,
@@ -5047,10 +5049,12 @@ def create_volundr_router(
             request,
             method="GET",
             path=f"/sessions/{session_id}/conversation/turns/{quote(turn_id, safe='')}",
+            params=_query_params(request),
             embedded_app=embedded_forge_app,
         )
         _ensure_history_success(response)
         payload = response.json()
+        response_out.headers[FORGE_READ_MS_HEADER] = _read_ms(started)
         return payload if isinstance(payload, dict) else {}
 
     @router.get("/sessions/{session_id}/tool-result/{tool_use_id}")

@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 from niuu.adapters.identity_headers import parse_roles_header
 from niuu.build_identity import build_identity
 from niuu.domain.broker_contract import BROKER_CONTRACT
+from niuu.domain.conversation_listing import LISTING_KEY, listing_facts, turn_position
 from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.history_paging import InvalidHistoryCursorError
 from niuu.domain.json_text import json_text_safe
@@ -47,7 +48,7 @@ from niuu.room_access import ROOM_ROLE_HEADER, ROOM_ROLE_RANK, required_role_for
 from skuld.control_errors import NativeControlDismissError, NativeControlsUnsupportedError
 from skuld.conversation_models import ConversationTurn, turn_record
 from skuld.conversation_read import conversation_rows, wait_history_quiet
-from skuld.conversation_shallow import SHALLOW_DETAIL, elide_turn, is_elided_input
+from skuld.conversation_shallow import SHALLOW_DETAIL, elide_turn, elide_turns, is_elided_input
 from skuld.conversation_snapshot import ConversationSnapshotTooLargeError, prepare_history_page
 from skuld.event_log import FORGE_SESSIONS_PATH
 from skuld.file_routes import register_file_routes
@@ -566,6 +567,8 @@ async def get_conversation_history(
     cursor: str | None = None,
     turn_id: str | None = None,
     part_paging: bool = False,
+    position: bool = False,
+    context_after: int = 0,
 ) -> dict:
     """Return the conversation history with activity state.
 
@@ -576,7 +579,17 @@ async def get_conversation_history(
     ``detail=shallow`` elides heavy ``tool_result`` content to lazy-load
     placeholders (see ``conversation_shallow``); the client fetches an
     individual result on demand via ``/api/conversation/tool-result/{id}``.
+
+    ``position=1`` with ``turn_id`` adds the place of that turn in the complete listing and
+    the ``context_after`` shallow rows after it (``LISTING_KEY``, for Forge), from the same
+    build as the turn itself.
     """
+    if position and turn_id is None:
+        raise HTTPException(400, "position requires turn_id")
+    if context_after and not position:
+        raise HTTPException(400, "context_after requires position")
+    if context_after < 0:
+        raise HTTPException(400, "context_after must not be negative")
     if history_protocol == 2:
         try:
             await wait_history_quiet(broker)
@@ -600,6 +613,7 @@ async def get_conversation_history(
             last_activity = "Thinking..."
 
     t_build = time.perf_counter()
+    listing: dict | None = None
     turns = conversation_rows(broker, omit_empty_participants=True)
     revision = projection_revision(turns)
     settled = [
@@ -615,6 +629,14 @@ async def get_conversation_history(
         target = resolve_timeline_turn(turns, turn_id)
         if target is None:
             raise HTTPException(404, "History item no longer exists in this projection")
+        if position:
+            index = turn_position(turns, target.get("id"))
+            following = turns[index + 1 : index + 1 + context_after]
+            listing = {
+                **listing_facts(turns),
+                "index": index,
+                "following": elide_turns(json_text_safe(following)),
+            }
         turns = [target]
     last_activity = json_text_safe(last_activity)
     build_ms = (time.perf_counter() - t_build) * 1000.0
@@ -660,6 +682,8 @@ async def get_conversation_history(
             else None
         ),
     }
+    if listing is not None:
+        result[LISTING_KEY] = listing
     if history_protocol != 2:
         if cursor:
             raise HTTPException(400, "cursor requires history_protocol=2")
