@@ -226,7 +226,7 @@ def every_kind_of_row() -> list[dict]:
 
 
 def unreadable_result() -> dict:
-    """A heavy tool result that is not valid Unicode: no shallow read can measure it."""
+    """A heavy tool result with half a surrogate pair, which has no UTF-8 form."""
     return agent("a-unreadable", "look", [call("t-u"), answer("t-u", "\ud800" + HEAVY)])
 
 
@@ -383,6 +383,34 @@ async def open_reads(
                 await asyncio.sleep(0.01)
 
 
+async def warmed() -> None:
+    """Until the durable rows that a read started to count are counted."""
+    for _ in range(200):
+        if not rest._DURABLE_WARMING:
+            return
+        await asyncio.sleep(0.01)
+
+
+class FailingBroker:
+    """A broker that fails the first call of every client read, or all of them."""
+
+    def __init__(self, failure: Exception | httpx.Response, *, once: bool) -> None:
+        self._failure = failure
+        self._once = once
+        self._failed = False
+
+    def next_read(self) -> None:
+        self._failed = False
+
+    def __call__(self, request: httpx.Request) -> httpx.Request | httpx.Response:
+        if self._once and self._failed:
+            return request
+        self._failed = True
+        if isinstance(self._failure, httpx.Response):
+            return self._failure
+        raise self._failure
+
+
 def old_requests(turn_ids: list[str]) -> list[tuple[str, dict]]:
     """Every conversation read a client could send before LEX-3940."""
     windows = [
@@ -460,6 +488,7 @@ async def answers(workspace: Path) -> dict[str, dict]:
         "live, one request": (turns[:1], turns, False),
         "live, one answer": (turns[1:2], [], False),
         "live, empty": ([], turns, False),
+        "live, unreadable tool result": ([unreadable_result(), *turns], turns, False),
         "stopped": (None, turns, False),
         "stopped, unreadable tool result": (None, [unreadable_result(), turns[0]], False),
         "stopped, nothing kept": (None, [], False),
@@ -477,10 +506,40 @@ async def answers(workspace: Path) -> dict[str, dict]:
                 for path, params in old_requests(list(dict.fromkeys(ids))):
                     key = f"{name} | {round_} | {path or '/'} {json.dumps(params)}"
                     out[key] = comparable(await reads.get(path, **params))
-                for _ in range(200):
-                    if not rest._DURABLE_WARMING:
-                        break
-                    await asyncio.sleep(0.01)
+                await warmed()
+    out.update(await answers_of_failing_brokers(workspace))
+    return out
+
+
+def failing_brokers() -> dict[str, tuple[Exception | httpx.Response, bool]]:
+    def unavailable(reason: str) -> httpx.Response:
+        return httpx.Response(502, headers={"x-niuu-broker-unavailable": reason}, json={})
+
+    return {
+        "slow once": (httpx.ReadTimeout("slow"), True),
+        "slow": (httpx.ReadTimeout("slow"), False),
+        "gone": (httpx.ConnectError("refused"), False),
+        "error once": (httpx.Response(500, json={"detail": "error"}), True),
+        "proxy: slow once": (unavailable("timeout"), True),
+        "proxy: gone": (unavailable("connect"), False),
+    }
+
+
+async def answers_of_failing_brokers(workspace: Path) -> dict[str, dict]:
+    """The log cuts the conversation differently here, so a wrong source shows."""
+    turns = every_kind_of_row()
+    out: dict[str, dict] = {}
+    for name, (failure, once) in failing_brokers().items():
+        failing = FailingBroker(failure, once=once)
+        async with open_reads(
+            make_broker(workspace, turns), durable=turns[2:], on_broker_request=failing
+        ) as reads:
+            for round_ in ("cold", "warm"):
+                for path, params in old_requests(["u-legacy", "u-timed", "a-split", "a-last"]):
+                    failing.next_read()
+                    key = f"broker {name} | {round_} | {path or '/'} {json.dumps(params)}"
+                    out[key] = comparable(await reads.get(path, **params))
+                await warmed()
     return out
 
 

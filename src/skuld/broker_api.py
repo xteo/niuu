@@ -642,8 +642,9 @@ async def get_conversation_history(
     listing: dict | None = None
     projection = broker._projection_copy.read(broker, keep_seconds=keep_seconds)
     turns, revision = projection.rows, projection.revision
+    copy_state = {COPY_HEADER: "held" if broker._projection_copy.held else "none"}
     if response is not None:
-        response.headers[COPY_HEADER] = "held" if broker._projection_copy.held else "none"
+        response.headers.update(copy_state)
     settled = [
         t
         for t in turns
@@ -656,7 +657,9 @@ async def get_conversation_history(
     if turn_id is not None:
         target = resolve_timeline_turn(turns, turn_id)
         if target is None:
-            raise HTTPException(404, "History item no longer exists in this projection")
+            raise HTTPException(
+                404, "History item no longer exists in this projection", headers=copy_state
+            )
         if position:
             index = turn_position(turns, target.get("id"))
             following = turns[index + 1 : index + 1 + context_after]

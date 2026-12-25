@@ -1719,6 +1719,10 @@ def create_app(
                 )
 
             # Create and include routers
+            conversation_copies = ConversationCopySlots(
+                settings.conversation_copy_sessions, settings.conversation_copy_seconds
+            )
+            app.state.conversation_copies = conversation_copies
             forge_router = create_router(
                 session_service,
                 stats_service,
@@ -1749,9 +1753,7 @@ def create_app(
                 runtime_health_timeout=settings.runtime_health_timeout_seconds,
                 session_file_connect_timeout=settings.session_file_stream.connect_timeout_seconds,
                 session_file_read_timeout=settings.session_file_stream.read_timeout_seconds,
-                conversation_copies=ConversationCopySlots(
-                    settings.conversation_copy_sessions, settings.conversation_copy_seconds
-                ),
+                conversation_copies=conversation_copies,
                 history_max_turns=settings.conversation_recent_max_turns,
                 history_max_bytes=settings.conversation_recent_max_bytes,
                 session_participant_service=session_participant_service,
@@ -2371,6 +2373,10 @@ def create_app(
             # rendered / failed / timed_out / none / too_large … and the tools found,
             # or {"enabled": false, "reason": …} when rendering is off.
             health["notification_thumbnails"] = thumbnails.health()
+        copies = getattr(app.state, "conversation_copies", None)
+        if copies is not None:
+            # Sessions whose broker keeps its rows, and the reads without a slot (LEX-3940).
+            health["conversation_copies"] = copies.health()
         watch = getattr(app.state, "storage_watch", None)
         if watch is not None:
             # Last run, used / quota / percent, notices sent (LEX-3065).

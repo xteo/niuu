@@ -89,22 +89,23 @@ class ProjectionCopy:
     the last such read. Forge asks, and limits how many sessions hold one at the same time.
     """
 
-    def __init__(self, *, min_turns: int, max_bytes: int) -> None:
+    def __init__(self, *, min_turns: int, max_bytes: int, max_seconds: float) -> None:
         self._min_turns = min_turns
         self._max_bytes = max_bytes
+        self._max_seconds = max_seconds
         self._turns: list | None = None
         self._length = 0
         self._projection: ConversationProjection | None = None
         self._bytes = 0
         self._expiry: asyncio.TimerHandle | None = None
-        self._counts = {"built": 0, "used": 0, "too_large": 0}
+        self._counts = {"built": 0, "used": 0, "too_large": 0, "shortened": 0}
 
     @property
     def held(self) -> bool:
         return self._projection is not None
 
     def counts(self) -> dict[str, int]:
-        """For the health answer: copies made, used, refused for their size, and bytes held."""
+        """For the health answer: copies made, used, refused or shortened, and bytes held."""
         return {**self._counts, "held_bytes": self._bytes}
 
     def drop(self) -> None:
@@ -118,6 +119,14 @@ class ProjectionCopy:
 
     def read(self, broker: object, *, keep_seconds: float) -> ConversationProjection:
         """The current projection. No await in here, so nothing changes in between."""
+        if keep_seconds > self._max_seconds:
+            self._counts["shortened"] += 1
+            logger.warning(
+                "A read asks to keep the conversation rows %s s; conversation_copy_max_seconds=%s",
+                keep_seconds,
+                self._max_seconds,
+            )
+            keep_seconds = self._max_seconds
         turns = broker._conversation_turns
         if broker._serialize_in_progress_turn() is not None:
             self.drop()

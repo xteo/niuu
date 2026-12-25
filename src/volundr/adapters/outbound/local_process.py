@@ -1871,6 +1871,7 @@ class LocalProcessPodManager(PodManager):
                 "historyBootstrapMaxFrames": "history_bootstrap_max_frames",
                 "conversationRecentMaxTurns": "conversation_recent_max_turns",
                 "conversationCopyMinTurns": "conversation_copy_min_turns",
+                "conversationCopyMaxSeconds": "conversation_copy_max_seconds",
                 "conversationCopyMaxBytes": "conversation_copy_max_bytes",
                 "conversationRecentMaxBytes": "conversation_recent_max_bytes",
                 "conversationSnapshotMaxBytes": "conversation_snapshot_max_bytes",

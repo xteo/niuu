@@ -26,7 +26,7 @@ from niuu.adapters.inbound.session_file_stream import (
 )
 from niuu.config import NiuuSettings, SessionFileStreamConfig
 from niuu.domain.models import Principal
-from niuu.domain.session_endpoint import BROKER_UNAVAILABLE_HEADER
+from niuu.domain.session_endpoint import BROKER_CONNECT_FAILED, BROKER_UNAVAILABLE_HEADER
 from niuu.ports.session_proxy import SessionProxyTarget
 from niuu.room_access import ROOM_ROLE_HEADER, ROOM_ROLE_RANK, required_role_for_route
 
@@ -85,7 +85,7 @@ def _broker_unreachable(session_id: str, method: str, path: str, exc: Exception)
     return JSONResponse(
         {"detail": "Skuld broker not ready"},
         status_code=502,
-        headers={BROKER_UNAVAILABLE_HEADER: "connect"},
+        headers={BROKER_UNAVAILABLE_HEADER: BROKER_CONNECT_FAILED},
     )
 
 

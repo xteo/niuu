@@ -768,6 +768,7 @@ class Broker(
         self._projection_copy = ProjectionCopy(
             min_turns=self._settings.conversation_copy_min_turns,
             max_bytes=self._settings.conversation_copy_max_bytes,
+            max_seconds=self._settings.conversation_copy_max_seconds,
         )
         # CLI events in flight, and the gate shutdown closes to save the open turn
         # between two of them (LEX-1982).

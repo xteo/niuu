@@ -14,16 +14,19 @@ from tests.support.conversation_reads import (
     HEAVY,
     SESSION_ID,
     START,
+    FailingBroker,
     agent,
     answer,
     answers,
     call,
     every_kind_of_row,
+    failing_brokers,
     log_entries,
     make_broker,
     many_rows,
     open_reads,
     text,
+    unreadable_result,
     user,
     write_open_turn,
 )
@@ -154,8 +157,56 @@ async def test_a_message_the_broker_lost_comes_from_the_log(tmp_path):
     async with open_reads(make_broker(tmp_path, live), durable=every_kind_of_row()) as reads:
         body = (await reads.get("/turns/a-last", context_after=2)).json()
         unknown = await reads.get("/turns/nowhere", context_after=2)
-    assert body["turn"]["id"] != "a-legacy" and body["index"] is None
+    assert body["turn"]["content"] == "the end"
+    # The listing that is served now does not have it, so nothing is said about its place.
+    assert body["index"] is None and "context_turns" not in body
     assert unknown.status_code == 404
+
+
+@pytest.mark.parametrize("live", [True, False])
+async def test_a_tool_result_that_is_not_valid_unicode_changes_no_source(tmp_path, live):
+    """Its size could not be measured, so the broker failed every shallow read and the
+    listing came from the log while the message came from the broker."""
+    turns = [unreadable_result(), *every_kind_of_row()]
+    broker = make_broker(tmp_path, turns) if live else None
+    async with open_reads(broker, durable=turns[3:] if live else turns) as reads:
+        rows = await _listing(reads)
+        assert len(rows) > len(turns), "the complete listing"
+        window = (await reads.get(detail="shallow", limit=len(rows))).json()["turns"]
+        page = (await reads.get(detail="shallow", history_protocol=2, limit=2)).json()["turns"]
+        body = (await reads.get("/turns/a-unreadable", context_after=1)).json()
+    assert window == rows and page == rows[-2:]
+    assert body["turn"]["parts"][1]["content"] == "\ufffd" + HEAVY
+    assert (body["index"], body["context_turns"]) == (0, rows[1:2])
+
+
+@pytest.mark.parametrize("name", ["slow once", "error once", "proxy: slow once"])
+async def test_a_broker_that_fails_once_still_gives_the_place(tmp_path, name):
+    """The next window comes from that broker, so the place must not come from the log,
+    which can cut the same conversation differently."""
+    turns = every_kind_of_row()
+    failing = FailingBroker(failing_brokers()[name][0], once=True)
+    async with open_reads(
+        make_broker(tmp_path, turns), durable=turns[2:], on_broker_request=failing
+    ) as reads:
+        body = (await reads.get("/turns/u-timed", context_after=2)).json()
+        rows = await _listing(reads)
+    assert rows[body["index"]]["id"] == "u-timed"
+    assert body["total_turns"] == len(rows)
+    assert body["context_turns"] == rows[body["index"] + 1 : body["index"] + 3]
+
+
+@pytest.mark.parametrize("name", ["gone", "proxy: gone"])
+async def test_a_session_whose_broker_is_gone_has_the_place_in_its_log(tmp_path, name):
+    turns = every_kind_of_row()
+    failing = FailingBroker(failing_brokers()[name][0], once=False)
+    async with open_reads(
+        make_broker(tmp_path, turns), durable=turns[2:], on_broker_request=failing
+    ) as reads:
+        body = (await reads.get("/turns/u-timed", context_after=2)).json()
+        rows = await _listing(reads)
+    assert rows[body["index"]]["id"] == "u-timed"
+    assert body["context_turns"] == rows[body["index"] + 1 : body["index"] + 3]
 
 
 @pytest.mark.parametrize("raw_frames", [False, True])
@@ -235,7 +286,9 @@ async def test_every_old_request_answers_the_same_with_an_old_and_a_new_broker(t
     new = await answers(tmp_path)
     real = support.open_reads
     try:
-        support.open_reads = lambda *a, **kw: real(*a, on_broker_request=_forget_new_params, **kw)
+        support.open_reads = lambda *a, **kw: real(
+            *a, **{"on_broker_request": _forget_new_params, **kw}
+        )
         old = await answers(tmp_path)
     finally:
         support.open_reads = real

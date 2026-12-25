@@ -10,6 +10,7 @@ OPENSHELL_SERVICE_HOST_SUFFIX = ".openshell.localhost"
 #: (not listening yet, gone, or silent), so a caller can tell them from the broker's
 #: typed answers. The value says how: ``connect``, ``transport`` or ``timeout``.
 BROKER_UNAVAILABLE_HEADER = "x-niuu-broker-unavailable"
+BROKER_CONNECT_FAILED = "connect"
 
 
 def is_loopback_or_wildcard(host: str | None) -> bool:

@@ -1487,6 +1487,14 @@ class SkuldSettings(BaseSettings):
             "larger one is built for every read, which is logged and counted in /health."
         ),
     )
+    conversation_copy_max_seconds: float = Field(
+        default=900.0,
+        gt=0,
+        description=(
+            "Longest time a read may ask to keep those rows after it. Forge asks for its "
+            "conversation_copy_seconds; a longer wish is shortened to this, which is logged."
+        ),
+    )
     live_frame_max_bytes: int = Field(default=900 * 1024, ge=1024)
     history_read_timeout_seconds: float = Field(
         default=2.0,

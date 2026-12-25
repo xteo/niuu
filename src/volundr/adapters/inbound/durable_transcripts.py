@@ -143,7 +143,10 @@ class DurableTranscripts:
             if kept is not None:
                 rows = kept.payload["turns"]
                 row = resolve_timeline_turn(rows, turn_id)
-                if row is not None and not shallow:
+                if row is None:
+                    # An archive written since then may hold a row that the log does not.
+                    return await self._rebuilt_item(source, session_id, seq, turn_id)
+                if not shallow:
                     row = await self._in_full(source, session_id, kept, row)
                     if row is None:
                         logger.info("Message of session %s is rebuilt with its log", session_id)
@@ -151,16 +154,16 @@ class DurableTranscripts:
                             _rows(await source.get_transcript(session_id)), turn_id
                         )
                 return DurableItem(row, kept.revision, rows)
-            payload = await source.get_transcript(session_id)
-            try:
-                self._keep(session_id, seq, payload)
-            except UnicodeEncodeError:
-                # Text that is not valid Unicode in a tool body has no size, so there is no
-                # shallow form to keep. The message itself can still be read.
-                self._shallow.pop(str(session_id), None)
-                logger.info("Transcript of session %s cannot be kept shallow", session_id)
-            rows = _rows(payload)
-            return DurableItem(resolve_timeline_turn(rows, turn_id), _revision(payload), rows)
+            return await self._rebuilt_item(source, session_id, seq, turn_id)
+
+    async def _rebuilt_item(
+        self, source: _TranscriptSource, session_id: UUID, seq: int, turn_id: str
+    ) -> DurableItem:
+        """The message from a full rebuild, whose shallow form is kept."""
+        payload = await source.get_transcript(session_id)
+        self._keep(session_id, seq, payload)
+        rows = _rows(payload)
+        return DurableItem(resolve_timeline_turn(rows, turn_id), _revision(payload), rows)
 
     @staticmethod
     async def _in_full(

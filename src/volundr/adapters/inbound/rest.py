@@ -80,7 +80,11 @@ from niuu.domain.session_description import (
     SHORT_DESCRIPTION_MAX_CHARS,
     SessionDescriptionPatch,
 )
-from niuu.domain.session_endpoint import BROKER_UNAVAILABLE_HEADER, public_session_endpoint
+from niuu.domain.session_endpoint import (
+    BROKER_CONNECT_FAILED,
+    BROKER_UNAVAILABLE_HEADER,
+    public_session_endpoint,
+)
 from niuu.domain.session_icon import (
     ICON_CACHE_CONTROL,
     ICON_MAX_INPUT_BYTES,
@@ -93,6 +97,7 @@ from niuu.domain.session_icon import (
 from niuu.domain.text_projection import projection_revision
 from niuu.forge_mcp.models import ForgeMcpGrant
 from niuu.room_access import ROOM_ROLE_HEADER
+from skuld.conversation_read import COPY_HEADER
 from skuld.conversation_shallow import SHALLOW_DETAIL, elide_turn, elide_turns, is_elided_input
 from skuld.conversation_snapshot import (
     ConversationSnapshotTooLargeError,
@@ -112,7 +117,7 @@ from skuld.tool_result_preview import (
     warm_previews_from_turns,
 )
 from volundr.adapters.inbound.auth import extract_principal, require_role
-from volundr.adapters.inbound.conversation_copies import COPY_HEADER, ConversationCopySlots
+from volundr.adapters.inbound.conversation_copies import ConversationCopySlots
 from volundr.adapters.inbound.conversation_voice import VOICE_DETAIL, voice_page
 from volundr.adapters.inbound.durable_transcripts import DurableTranscripts
 from volundr.adapters.inbound.forge_session_auth import (
@@ -280,6 +285,15 @@ from volundr.log_aggregate import aggregate_workspace_logs
 from volundr.session_archive import load_workspace_transcript
 
 logger = logging.getLogger(__name__)
+
+
+def _no_broker_listens(exc: Exception) -> bool:
+    """Whether a conversation read failed because nothing accepts the connection."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.headers.get(BROKER_UNAVAILABLE_HEADER) == BROKER_CONNECT_FAILED
+    return isinstance(exc, httpx.ConnectError)
+
+
 WORKFLOW_GATE_INTENT_HEADER = "x-niuu-workflow-gate-intent"
 # How long send_session_message holds the WS open waiting for the broker's
 # correlated delivery ACK before reporting a message it recorded as "pending" (the
@@ -6229,7 +6243,7 @@ def create_router(
             )
             return out
 
-        broker_answered = False
+        no_broker = True
         t_sess = time.perf_counter()
         session = await forge.get_session(session_id)
         timings["session_lookup_ms"] = round((time.perf_counter() - t_sess) * 1000.0, 1)
@@ -6293,24 +6307,28 @@ def create_router(
                     # An older broker ignores these: its answer has no listing facts, and
                     # the message's place comes from a listing read.
                     params.update(position=1, context_after=item.context_after or 0)
-                keep_seconds = conversation_copies.take(str(session_id))
-                if keep_seconds:
+                copy_request = conversation_copies.take(str(session_id))
+                if copy_request is not None:
                     # An older broker ignores this and builds its rows for every read.
-                    params["keep_seconds"] = keep_seconds
+                    params["keep_seconds"] = copy_request.seconds
                 async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=3.0)) as client:
-                    response = None
                     try:
-                        response = await client.get(
-                            proxy_url,
-                            headers=headers,
-                            params=params,
-                        )
-                    finally:
-                        if keep_seconds:
+                        response = await client.get(proxy_url, headers=headers, params=params)
+                    except BaseException as exc:
+                        if copy_request is not None:
+                            if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                                conversation_copies.unreached(copy_request)
+                            else:
+                                conversation_copies.lost(copy_request)
+                        raise
+                    if copy_request is not None:
+                        if response.headers.get(BROKER_UNAVAILABLE_HEADER) == BROKER_CONNECT_FAILED:
+                            conversation_copies.unreached(copy_request)
+                        else:
                             conversation_copies.answered(
-                                str(session_id),
-                                response.status_code if response is not None else None,
-                                response.headers.get(COPY_HEADER) if response is not None else None,
+                                copy_request,
+                                response.status_code,
+                                response.headers.get(COPY_HEADER),
                             )
                     if history_protocol == 2 and response.status_code != 200:
                         unavailable = response.headers.get(BROKER_UNAVAILABLE_HEADER)
@@ -6447,12 +6465,9 @@ def create_router(
             httpx.RequestError,
             _BrokerNotServingError,
         ) as e:
-            # An answer from the broker itself (it does not know the message, say) leaves its
-            # listing the one that is served; without a broker the durable one is.
-            broker_answered = (
-                isinstance(e, httpx.HTTPStatusError)
-                and BROKER_UNAVAILABLE_HEADER not in e.response.headers
-            )
+            # Only a session without a broker certainly has the durable listing. A broker that
+            # was slow or did not know the message still answers the next listing read.
+            no_broker = _no_broker_listens(e)
             logger.info(
                 "Falling back to workspace transcript for session %s: %s",
                 _sanitize_log(session_id),
@@ -6468,7 +6483,7 @@ def create_router(
                 found = await durable_transcripts.item(forge, session_id, turn_id, shallow=shallow)
                 if found.turn is None:
                     raise HTTPException(404, "History item no longer exists in this projection")
-                if item is not None and not broker_answered:
+                if item is not None and no_broker:
                     item.locate(found.listing, found.turn.get("id"))
                 return {
                     "turn": json_text_safe(elide_turn(found.turn) if shallow else found.turn),

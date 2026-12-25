@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
+import tracemalloc
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from skuld.conversation_models import ConversationTurn
@@ -31,9 +34,11 @@ from volundr.adapters.inbound.conversation_copies import ConversationCopySlots
 KEEP = 60.0
 
 
-def _broker(tmp_path, turns=None, *, min_turns=0, max_bytes=32 * 1024 * 1024):
+def _broker(tmp_path, turns=None, *, min_turns=0, max_bytes=32 * 1024 * 1024, max_seconds=900.0):
     broker = make_broker(tmp_path, every_kind_of_row() if turns is None else turns)
-    broker._projection_copy = ProjectionCopy(min_turns=min_turns, max_bytes=max_bytes)
+    broker._projection_copy = ProjectionCopy(
+        min_turns=min_turns, max_bytes=max_bytes, max_seconds=max_seconds
+    )
     return broker
 
 
@@ -194,6 +199,7 @@ async def test_only_a_read_that_asks_makes_a_copy_and_it_expires(tmp_path):
         "built": 1,
         "used": 1,
         "too_large": 0,
+        "shortened": 0,
         "held_bytes": 0,
     }
 
@@ -243,6 +249,16 @@ async def test_a_new_message_is_in_the_next_read(tmp_path):
     assert [row["id"] for row in body["context_turns"]] == ["u-new"]
 
 
+async def test_a_read_cannot_ask_for_more_time_than_the_broker_allows(tmp_path, caplog):
+    broker = _broker(tmp_path, max_seconds=0.05)
+    with caplog.at_level(logging.WARNING):
+        broker._projection_copy.read(broker, keep_seconds=1e9)
+    assert broker._projection_copy.counts()["shortened"] == 1
+    assert "conversation_copy_max_seconds=0.05" in caplog.text
+    await asyncio.sleep(0.2)
+    assert not broker._projection_copy.held
+
+
 async def test_forge_asks_for_no_more_copies_than_there_are_slots(tmp_path):
     slots = ConversationCopySlots(max_sessions=0)
     broker = _broker(tmp_path)
@@ -250,35 +266,108 @@ async def test_forge_asks_for_no_more_copies_than_there_are_slots(tmp_path):
         await reads.get()
         assert "keep_seconds" not in reads.broker_calls[0][0]
     assert not broker._projection_copy.held
+    assert slots.health() == {"limit": 0, "in_use": 0, "refused": 0}
 
 
-def test_slots_are_limited_freed_and_renewed():
-    now = [0.0]
-    slots = ConversationCopySlots(max_sessions=2, seconds=100, clock=lambda: now[0])
-    assert [slots.take(sid) for sid in ("a", "b", "c", "a")] == [100, 100, 0, 100]
+@pytest.mark.parametrize(
+    ("answer", "in_use"),
+    [
+        (None, 1),  # the made-up broker answers and holds a copy
+        (httpx.ConnectError("refused"), 0),
+        (httpx.Response(502, headers={"x-niuu-broker-unavailable": "connect"}), 0),
+        (httpx.ReadTimeout("slow"), 1),
+        (httpx.Response(500), 1),
+    ],
+)
+async def test_what_a_read_leaves_in_the_slots(tmp_path, answer, in_use):
+    def on_request(request):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer or request
 
-    slots.answered("a", 200, "none")  # short, or an agent is writing: no copy
-    assert slots.take("c") == 100
+    slots = ConversationCopySlots()
+    turns = every_kind_of_row()
+    async with open_reads(
+        _broker(tmp_path, turns),
+        durable=turns,
+        router_options={"conversation_copies": slots},
+        on_broker_request=on_request,
+    ) as reads:
+        await reads.get()
+    assert slots.health()["in_use"] == in_use
 
-    now[0] = 90.0
-    slots.answered("b", 200, "held")  # the broker's time starts at this read
-    slots.answered("c", None, None)  # no answer: there may be a copy
-    now[0] = 150.0
-    assert slots.take("d") == 0
-    now[0] = 191.0
-    assert slots.take("d") == 100
+
+async def test_an_unknown_message_in_a_short_session_gives_its_slot_back(tmp_path):
+    slots = ConversationCopySlots()
+    broker = _broker(tmp_path, min_turns=500)
+    async with open_reads(broker, router_options={"conversation_copies": slots}) as reads:
+        await reads.get(turn_id="nowhere")
+    assert slots.health()["in_use"] == 0
+
+
+class _Clock:
+    now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_slots_are_limited_freed_and_renewed(caplog):
+    clock = _Clock()
+    slots = ConversationCopySlots(max_sessions=2, seconds=100, clock=clock)
+    a, b = slots.take("a"), slots.take("b")
+    assert (a.seconds, b.seconds) == (100, 100)
+    with caplog.at_level(logging.WARNING):
+        assert [slots.take("c") for _ in range(3)] == [None] * 3
+    assert slots.health() == {"limit": 2, "in_use": 2, "refused": 3}
+    assert caplog.text.count("conversation_copy_sessions") == 1, "one warning, not one per read"
+
+    slots.answered(a, 200, "none")  # short, or an agent is writing: no copy
+    c = slots.take("c")
+
+    clock.now = 90.0
+    slots.answered(b, 200, "held")  # the broker's time starts at this read
+    slots.lost(c)  # there may be a copy
+    clock.now = 150.0
+    assert slots.take("d") is None
+    clock.now = 191.0
+    assert slots.take("d") is not None
 
 
 def test_an_older_broker_gives_its_slot_back():
     slots = ConversationCopySlots(max_sessions=1)
-    slots.take("old")
-    slots.answered("old", 200, None)
-    assert slots.take("new") > 0
+    slots.answered(slots.take("old"), 200, None)
+    assert slots.take("new") is not None
 
 
-async def test_the_rows_cost_little_beyond_the_conversation(tmp_path):
+def test_polling_a_broker_that_is_gone_does_not_keep_its_slot():
+    clock = _Clock()
+    slots = ConversationCopySlots(max_sessions=1, seconds=100, clock=clock)
+    slots.answered(slots.take("a"), 200, "held")
+    for clock.now in (30.0, 60.0, 90.0):
+        slots.unreached(slots.take("a"))
+    clock.now = 101.0
+    assert slots.health()["in_use"] == 0
+
+
+def test_a_late_none_does_not_free_the_slot_of_a_newer_copy():
+    slots = ConversationCopySlots(max_sessions=1)
+    while_writing, afterwards = slots.take("a"), slots.take("a")
+    slots.answered(afterwards, 200, "held")
+    slots.answered(while_writing, 200, "none")
+    assert slots.health()["in_use"] == 1
+
+
+async def test_the_counted_size_is_close_to_the_measured_one(tmp_path):
     turns = many_rows(2000)
     broker = _broker(tmp_path, turns)
-    broker._projection_copy.read(broker, keep_seconds=KEEP)
-    held = broker._projection_copy.counts()["held_bytes"]
-    assert 0 < held < 2000 * 4096
+    gc.collect()
+    tracemalloc.start()
+    try:
+        broker._projection_copy.read(broker, keep_seconds=KEEP)
+        gc.collect()
+        measured, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    counted = broker._projection_copy.counts()["held_bytes"]
+    assert 0.7 * measured < counted < 1.3 * measured

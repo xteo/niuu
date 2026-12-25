@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -201,8 +202,17 @@ async def test_a_message_after_the_log_grew_is_read_from_the_new_log():
     assert source.rebuilds == 2 and source.asked == []
 
 
-async def test_an_unknown_message_is_none_and_costs_no_rebuild():
+async def test_an_unknown_message_is_looked_for_in_a_new_rebuild():
+    """An archive written after the listing was kept can hold it, at the same log seq."""
     source, cache, sid = LogSource(), DurableTranscripts(), uuid4()
     await cache.shallow(source, sid)
     assert (await cache.item(source, sid, "nowhere", shallow=False)).turn is None
-    assert source.rebuilds == 1
+    archived = {"turns": [*_transcript()["turns"], {"id": "t3", "role": "user", "content": "x"}]}
+    source.get_transcript = AsyncMock(return_value=archived)
+
+    found = await cache.item(source, sid, "t3", shallow=False)
+
+    assert found.turn == archived["turns"][-1]
+    assert [row["id"] for row in found.listing] == ["t1", "t2", "t3"]
+    assert (await cache.item(source, sid, "t3", shallow=False)).turn == found.turn
+    source.get_transcript.assert_awaited_once()
