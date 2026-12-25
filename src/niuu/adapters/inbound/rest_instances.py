@@ -58,6 +58,7 @@ from niuu.domain.services.observatory_topology import (
     ObservatoryTopologyAggregationService,
 )
 from niuu.domain.services.token_scope import TOPOLOGY_PUSH_SCOPE, require_scope
+from niuu.origin_check import inside
 from niuu.ports.instances import InvalidInstanceIdError
 
 logger = logging.getLogger(__name__)
@@ -291,7 +292,7 @@ async def _load_remote_sessions(
                 detail="Embedded Forge target is not available in this process",
             )
         params = {"status": status_filter} if status_filter else None
-        transport = httpx.ASGITransport(app=embedded_app)
+        transport = httpx.ASGITransport(app=inside(embedded_app))
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://embedded.local",

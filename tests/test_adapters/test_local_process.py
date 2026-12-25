@@ -1261,6 +1261,57 @@ class TestProcessSpawning:
         env = mock_exec.call_args.kwargs["env"]
         assert env["SKULD__WS_AUTH__ROOM_ROLE_SOURCE"] == "proxy"
 
+    async def test_spawn_gives_the_broker_this_servers_origin_check(
+        self,
+        git_session: Session,
+        tmp_workspaces: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A launch can't choose the broker's origin check, in no spelling, and a file
+        changed or broken since this server started doesn't matter to it."""
+        workspace = tmp_workspaces / str(git_session.id)
+        workspace.mkdir(parents=True)
+        monkeypatch.setenv("ORIGIN_CHECK__MODE", "enforce")
+        monkeypatch.setenv("ORIGIN_CHECK__OWN_NAMES", "forge.example, https://pages.example")
+        manager = LocalProcessPodManager(
+            workspaces_dir=str(tmp_workspaces),
+            state_file=str(tmp_path / "state.json"),
+            server_host="0.0.0.0",
+        )
+        monkeypatch.setenv("ORIGIN_CHECK__MODE", "off")
+        changed = tmp_path / "config.yaml"
+        changed.write_text("git: {github: 7}\n")
+        monkeypatch.setenv("NIUU_CONFIG", str(changed))
+        asked = {
+            "SKULD__ORIGIN_CHECK": '{"mode": "off"}',
+            "SKULD__ORIGIN_CHECK__MODE": "off",
+            "skuld__origin_check__mode": "off",
+            "Skuld__Origin_Check__Own_Names": "other.example",
+        }
+        spec = SessionSpec(values={"env": asked}, pod_spec=PodSpecAdditions())
+
+        with (
+            patch.object(manager, "_resolve_skuld_command", return_value=["python", "-m", "skuld"]),
+            patch.object(manager, "_resolve_claude_binary", return_value="/usr/bin/fake-claude"),
+            patch(
+                "asyncio.create_subprocess_exec",
+                new_callable=AsyncMock,
+                return_value=MagicMock(pid=42),
+            ) as mock_exec,
+        ):
+            await manager._spawn_skuld(git_session, spec, workspace, 9100)
+
+        env = mock_exec.call_args.kwargs["env"]
+        found = {k: v for k, v in env.items() if k.upper().startswith("SKULD__ORIGIN_CHECK")}
+        assert found == {
+            "SKULD__ORIGIN_CHECK__MODE": "enforce",
+            "SKULD__ORIGIN_CHECK__OWN_NAMES": "forge.example,https://pages.example",
+        }
+        # It calls back under a name this server answers to.
+        assert env["SKULD__VOLUNDR_API_URL"] == "http://127.0.0.1:8080"
+        assert manager._flock_platform_url() == "http://localhost:8080"
+
     async def test_spawn_closes_log_file(
         self,
         manager: LocalProcessPodManager,

@@ -36,6 +36,7 @@ from niuu.forge_mcp.models import ForgeApiError, ForgeMcpGrant, ForgeMcpLimits, 
 from niuu.forge_mcp.ports import ForgeClient, ForgeMcpHost
 from niuu.forge_mcp.rest_client import FORGE_API_PREFIX, RestForgeClient
 from niuu.forge_mcp.tools import ForgeMcpToolbox
+from niuu.origin_check import inside
 from niuu.question_standard import QUESTION_STANDARD
 from volundr.adapters.inbound.auth import extract_principal
 from volundr.adapters.inbound.forge_session_auth import session_token_in
@@ -196,7 +197,7 @@ def create_forge_mcp_router(
             nonlocal http_client
             if http_client is None:
                 http_client = httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app), base_url=_INTERNAL_BASE_URL
+                    transport=httpx.ASGITransport(app=inside(app)), base_url=_INTERNAL_BASE_URL
                 )
             return http_client
 

@@ -39,6 +39,7 @@ from typing import Any
 
 import httpx
 
+from niuu.config import OriginCheckConfig, OriginCheckSettings
 from niuu.domain.llm_merge import merge_llm
 from niuu.mesh.ipc import cleanup_skuld_mesh_sockets, skuld_mesh_addresses
 from volundr.adapters.outbound.contributors.ravn_flock import (
@@ -163,6 +164,11 @@ def _public_loopback_host(host: str) -> str:
     """Normalize the configured host published to browser-facing clients."""
     host = host.strip() or "127.0.0.1"
     return "localhost" if host == "127.0.0.1" else host
+
+
+def _dialable_host(host: str) -> str:
+    """Where a broker on this machine calls Forge: an any-address is only for listening."""
+    return "127.0.0.1" if host.strip() in ("", "0.0.0.0", "::", "[::]") else host
 
 
 class ProcessState(StrEnum):
@@ -502,6 +508,22 @@ def _apply_forge_session_env(env: dict[str, str], spec: SessionSpec) -> None:
     env[FORGE_MCP_GRANTS_ENV] = ",".join(grant.value for grant in credential.grants)
 
 
+#: The broker's own copy of ``origin_check`` (``skuld.config.SkuldSettings``).
+ORIGIN_CHECK_ENV = "SKULD__ORIGIN_CHECK"
+
+
+def _apply_origin_check_env(env: dict[str, str], config: OriginCheckConfig) -> None:
+    """Give the broker this server's origin check, whatever the launch asks for.
+
+    Any spelling of the setting goes first: the broker reads its environment without
+    regard to case.
+    """
+    for name in [name for name in env if name.upper().startswith(ORIGIN_CHECK_ENV)]:
+        del env[name]
+    env[f"{ORIGIN_CHECK_ENV}__MODE"] = config.mode
+    env[f"{ORIGIN_CHECK_ENV}__OWN_NAMES"] = ",".join(config.own_names)
+
+
 def _localize_mcp_servers(raw_servers: object, workspace: Path) -> list[dict[str, Any]]:
     if not isinstance(raw_servers, list):
         return []
@@ -600,6 +622,8 @@ class LocalProcessPodManager(PodManager):
         self._state_file = Path(str(state_file)).expanduser()
         self._server_public_host = str(server_public_host)
         self._server_host = str(server_host)
+        # Read once: a session gets what this server itself started with.
+        self._origin_check = OriginCheckSettings().origin_check
         self._server_port = int(server_port)
         if isinstance(allowed_mount_prefixes, str):
             allowed_mount_prefixes = [
@@ -1173,7 +1197,8 @@ class LocalProcessPodManager(PodManager):
         return workspace
 
     def _flock_platform_url(self) -> str:
-        return f"http://{_public_loopback_host(self._server_host)}:{self._server_port}"
+        host = _public_loopback_host(_dialable_host(self._server_host))
+        return f"http://{host}:{self._server_port}"
 
     def _flock_mesh_transport(self) -> str:
         return "ipc"
@@ -1291,7 +1316,7 @@ class LocalProcessPodManager(PodManager):
         )
 
         # Volundr API URL so Skuld can post chronicles/timeline events back
-        server_host = self._server_host
+        server_host = _dialable_host(self._server_host)
         server_port = self._server_port
         env["SKULD__VOLUNDR_API_URL"] = f"http://{server_host}:{server_port}"
 
@@ -1304,6 +1329,7 @@ class LocalProcessPodManager(PodManager):
         # Last, so neither Forge's own environment nor launch-spec env can supply
         # (or keep) a session credential that this launch did not mint.
         _apply_forge_session_env(env, spec)
+        _apply_origin_check_env(env, self._origin_check)
         # Pod-spec contributors run after _build_env; never pass Forge's capture
         # signing key to a child, even when a contributor supplies it explicitly.
         env.pop("FORGE_EXP_CAPTURE_SECRET", None)

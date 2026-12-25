@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     NoDecode,
@@ -22,6 +22,7 @@ from pydantic_settings import (
 )
 
 from niuu.domain.models import InstanceKind, InstanceVisibility
+from niuu.domain.origin_names import read_own_names
 
 
 @dataclass(frozen=True)
@@ -381,6 +382,62 @@ class CorsConfig(BaseSettings):
         return value
 
 
+class OriginCheckConfig(BaseModel):
+    """Which names and pages may reach this server (``niuu.origin_check``).
+
+    The server knows its own names. ``own_names`` adds to them: ``name`` for a name it
+    is also reached under, ``https://name[:port]`` for a page served from elsewhere
+    that uses it.
+
+    Unlike other settings, a broken value here never stops the start: Forge runs on
+    machines nobody is watching. It adds nothing, an unknown mode counts as ``report``,
+    and ``problems`` is written once when the server starts.
+    """
+
+    mode: Literal["off", "report", "enforce"] = Field(
+        default="report",
+        description=(
+            "off: nothing is checked. report: everything is let in, a line is written "
+            "for what enforce would refuse. enforce: it is refused."
+        ),
+    )
+    own_names: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        description="Names and pages added to the server's own (comma separated in env).",
+    )
+    problems: list[str] = Field(default_factory=list, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read(cls, raw: object) -> object:
+        if isinstance(raw, cls):
+            return raw
+        problems: list[str] = []
+        if raw in (None, ""):
+            raw = {}
+        if not isinstance(raw, dict):
+            problems.append("origin_check is not a mapping; it changes nothing")
+            raw = {}
+        unknown = [str(key) for key in raw if key not in ("mode", "own_names")]
+        if unknown:
+            problems.append(f"origin_check has no setting {', '.join(sorted(unknown))}")
+
+        mode = raw.get("mode", "report")
+        # YAML reads a bare ``off`` as False.
+        mode = "off" if mode is False else str(mode).strip().lower()
+        if mode not in ("off", "report", "enforce"):
+            problems.append(f"origin_check.mode {mode[:20]!r} is not a mode; report is used")
+            mode = "report"
+
+        own_names = read_own_names(raw.get("own_names"))
+        if own_names is None:
+            problems.append(
+                "origin_check.own_names is broken and adds nothing; "
+                "an entry is name or https://name[:port]"
+            )
+        return {"mode": mode, "own_names": own_names or [], "problems": problems}
+
+
 def _config_paths() -> list[Path]:
     """Config file search paths (same locations as Volundr)."""
     env = os.environ.get("NIUU_CONFIG")
@@ -390,6 +447,56 @@ def _config_paths() -> list[Path]:
         Path("./config.yaml"),
         Path("/etc/volundr/config.yaml"),
     ]
+
+
+class OriginCheckSettings(BaseSettings):
+    """``origin_check`` and what the configuration already calls this server.
+
+    Settings of their own, beside :class:`NiuuSettings`, and the names taken in as they
+    are: a broken value anywhere else in the file is no reason for this check to stop a
+    start.
+    """
+
+    model_config = SettingsConfigDict(
+        yaml_file_encoding="utf-8", env_nested_delimiter="__", extra="ignore"
+    )
+
+    origin_check: Annotated[OriginCheckConfig, NoDecode] = Field(default_factory=OriginCheckConfig)
+    host_identity: Annotated[Any, NoDecode] = Field(
+        default=None, description="Read for ``tailnet_name``; see volundr.config."
+    )
+    server_host: Any = Field(
+        default=None, validation_alias=AliasChoices("server_host", "NIUU_SERVER_HOST")
+    )
+    server_public_host: Any = Field(
+        default=None,
+        validation_alias=AliasChoices("server_public_host", "NIUU_SERVER_PUBLIC_HOST"),
+    )
+    tailnet_name: Any = Field(default=None, validation_alias="HOST_IDENTITY__TAILNET_NAME")
+
+    @property
+    def names(self) -> list[str]:
+        """This server's names and addresses as configured elsewhere."""
+        identity = self.host_identity if isinstance(self.host_identity, dict) else {}
+        tailnet_name = self.tailnet_name or identity.get("tailnet_name")
+        found = (self.server_host, self.server_public_host, tailnet_name)
+        return [name.strip() for name in found if isinstance(name, str) and name.strip()]
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        del cls, dotenv_settings, file_secret_settings
+        return (
+            init_settings,
+            env_settings,
+            YamlConfigSettingsSource(settings_cls, yaml_file=_config_paths()),
+        )
 
 
 class SessionFileStreamConfig(BaseModel):

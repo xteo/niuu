@@ -112,6 +112,20 @@ def _broker_detail(response: httpx.Response) -> str:
     return response.reason_phrase or "no detail"
 
 
+def _readable_by_page(request: Request, headers: dict[str, str]) -> dict[str, str]:
+    """The CORS headers a broker answers a page with, which this proxy keeps from it."""
+    origin = request.headers.get("origin")
+    if origin is None:
+        return headers
+    varies = [headers["vary"]] if "vary" in headers else []
+    return {
+        **headers,
+        "access-control-allow-origin": origin,
+        "access-control-allow-credentials": "true",
+        "vary": ", ".join([*varies, "Origin"]),
+    }
+
+
 def _configured_cors_origins() -> list[str]:
     """Return explicitly configured CORS origins for the unified niuu host."""
 
@@ -946,7 +960,8 @@ def register_session_proxy_routes(
         # session only ever sees x-auth-* the proxy resolved itself. The room
         # role header is always dropped from the client's own request and
         # replaced with the proxy's own resolution, never conditionally.
-        dropped = {"host", "content-length", "transfer-encoding", ROOM_ROLE_HEADER}
+        # The page was judged at this door already, so the broker isn't told.
+        dropped = {"host", "content-length", "transfer-encoding", "origin", ROOM_ROLE_HEADER}
         if not skuld_reg.dev_identity:
             dropped |= _IDENTITY_HEADERS
         headers = {k: v for k, v in request.headers.items() if k.lower() not in dropped}
@@ -983,7 +998,7 @@ def register_session_proxy_routes(
                     streamed,
                     client,
                     label=f"session {session_id} broker GET {proxy_path}",
-                    headers=end_to_end_headers(streamed),
+                    headers=_readable_by_page(request, end_to_end_headers(streamed)),
                 )
             try:
                 await read_and_close(streamed, client)
@@ -1001,7 +1016,7 @@ def register_session_proxy_routes(
             return Response(
                 content=streamed.content,
                 status_code=streamed.status_code,
-                headers=decoded_body_headers(streamed),
+                headers=_readable_by_page(request, decoded_body_headers(streamed)),
             )
 
         try:
@@ -1018,7 +1033,7 @@ def register_session_proxy_routes(
             return Response(
                 content=resp.content,
                 status_code=resp.status_code,
-                headers=decoded_body_headers(resp),
+                headers=_readable_by_page(request, decoded_body_headers(resp)),
             )
         except httpx.TimeoutException as exc:
             return _broker_timeout(session_id, request.method, proxy_path, exc, timeout=timeout)

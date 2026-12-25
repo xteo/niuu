@@ -32,6 +32,8 @@ from httpx._decoders import SUPPORTED_DECODERS  # what .content is decoded with
 from starlette.responses import Response, StreamingResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from niuu.origin_check import inside
+
 logger = logging.getLogger(__name__)
 
 #: Connection-level headers that describe one hop and never pass to the next.
@@ -258,7 +260,7 @@ class EmbeddedPassthroughResponse(Response):
         on_start: StartHook | None = None,
     ) -> None:
         # Response.__init__ is not called: this response writes nothing of its own.
-        self._app = app
+        self._app = inside(app)
         self._on_start = on_start
         self._scope: Scope = {
             "type": "http",

@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import FastAPI
 
 from niuu.cors import apply_cors_middleware
+from niuu.origin_check import install_origin_check
 from niuu.service_runtime import configure_logging
 from volundr.catalog.assembly import build_catalog
 from volundr.config import Settings
@@ -26,6 +27,7 @@ def create_catalog_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
     apply_cors_middleware(app, settings.cors)
+    install_origin_check(app)
 
     catalog = build_catalog(settings)
     app.include_router(catalog.router)

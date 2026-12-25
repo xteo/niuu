@@ -48,6 +48,7 @@ from niuu.domain.presented_files import (
 )
 from niuu.domain.presented_placement import ANCHOR_KEY, NAMES_KEY, presenting_call_anchor
 from niuu.forge_mcp.models import ForgeApiError
+from niuu.origin_check import install_origin_check
 from niuu.room_access import ROOM_ROLE_HEADER, ROOM_ROLE_RANK, required_role_for_route
 from skuld.control_errors import NativeControlDismissError, NativeControlsUnsupportedError
 from skuld.conversation_models import ConversationTurn, turn_record
@@ -133,6 +134,8 @@ def bind_broker(getter: Callable[[], Any], log_buffer: deque[dict]) -> None:
         app.add_middleware(
             PATRevocationMiddleware, websocket_check_interval=cfg.websocket_check_interval
         )
+    # Last, so that it comes before the token check too.
+    install_origin_check(app, getter()._settings.origin_check)
 
 
 @asynccontextmanager

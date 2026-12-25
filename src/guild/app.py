@@ -45,6 +45,7 @@ from niuu.domain.services.observatory_fragments import ObservatoryFragmentInboxS
 from niuu.domain.services.observatory_topology import (
     ObservatoryTopologyAggregationService,
 )
+from niuu.origin_check import install_origin_check
 from niuu.ports.instance_probe import InstanceProbePort
 from niuu.service_databases import apply_service_database_settings, database_pool
 from niuu.service_instances import seed_configured_instances
@@ -326,6 +327,7 @@ def create_app(
         websocket_check_interval=loaded_settings.pat.websocket_check_interval,
     )
     apply_cors_middleware(app, loaded_settings.cors)
+    install_origin_check(app)
 
     @app.get("/health", tags=["Health"])
     async def health_check() -> dict[str, str]:

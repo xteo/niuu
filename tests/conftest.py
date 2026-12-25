@@ -73,6 +73,7 @@ _AMBIENT_PREFIXES = (
     "NIUU_",
     "DATABASE__",
     "RAVN_",
+    "ORIGIN_CHECK",
 )
 
 

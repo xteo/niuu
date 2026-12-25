@@ -28,7 +28,7 @@ from pydantic_settings import (
 )
 
 from identity.authz_config import AuthorizationAdapterConfig
-from niuu.config import DynamicAdapterConfig
+from niuu.config import DynamicAdapterConfig, OriginCheckConfig
 from niuu.domain.message_sender import parse_recorded_sender
 from niuu.domain.observability import ObservabilityConfig
 from niuu.forge_mcp.models import ForgeMcpGrant
@@ -1379,6 +1379,7 @@ class SkuldSettings(BaseSettings):
     delivery: DeliveryConfig = Field(default_factory=DeliveryConfig)
     claude_stream: ClaudeStreamConfig = Field(default_factory=ClaudeStreamConfig)
     ws_auth: WsAuthConfig = Field(default_factory=WsAuthConfig)
+    origin_check: Annotated[OriginCheckConfig, NoDecode] = Field(default_factory=OriginCheckConfig)
     observation_relay: ObservationRelayConfig = Field(default_factory=ObservationRelayConfig)
     trace_context: TraceContextConfig = Field(default_factory=TraceContextConfig)
     host: str = Field(default="0.0.0.0")

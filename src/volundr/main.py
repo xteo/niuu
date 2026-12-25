@@ -31,6 +31,7 @@ from niuu.cors import apply_cors_middleware
 from niuu.domain.guild_membership import GuildInstance
 from niuu.domain.services.message_log import MessageLog
 from niuu.domain.services.realm import RealmService
+from niuu.origin_check import install_origin_check
 from niuu.service_integrations import (
     has_seeded_linear_integration as _has_seeded_linear_integration,
 )
@@ -2358,6 +2359,7 @@ def create_app(
     # Verifies forge_session bearers in every identity mode and confines them to
     # their route allow-list (volundr.adapters.inbound.forge_session_auth).
     app.add_middleware(ForgeSessionAuthMiddleware)
+    install_origin_check(app)
 
     @app.get("/health", tags=["Health"])
     @app.get("/api/v1/forge/health", include_in_schema=False)

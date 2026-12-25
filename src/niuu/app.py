@@ -17,6 +17,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from niuu.config import CorsConfig, NiuuSettings
 from niuu.cors import apply_cors_middleware
+from niuu.origin_check import install_origin_check
 from niuu.ports.plugin import APIRouteDomain, Service
 from niuu.service_databases import bootstrap_sql_for_service as bootstrap_sql_for_service
 from niuu.session_proxy import (  # noqa: F401
@@ -690,6 +691,7 @@ def build_root_app(
     from niuu.gzip_sse import SSESafeGZipMiddleware
 
     root.add_middleware(SSESafeGZipMiddleware, minimum_size=4096)
+    install_origin_check(root, names=(host, public_host))
 
     _install_merged_openapi(
         root=root,

@@ -11,6 +11,7 @@ from niuu.adapters.outbound.guild_transport import (
 )
 from niuu.domain.health_paths import DEFAULT_HEALTH_PATHS
 from niuu.domain.models import RegisteredInstance
+from niuu.origin_check import inside
 from niuu.ports.instance_probe import InstanceProbePort, InstanceProbeResult
 
 #: Used for a kind this build's DEFAULT_HEALTH_PATHS doesn't cover (e.g. a
@@ -85,7 +86,7 @@ class HttpInstanceProbeAdapter(InstanceProbePort):
                 status_code=502,
                 message="Embedded Forge target is not available in this process",
             )
-        transport = httpx.ASGITransport(app=self._embedded_app)
+        transport = httpx.ASGITransport(app=inside(self._embedded_app))
         async with httpx.AsyncClient(
             transport=transport,
             base_url="http://embedded.local",

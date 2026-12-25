@@ -8,10 +8,12 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from niuu.config import OriginCheckConfig
 from niuu.domain.notifications import NotificationDraft
 from niuu.forge_mcp import TOOL_NAMES, ForgeApiError
 from niuu.forge_mcp.http import LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS
 from niuu.forge_mcp.tools import TRANSCRIPT_ONLY_TOOLS
+from niuu.origin_check import install_origin_check
 from tests.support.forge_session import OWNER, PREFIX, TENANT, bearer, build_forge_app
 from volundr.adapters.inbound.rest_forge_mcp import CallerForgeMcpHost
 from volundr.config import ForgeMcpHttpConfig
@@ -210,6 +212,13 @@ class TestToolsAsASessionToken:
             headers=auth,
         )
         assert result["isError"] is True and "403" in result["content"][0]["text"]
+
+    async def test_a_tools_own_call_is_inside_the_origin_check(self, forge) -> None:
+        config = OriginCheckConfig(mode="enforce", own_names=["testserver"])
+        install_origin_check(forge.client.app, config)
+        _session, auth = await _started(forge)
+        result = call(forge.client, "list_sessions", {}, headers=auth)
+        assert not result.get("isError"), result
 
     async def test_list_sessions_is_owner_scoped(self, forge) -> None:
         session, auth = await _started(forge)

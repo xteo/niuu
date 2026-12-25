@@ -31,6 +31,7 @@ from niuu.cors import apply_cors_middleware
 from niuu.domain.services.realm import RealmService
 from niuu.domain.services.repo import RepoService
 from niuu.domain.services.setup import SetupService
+from niuu.origin_check import install_origin_check
 from niuu.service_database import database_pool
 from niuu.service_databases import apply_service_database_settings
 from niuu.service_integrations import (
@@ -424,6 +425,7 @@ def create_app(
     from niuu.gzip_sse import SSESafeGZipMiddleware
 
     app.add_middleware(SSESafeGZipMiddleware, minimum_size=4096)
+    install_origin_check(app)
 
     @app.get("/health", tags=["Health"])
     async def health_check() -> dict[str, str]:

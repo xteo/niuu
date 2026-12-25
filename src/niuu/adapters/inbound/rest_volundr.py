@@ -138,6 +138,7 @@ from niuu.domain.services.token_scope import FORGE_SESSION_TOKEN_USE
 from niuu.domain.session_icon import ICON_MAX_INPUT_BYTES, ICON_MEDIA_TYPE
 from niuu.domain.session_owners import SessionOwners
 from niuu.forge_mcp.credentials import token_scopes
+from niuu.origin_check import inside
 from niuu.ports.instances import InvalidInstanceIdError
 
 logger = logging.getLogger(__name__)
@@ -938,7 +939,7 @@ async def _request_embedded(
             detail="Embedded Forge target is not available in this process",
         )
     remote_url = build_remote_url("http://embedded.local", remote_prefix, path)
-    transport = httpx.ASGITransport(app=embedded_app)
+    transport = httpx.ASGITransport(app=inside(embedded_app))
     async with httpx.AsyncClient(transport=transport, base_url="http://embedded.local") as client:
         return await client.request(method, remote_url, **request_kwargs)
 
