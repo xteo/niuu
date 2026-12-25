@@ -1480,6 +1480,7 @@ class TestSessionLogAggregationProxy:
         await service._repository.update(session)
 
         mock_response = MagicMock(spec=httpx.Response)
+        mock_response.headers = {}
         mock_response.status_code = 404
         request = httpx.Request("GET", f"http://localhost:8080/s/{session.id}/api/conversation")
         mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
@@ -1705,6 +1706,7 @@ class TestWorkflowGateProxy:
         await service._repository.update(session)
 
         mock_response = MagicMock(spec=httpx.Response)
+        mock_response.headers = {}
         mock_response.status_code = 404
         request = httpx.Request(
             "GET",
@@ -1755,6 +1757,7 @@ class TestConversationTurnPosition:
 
         def reply(url, headers=None, params=None):
             response = MagicMock(spec=httpx.Response)
+            response.headers = {}
             response.status_code = 200
             response.raise_for_status = MagicMock()
             only = (params or {}).get("turn_id")

@@ -176,6 +176,8 @@ def _patch_live_pod(seed_body: dict):
     """Patch ``rest.httpx.AsyncClient`` so the live-pod GET returns ``seed_body`` with
     HTTP 200 — the reachable-but-empty pod of INV-9."""
     mock_response = MagicMock(spec=httpx.Response)
+    mock_response.headers = {}
+    mock_response.status_code = 200
     mock_response.json.return_value = seed_body
     mock_response.raise_for_status.return_value = None
 
@@ -900,6 +902,7 @@ def _patch_tool_result_pod(*, status_code: int, body: dict | None):
     returns ``status_code`` with ``body``. raise_for_status mirrors httpx (raises only
     for >= 400)."""
     mock_response = MagicMock(spec=httpx.Response)
+    mock_response.headers = {}
     mock_response.status_code = status_code
     mock_response.json.return_value = body
 

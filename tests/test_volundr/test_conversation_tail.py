@@ -276,6 +276,7 @@ async def _running_session(repository: InMemorySessionRepository) -> Session:
 
 def _patch_live(monkeypatch: pytest.MonkeyPatch, body: dict) -> AsyncMock:
     response = MagicMock(spec=httpx.Response)
+    response.headers = {}
     response.status_code = 200
     response.json.return_value = body
     response.raise_for_status.return_value = None

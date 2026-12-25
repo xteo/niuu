@@ -31,6 +31,7 @@ from skuld import broker_api
 from skuld.broker import Broker
 from skuld.config import SkuldSettings
 from skuld.conversation_models import ConversationTurn
+from skuld.conversation_read import conversation_rows
 from tests.test_skuld.test_broker_review_regressions import _broker
 from tests.test_skuld.test_tmux_interactive_transport import FakeTmuxInteractiveTransport
 from volundr.domain.models import SessionLogEntry
@@ -98,7 +99,7 @@ async def _present(tmp_path: Path, name: str = "report.pdf") -> dict:
 
 
 def _history(broker: Broker) -> list[dict]:
-    return broker_api.conversation_rows(broker)
+    return conversation_rows(broker)
 
 
 async def _http_history(broker: Broker) -> list[dict]:

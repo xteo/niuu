@@ -124,6 +124,7 @@ async def test_actual_http_pages_survive_appends_and_refresh_without_duplicates(
                 "history_protocol": "2",
                 "limit": "5",
                 "max_bytes": "8192",
+                "keep_seconds": "300.0",
             }
             assert captures[1]["cursor"] == first["older_cursor"]
             archive.get_transcript.assert_not_awaited()
