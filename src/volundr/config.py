@@ -4340,6 +4340,20 @@ class Settings(BaseSettings):
         ),
     )
     conversation_recent_max_turns: int = Field(default=15, gt=0)
+    conversation_copy_sessions: int = Field(
+        default=16,
+        ge=0,
+        description=(
+            "Most sessions whose brokers may keep their built conversation rows between reads "
+            "(LEX-3940). Together they hold at most this many times the broker's "
+            "conversation_copy_max_bytes. Any other session builds its rows for every read."
+        ),
+    )
+    conversation_copy_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        description="How long a broker keeps those rows after the last read that asked for them.",
+    )
     bookmark_list_scan_batch: int = Field(
         default=200,
         gt=0,

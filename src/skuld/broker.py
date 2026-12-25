@@ -109,7 +109,7 @@ from skuld.conversation_models import (  # noqa: F401
     ConversationTurn,
     turn_record,
 )
-from skuld.conversation_read import history_write
+from skuld.conversation_read import ProjectionCopy, history_write
 from skuld.delivery_claims import claim_message, settle_message
 from skuld.delivery_errors import DeliveryNotAcceptedError, NativeControlPendingError
 from skuld.effort import EffortControlMixin, effort_argument
@@ -763,6 +763,12 @@ class Broker(
         self._pending_attention: dict[str, str] = {}
         self._activity_heartbeat_task: asyncio.Task[None] | None = None
         self._conversation_turns: list[ConversationTurn] = []
+        # The rows built from these turns, kept between reads. Whatever changes a finished
+        # turn or the list drops it in the same step (LEX-3940).
+        self._projection_copy = ProjectionCopy(
+            min_turns=self._settings.conversation_copy_min_turns,
+            max_bytes=self._settings.conversation_copy_max_bytes,
+        )
         # CLI events in flight, and the gate shutdown closes to save the open turn
         # between two of them (LEX-1982).
         self._cli_events_open = asyncio.Event()
@@ -953,6 +959,7 @@ class Broker(
                 )
                 for t in turns
             ]
+            self._projection_copy.drop()
             logger.info(
                 "Loaded %d conversation turns from %s",
                 len(self._conversation_turns),
@@ -978,6 +985,7 @@ class Broker(
         if turn.role == "user":
             self._pending_error_text = None  # a human turn: an earlier error is not its error
         self._conversation_turns.append(turn)
+        self._projection_copy.drop()
         self._save_conversation_history()
         return self._enqueue_event_log(
             {
@@ -998,6 +1006,7 @@ class Broker(
         if target is None:
             return False
         if target is not self._pending_assistant_parts:
+            self._projection_copy.drop()
             self._save_conversation_history()
         return True
 
@@ -1011,6 +1020,7 @@ class Broker(
         for turn in self._conversation_turns:
             changed = drop_question_closures(turn.parts, answered) or changed
         if changed:
+            self._projection_copy.drop()
             self._save_conversation_history()
 
     def _serialize_in_progress_turn(self) -> dict | None:
@@ -5349,6 +5359,7 @@ class Broker(
                 if turn.metadata.get("steering_state") == "failed":
                     return False
                 turn.metadata["steering_state"] = "failed"
+                self._projection_copy.drop()
                 return True
         return False
 
@@ -5432,6 +5443,7 @@ class Broker(
             for turn in self._conversation_turns:
                 if turn.id == msg_id and turn.role == "user":
                     turn.metadata.setdefault("steering_accepted_at", stamp["observed_at"])
+                    self._projection_copy.drop()
                     break
         if self._mark_user_turn_active(msg_id):
             self._save_conversation_history()
@@ -5451,6 +5463,7 @@ class Broker(
             if turn.id == target and turn.role == "user":
                 if turn.metadata.get("steering_state") != state:
                     turn.metadata["steering_state"] = state
+                    self._projection_copy.drop()
                 return
 
     def _mark_user_turn_active(self, msg_id: str) -> bool:
@@ -5460,6 +5473,7 @@ class Broker(
             if turn.id == msg_id and turn.role == "user":
                 if turn.metadata.get("steering_state") != "active":
                     turn.metadata["steering_state"] = "active"
+                    self._projection_copy.drop()
                     return True
                 return False
         return False
@@ -5508,6 +5522,7 @@ class Broker(
             if turn.id in self._delivering_msg_ids:
                 continue
             turn.metadata["steering_state"] = "active"
+            self._projection_copy.drop()
             flipped.append(turn.id)
         if not flipped:
             return
@@ -6076,6 +6091,7 @@ class Broker(
         # Direct cache replacement, never _append_turn: replayed frames are
         # already durable and must not be emitted/persisted a second time.
         self._conversation_turns = hydrated
+        self._projection_copy.drop()
         self._save_conversation_history()
         logger.info("Hydrated %d conversation turns from durable history", len(hydrated))
         if self._restored_workflow_terminal_completion is not None:

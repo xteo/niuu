@@ -19,8 +19,12 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from unittest.mock import patch
 
 import pytest
+
+from skuld.broker import Broker
+from skuld.conversation_read import ProjectionCopy, _build
 
 _AMBIENT_PREFIXES = ("SKULD__", "VOLUNDR__", "VOLUNDR_")
 
@@ -75,3 +79,38 @@ def module_broker_runtime(tmp_path_factory: pytest.TempPathFactory) -> Iterator[
 def _isolate_codex_daemon_dir(tmp_path, monkeypatch):
     """Keep Codex app-server spawns from touching the real /tmp/codex-daemon-<uid>."""
     monkeypatch.setattr("skuld.transports.codex_ws._CODEX_DAEMON_PARENT", tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def _kept_rows_are_never_stale() -> Iterator[None]:
+    """Every broker of this suite keeps its built rows, and they always equal a fresh build.
+
+    Whatever changes a finished turn has to drop the copy (LEX-3940). Each save of the
+    conversation, and the end of the test, compares the copy with the conversation and then
+    keeps a new one, so a new way to change it that forgets the drop fails its own tests.
+    """
+    save = Broker._save_conversation_history
+    brokers: dict[int, Broker] = {}
+
+    def check(broker: Broker) -> None:
+        kept = broker._projection_copy
+        if broker._serialize_in_progress_turn() is not None:
+            return
+        fresh = _build(broker)
+        same_list = kept._turns is broker._conversation_turns
+        if kept.held and same_list and kept._length == len(broker._conversation_turns):
+            assert kept._projection == fresh, "the kept conversation rows are out of date"
+        kept.drop()
+        kept._hold(broker._conversation_turns, fresh)
+
+    def saved(self: Broker) -> None:
+        save(self)
+        if isinstance(self._projection_copy, ProjectionCopy):
+            brokers[id(self)] = self
+            check(self)
+
+    with patch.object(Broker, "_save_conversation_history", saved):
+        yield
+    for broker in brokers.values():
+        check(broker)
+        broker._projection_copy.drop()

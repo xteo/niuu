@@ -1471,6 +1471,22 @@ class SkuldSettings(BaseSettings):
     conversation_recent_max_bytes: int = Field(
         default=256 * 1024, ge=1024, description="Byte budget for recent reconnect activity."
     )
+    conversation_copy_min_turns: int = Field(
+        default=500,
+        ge=0,
+        description=(
+            "Fewest turns of a conversation whose built rows are kept between reads. A "
+            "shorter one is built in a few milliseconds, so a copy would only take a place."
+        ),
+    )
+    conversation_copy_max_bytes: int = Field(
+        default=32 * 1024 * 1024,
+        ge=0,
+        description=(
+            "Most memory one session's kept rows may take beyond the conversation itself. A "
+            "larger one is built for every read, which is logged and counted in /health."
+        ),
+    )
     live_frame_max_bytes: int = Field(default=900 * 1024, ge=1024)
     history_read_timeout_seconds: float = Field(
         default=2.0,

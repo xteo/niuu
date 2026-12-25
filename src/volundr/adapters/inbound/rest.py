@@ -112,6 +112,7 @@ from skuld.tool_result_preview import (
     warm_previews_from_turns,
 )
 from volundr.adapters.inbound.auth import extract_principal, require_role
+from volundr.adapters.inbound.conversation_copies import COPY_HEADER, ConversationCopySlots
 from volundr.adapters.inbound.conversation_voice import VOICE_DETAIL, voice_page
 from volundr.adapters.inbound.durable_transcripts import DurableTranscripts
 from volundr.adapters.inbound.forge_session_auth import (
@@ -2670,6 +2671,7 @@ def create_router(
     preview_min_edge: int = PREVIEW_MIN_EDGE,
     preview_edge_limit: int = PREVIEW_EDGE_LIMIT,
     durable_transcripts: DurableTranscripts | None = None,
+    conversation_copies: ConversationCopySlots | None = None,
     project_service=None,
     runtime_build: dict | None = None,
     session_status_host: str | None = None,
@@ -2703,6 +2705,8 @@ def create_router(
         )
     if durable_transcripts is None:
         durable_transcripts = DurableTranscripts()
+    if conversation_copies is None:
+        conversation_copies = ConversationCopySlots()
     event_stream = None
     if broadcaster is not None:
         if stats_service is None:
@@ -6263,7 +6267,7 @@ def create_router(
                 # the client to the durable fallback, flipping the served turn space under a
                 # cached client. Give a busy-but-alive broker 20s to answer; a DEAD pod still
                 # fails fast (3s connect).
-                params: dict[str, str | int] = {"detail": detail}
+                params: dict[str, str | int | float] = {"detail": detail}
                 if tail:
                     # The broker builds only the recent page (it caps the turn count at its
                     # own recent window). An older broker ignores these and answers with the
@@ -6289,12 +6293,25 @@ def create_router(
                     # An older broker ignores these: its answer has no listing facts, and
                     # the message's place comes from a listing read.
                     params.update(position=1, context_after=item.context_after or 0)
+                keep_seconds = conversation_copies.take(str(session_id))
+                if keep_seconds:
+                    # An older broker ignores this and builds its rows for every read.
+                    params["keep_seconds"] = keep_seconds
                 async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=3.0)) as client:
-                    response = await client.get(
-                        proxy_url,
-                        headers=headers,
-                        params=params,
-                    )
+                    response = None
+                    try:
+                        response = await client.get(
+                            proxy_url,
+                            headers=headers,
+                            params=params,
+                        )
+                    finally:
+                        if keep_seconds:
+                            conversation_copies.answered(
+                                str(session_id),
+                                response.status_code if response is not None else None,
+                                response.headers.get(COPY_HEADER) if response is not None else None,
+                            )
                     if history_protocol == 2 and response.status_code != 200:
                         unavailable = response.headers.get(BROKER_UNAVAILABLE_HEADER)
                         if unavailable and not cursor:

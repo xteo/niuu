@@ -1162,6 +1162,11 @@ returns the complete message as `turn`, its place as `index` in `total_turns`, a
 
 `X-Forge-Read-Ms` says how long the read took on the server.
 
+A broker keeps its built rows for `conversation_copy_seconds` after a read, until the
+conversation changes and never while the agent writes. At most `conversation_copy_sessions`
+sessions do so at the same time, each up to the broker's `conversation_copy_max_bytes`. Its
+`/health` counts copies built, used and refused under `conversation_copy`.
+
 ### Image tool-result previews
 
 ```http

@@ -47,12 +47,11 @@ from niuu.domain.presented_files import (
     presented_file_safety_headers,
 )
 from niuu.domain.presented_placement import ANCHOR_KEY, NAMES_KEY, presenting_call_anchor
-from niuu.domain.text_projection import projection_revision
 from niuu.forge_mcp.models import ForgeApiError
 from niuu.room_access import ROOM_ROLE_HEADER, ROOM_ROLE_RANK, required_role_for_route
 from skuld.control_errors import NativeControlDismissError, NativeControlsUnsupportedError
 from skuld.conversation_models import ConversationTurn, turn_record
-from skuld.conversation_read import conversation_rows, wait_history_quiet
+from skuld.conversation_read import COPY_HEADER, wait_history_quiet
 from skuld.conversation_shallow import (
     SHALLOW_DETAIL,
     elide_turn,
@@ -442,6 +441,8 @@ async def health() -> dict:
         "question_counts": dict(sorted(broker.question_reconcile_counts.items())),
         # Transport cap hits, e.g. interrupt_watchdog_hits (LEX-3002).
         "transport_counters": broker.transport_counters(),
+        # The kept conversation rows (LEX-3940); too_large counts conversation_copy_max_bytes.
+        "conversation_copy": broker._projection_copy.counts(),
     }
 
 
@@ -582,6 +583,8 @@ async def get_conversation_history(
     context_after: int = 0,
     before: int = 0,
     legacy_window: bool = False,
+    keep_seconds: float = 0,
+    response: Response = None,
 ) -> dict:
     """Return the conversation history with activity state.
 
@@ -601,6 +604,9 @@ async def get_conversation_history(
     ``history_protocol=2``: only that window is elided, checked and sent, with the facts
     about the complete listing beside it. Without it ``limit`` has no effect on such a read,
     as before, so a Forge that slices the complete listing itself still gets it.
+
+    ``keep_seconds`` lets the broker keep the built rows that long for the next read
+    (``ProjectionCopy``); ``COPY_HEADER`` says whether it did.
     """
     if legacy_window and (history_protocol == 2 or turn_id is not None or limit < 1 or before < 0):
         raise HTTPException(400, "legacy_window requires limit, without turn_id or protocol 2")
@@ -634,8 +640,10 @@ async def get_conversation_history(
 
     t_build = time.perf_counter()
     listing: dict | None = None
-    turns = conversation_rows(broker, omit_empty_participants=True)
-    revision = projection_revision(turns)
+    projection = broker._projection_copy.read(broker, keep_seconds=keep_seconds)
+    turns, revision = projection.rows, projection.revision
+    if response is not None:
+        response.headers[COPY_HEADER] = "held" if broker._projection_copy.held else "none"
     settled = [
         t
         for t in turns

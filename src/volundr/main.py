@@ -50,6 +50,7 @@ from niuu.utils import import_class, resolve_secret_kwargs
 from sleipnir.adapters.audit_postgres import PostgresAuditRepository
 from sleipnir.adapters.audit_subscriber import AuditSubscriber
 from volundr.adapters.inbound.auth import extract_principal
+from volundr.adapters.inbound.conversation_copies import ConversationCopySlots
 from volundr.adapters.inbound.forge_session_auth import ForgeSessionAuthMiddleware
 from volundr.adapters.inbound.rest import create_router
 from volundr.adapters.inbound.rest_admin_settings import create_admin_settings_router
@@ -1748,6 +1749,9 @@ def create_app(
                 runtime_health_timeout=settings.runtime_health_timeout_seconds,
                 session_file_connect_timeout=settings.session_file_stream.connect_timeout_seconds,
                 session_file_read_timeout=settings.session_file_stream.read_timeout_seconds,
+                conversation_copies=ConversationCopySlots(
+                    settings.conversation_copy_sessions, settings.conversation_copy_seconds
+                ),
                 history_max_turns=settings.conversation_recent_max_turns,
                 history_max_bytes=settings.conversation_recent_max_bytes,
                 session_participant_service=session_participant_service,

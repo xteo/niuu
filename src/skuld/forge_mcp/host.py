@@ -365,6 +365,7 @@ class BrokerForgeMcpHost(ForgeMcpHost):
         kept = [turn for turn in broker._conversation_turns if turn.id != turn_id]
         if len(kept) != len(broker._conversation_turns):
             broker._conversation_turns = kept
+            broker._projection_copy.drop()
             broker._save_conversation_history()
 
     async def _record(
