@@ -39,6 +39,9 @@ class Forge:
         self.knows_renumbers = knows_renumbers
         self.lose_answers = 0
         self.unreachable = False
+        self.odd_answer: dict[str, Any] | None = None
+        self.delay_next = False
+        self.delayed: list[httpx.Request] = []
         self.posts: list[dict[str, Any]] = []
         self.before_answer: Any = None
         self._app = self._start()
@@ -60,6 +63,12 @@ class Forge:
     async def handle(self, request: httpx.Request) -> httpx.Response:
         if self.unreachable:
             raise httpx.ConnectError("refused", request=request)
+        if self.odd_answer is not None:
+            return httpx.Response(201, json=self.odd_answer)
+        if self.delay_next:
+            self.delay_next = False
+            self.delayed.append(request)
+            raise httpx.ReadTimeout("still on its way", request=request)
         content = request.content
         if request.method == "POST":
             body = json.loads(content)
@@ -235,6 +244,60 @@ class TestEveryFrameKeepsItsPlace:
 
         assert broker._pending_assistant_last_seq == (await forge.rows())[-1].seq == 4
 
+    async def test_free_numbers_below_the_head_move_too(self, tmp_path) -> None:
+        """A reader that has seen the highest number gets every frame stored after it."""
+        forge = Forge()
+        broker = make_broker(tmp_path, forge)
+        broker._event_log_seq = 5
+        emit(broker, 0, 1, 2)
+        await forge.foreign(8)
+        await broker._flush_event_log()
+
+        after = await forge.log.read_after(SESSION_ID, after_seq=8)
+        assert [(row.seq, row.payload["n"]) for row in after] == [(9, 0), (10, 1), (11, 2)]
+
+    async def test_free_numbers_move_after_a_second_refusal_too(self, tmp_path) -> None:
+        """The first refusal is an answer: it leaves no post behind that could still land."""
+        forge = Forge()
+        broker = make_broker(tmp_path, forge)
+        await forge.foreign(1)
+        post, races = broker._http_client.post, iter([None, 5])
+
+        async def raced(*args: Any, **kwargs: Any) -> httpx.Response:
+            if (seq := next(races, None)) is not None:
+                await forge.foreign(seq)
+            return await post(*args, **kwargs)
+
+        broker._http_client.post = raced  # type: ignore[method-assign]
+        emit(broker, *range(10))
+        await broker._flush_event_log()
+
+        rows = await forge.rows()
+        assert await forge.numbers() == list(range(10))
+        assert [row.seq for row in rows] == [1, 5, *range(6, 16)]
+
+    @pytest.mark.parametrize(
+        "taken",
+        [{}, {"taken": None}, {"taken": []}, {"taken": ["1", True, None]}, {"taken": [99]}],
+    )
+    async def test_a_refusal_without_a_usable_number(self, tmp_path, taken) -> None:
+        """It is no answer: nothing is settled, moved or dropped, and the next one counts."""
+        forge = Forge()
+        broker = make_broker(tmp_path, forge)
+        emit(broker, 0, 1)
+        receipt = broker._watch_event_log_entry(broker._event_log_buffer[0])
+        forge.odd_answer = {"stored": False, "latest_seq": 12, "held": [1], **taken}
+        assert await broker._flush_event_log() is False
+
+        assert [entry["seq"] for entry in broker._event_log_buffer] == [1, 2]
+        assert broker._event_log_seq == 2
+        assert not receipt.done()
+
+        forge.odd_answer = None
+        await broker._flush_event_log()
+        assert await forge.numbers() == [0, 1]
+        assert receipt.result() is True
+
 
 class TestRestarts:
     async def test_the_last_flush_of_the_broker_before(self, tmp_path) -> None:
@@ -280,6 +343,22 @@ class TestRestarts:
         assert await forge.numbers() == [0, 1, 2, 3]
         assert [row.seq for row in await forge.rows()] == [1, 2, 3, 4, 5]
         assert held.result() is True
+
+    async def test_a_post_that_lands_after_the_clash(self, tmp_path) -> None:
+        """Its frames keep their free numbers: moved, they would be stored a second time."""
+        forge = Forge()
+        broker = make_broker(tmp_path, forge)
+        forge.delay_next = True
+        emit(broker, 0, 1)
+        await broker._flush_event_log()
+        await forge.foreign(4)
+        emit(broker, 2, 3)
+        await broker._flush_event_log()
+        [late] = forge.delayed
+        await forge.handle(late)
+
+        assert await forge.numbers() == [0, 1, 2, 3]
+        assert [row.seq for row in await forge.rows()] == [1, 2, 4, 5, 6]
 
     async def test_an_answer_lost_after_renumbering(self, tmp_path) -> None:
         forge = Forge()
@@ -370,7 +449,7 @@ class TestOverflow:
     async def test_overflow_while_a_batch_is_refused(self, tmp_path, foreign) -> None:
         """The gap marker moves with its range and never covers a frame still to come.
 
-        With only 3 taken, the marker (1 to 3) starts below it and keeps its number.
+        Also when only the last number of its range is taken.
         """
         forge = Forge()
         broker = make_broker(tmp_path, forge, event_log_max_buffer=4)
@@ -407,6 +486,49 @@ class TestOverflow:
 
         assert await forge.numbers() == [0, 1, 2]
         assert broker._event_log_buffer == []
+
+    async def test_a_held_gap_that_grows_during_the_post(self, tmp_path) -> None:
+        """Volundr holds the marker for 1 to 5: the wider one counts only the new losses."""
+        forge = Forge()
+        broker = make_broker(tmp_path, forge, event_log_max_buffer=2, event_log_batch_size=1)
+        forge.lose_answers = 1
+        emit(broker, *range(7))
+        await broker._flush_event_log()
+        await forge.foreign(6)
+        broker._settings.event_log_batch_size = 10
+
+        def flood() -> None:
+            forge.before_answer = None
+            emit(broker, 7, 8, 9)
+
+        forge.before_answer = flood
+        await broker._flush_event_log()
+
+        rows = await forge.rows()
+        gaps = [row.payload for row in rows if row.kind == "log_gap"]
+        assert await forge.numbers() == [8, 9]
+        assert [gap["dropped"] for gap in gaps] == [5, 3]
+        assert [(gap["first_seq"], gap["last_seq"]) for gap in gaps] == [(1, 5), (7, 9)]
+        assert [row.seq for row in rows] == [1, 6, 7, 10, 11]
+
+    async def test_a_gap_over_nothing_but_held_frames(self, tmp_path) -> None:
+        forge = Forge()
+        broker = make_broker(tmp_path, forge, event_log_max_buffer=3)
+        forge.lose_answers = 1
+        emit(broker, 0, 1)
+        await broker._flush_event_log()
+        await forge.foreign(3)
+        emit(broker, 2)
+
+        def one_more() -> None:
+            forge.before_answer = None
+            emit(broker, 3)
+
+        forge.before_answer = one_more
+        await broker._flush_event_log()
+
+        assert await forge.numbers() == [0, 1, 2, 3]
+        assert "log_gap" not in {row.kind for row in await forge.rows()}
 
     async def test_a_gap_whose_number_is_taken(self, tmp_path) -> None:
         forge = Forge()

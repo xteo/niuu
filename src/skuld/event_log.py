@@ -651,6 +651,8 @@ class EventLogMixin:
 
     #: Posts per flush while Volundr answers that a number is taken; then the next flush.
     EVENT_LOG_RENUMBER_ATTEMPTS = 3
+    #: Highest number in a post that got no usable answer: it may still be stored.
+    _event_log_unanswered = 0
 
     async def _flush_event_log(self) -> bool:
         """Serialize flushes and acknowledge only the sequence range actually sent.
@@ -678,6 +680,8 @@ class EventLogMixin:
 
         client = await self._get_http_client()
         path = self.FORGE_LOG_PATH_TEMPLATE.format(sid=self.session_id)
+        unanswered = self._event_log_unanswered
+        self._event_log_unanswered = max(unanswered, _last_seq(batch[-1]))
         try:
             response = await client.post(path, json={"entries": batch, "renumbers": True})
         except Exception:
@@ -703,8 +707,8 @@ class EventLogMixin:
         latest = answer.get("latest_seq")
         latest = latest if type(latest) is int else 0
         if answer.get("stored") is False:
-            self._renumber_refused_batch(batch, answer, latest)
-            return True
+            return self._renumber_refused_batch(batch, answer, latest, unanswered)
+        self._event_log_unanswered = unanswered
 
         # Enqueue is synchronous and can overflow the buffer during the POST.
         # Its prefix may now contain NEW frames, so deleting len(batch) loses
@@ -734,26 +738,57 @@ class EventLogMixin:
             self._move_event_log_above(latest, first=acknowledged + 1)
         return False
 
-    def _renumber_refused_batch(self, batch: list[dict], answer: dict, latest: int) -> None:
-        """Volundr stored nothing: move the batch, and all after it, above the stored rows.
+    def _renumber_refused_batch(
+        self, batch: list[dict], answer: dict, latest: int, unanswered: int
+    ) -> bool:
+        """Volundr stored nothing: move what it does not hold above the stored rows.
 
         Frames it already holds from an earlier try (whose answer was lost) are done.
         The entries stay the same objects, so whoever watches one sees one success.
+        False, with nothing changed, when the answer names no number of this batch.
         """
-        held = self._seqs(answer.get("held"))
-        taken = self._seqs(answer.get("taken"))
+        numbers = {entry["seq"] for entry in batch}
+        taken = self._seqs(answer.get("taken")) & numbers
+        if not taken:
+            logger.debug("event log refused without a taken number — will retry")
+            return False
+        held = self._seqs(answer.get("held")) & numbers - taken
         done = [entry for entry in batch if entry["seq"] in held]
         self._settle_event_log_receipts(done, stored=True)
-        done_ids = {id(entry) for entry in done}
-        self._event_log_buffer[:] = [
-            entry for entry in self._event_log_buffer if id(entry) not in done_ids
-        ]
+        self._drop_held_entries(done)
         logger.warning(
             "event log numbers %s belong to other frames; renumbering above %d",
             sorted(taken),
             latest,
         )
-        self._move_event_log_above(max(latest, *taken), first=min(taken, default=batch[0]["seq"]))
+        # Free numbers below the head move too: a reader may be past them already. Not
+        # those of a post without an answer: it can still land, and store them twice.
+        self._event_log_unanswered = unanswered
+        first = min(*taken, unanswered + 1)
+        self._move_event_log_above(max(latest, *taken), first=first)
+        return True
+
+    def _drop_held_entries(self, held: list[dict]) -> None:
+        """Take frames that Volundr holds out of the buffer, and out of its gap marker.
+
+        An overflow during the POST may have replaced some by a marker: they are not lost.
+        """
+        held_ids = {id(entry) for entry in held}
+        kept = [entry for entry in self._event_log_buffer if id(entry) not in held_ids]
+        buffered = {id(entry) for entry in self._event_log_buffer}
+        stored = sum(
+            entry["payload"]["dropped"] if entry["kind"] == "log_gap" else 1
+            for entry in held
+            if id(entry) not in buffered
+        )
+        if stored:
+            gap = kept[0]["payload"]
+            gap["dropped"] -= stored
+            if gap["dropped"] > 0:
+                kept[0]["seq"] = gap["first_seq"] = gap["last_seq"] - gap["dropped"] + 1
+            else:
+                del kept[0]
+        self._event_log_buffer[:] = kept
 
     def _move_event_log_above(self, head: int, *, first: int) -> None:
         """Give every buffered frame numbered ``first`` or later a number above ``head``.

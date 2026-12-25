@@ -54,9 +54,9 @@ async def test_a_taken_number_stores_nothing_of_the_batch(db_pool, session_id) -
 
 
 async def test_a_second_try_of_the_same_frames(db_pool, session_id) -> None:
-    """Told by the producer's time alone: the content comes back scrubbed."""
+    """Told by the producer's time and the kind: the content comes back scrubbed."""
     log = PostgresSessionEventLog(db_pool)
-    first = _entry(session_id, 1, f"crash{chr(0)}dump{chr(0xD800)}")
+    first = _entry(session_id, 1, f"crash{chr(0)}dump{chr(0xD800)}", kind=f"odd{chr(0)}kind")
     assert await log.append_unless_taken(session_id, [first]) is None
     assert await log.append_unless_taken(session_id, [first, _entry(session_id, 2)]) is None
     assert [row.seq for row in await log.read_after(session_id)] == [1, 2]
@@ -64,6 +64,19 @@ async def test_a_second_try_of_the_same_frames(db_pool, session_id) -> None:
     await log.append([_entry(session_id, 3, "other")])
     clash = await log.append_unless_taken(session_id, [first, _entry(session_id, 3)])
     assert clash == TakenSeqs(taken=[3], held=[1])
+
+
+async def test_another_kind_at_the_same_time_is_another_frame(db_pool, session_id) -> None:
+    log = PostgresSessionEventLog(db_pool)
+    other = _entry(session_id, 1)
+    await log.append([other])
+
+    clash = await log.append_unless_taken(
+        session_id, [_entry(session_id, 1, kind="assistant", ts=other.ts)]
+    )
+
+    assert clash == TakenSeqs(taken=[1], held=[])
+    assert await log.read_after(session_id) == [other]
 
 
 async def test_usage_is_counted_once(db_pool, session_id) -> None:

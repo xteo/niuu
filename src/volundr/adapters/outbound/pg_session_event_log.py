@@ -305,12 +305,14 @@ class PostgresSessionEventLog(SessionEventLogRepository):
     async def _append_unless_taken(
         self, session_id: UUID, args: list[tuple], entries: list[SessionLogEntry]
     ) -> TakenSeqs | None:
+        # From the arguments, not the entries: the kind is compared as it is stored.
+        sent = {seq: (ts, kind) for _, seq, kind, _, _, _, ts in args}
         async with self._pool.acquire() as conn:
             transaction = conn.transaction()
             await transaction.start()
             try:
                 await self._insert_batch(conn, args, entries, has_usage=_has_usage(entries))
-                clash = taken_seqs(entries, await self._stored_times(conn, session_id, entries))
+                clash = taken_seqs(sent, await self._stored_marks(conn, session_id, sent))
             except BaseException:
                 await transaction.rollback()
                 raise
@@ -319,19 +321,20 @@ class PostgresSessionEventLog(SessionEventLogRepository):
                 return None
             await transaction.rollback()
             # Without this batch's own rows: what is left of ours is from an earlier try.
-            return taken_seqs(entries, await self._stored_times(conn, session_id, entries))
+            return taken_seqs(sent, await self._stored_marks(conn, session_id, sent))
 
     @staticmethod
-    async def _stored_times(
-        conn: asyncpg.Connection, session_id: UUID, entries: list[SessionLogEntry]
-    ) -> dict[int, datetime]:
+    async def _stored_marks(
+        conn: asyncpg.Connection, session_id: UUID, seqs: Iterable[int]
+    ) -> dict[int, tuple[datetime, str]]:
+        """``(ts, kind)`` of the rows under ``seqs``: whose frame each of them is."""
         rows = await conn.fetch(
-            """SELECT seq, ts FROM session_event_log
+            """SELECT seq, ts, kind FROM session_event_log
                WHERE session_id = $1 AND seq = ANY($2::bigint[])""",
             session_id,
-            [e.seq for e in entries],
+            list(seqs),
         )
-        return {row["seq"]: row["ts"] for row in rows}
+        return {row["seq"]: (row["ts"], row["kind"]) for row in rows}
 
     async def _append_batch(
         self, args: list[tuple], entries: list[SessionLogEntry], *, has_usage: bool

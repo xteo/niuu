@@ -1448,12 +1448,16 @@ class SessionEventLogRepository(ABC):
 
         For a producer that renumbers and sends again: ``None`` means all of it is
         stored. A stored row is the same frame (an earlier try whose answer was lost)
-        when its ``ts``, the producer's own emission time in microseconds, is equal. The
-        content does not decide: it is stored scrubbed. This concrete default suits
+        when its ``kind`` and its ``ts``, the producer's own emission time in
+        microseconds, are equal: another frame would need the same number, kind and
+        microsecond. The payload is not read. This concrete default suits
         in-memory fakes; SQL adapters check and insert in one transaction.
         """
         stored = await self.read_seqs(session_id, [entry.seq for entry in entries])
-        clash = taken_seqs(entries, {row.seq: row.ts for row in stored})
+        clash = taken_seqs(
+            {entry.seq: (entry.ts, entry.kind) for entry in entries},
+            {row.seq: (row.ts, row.kind) for row in stored},
+        )
         if clash is None:
             await self.append(entries)
         return clash
@@ -1518,14 +1522,15 @@ class TakenSeqs:
     held: list[int]
 
 
-def taken_seqs(entries: list[SessionLogEntry], stored: dict[int, datetime]) -> TakenSeqs | None:
-    """Compare a batch with the ``ts`` stored under its seqs; ``None``: no clash."""
-    present = [entry for entry in entries if entry.seq in stored]
-    taken = sorted(entry.seq for entry in present if stored[entry.seq] != entry.ts)
+def taken_seqs(
+    sent: dict[int, tuple[datetime, str]], stored: dict[int, tuple[datetime, str]]
+) -> TakenSeqs | None:
+    """Compare ``(ts, kind)`` per seq, sent and stored, both as stored; ``None``: no clash."""
+    present = sorted(sent.keys() & stored.keys())
+    taken = [seq for seq in present if stored[seq] != sent[seq]]
     if not taken:
         return None
-    held = sorted(entry.seq for entry in present if stored[entry.seq] == entry.ts)
-    return TakenSeqs(taken=taken, held=held)
+    return TakenSeqs(taken=taken, held=[seq for seq in present if stored[seq] == sent[seq]])
 
 
 def _log_entries_conflict(candidate: SessionLogEntry, stored: SessionLogEntry) -> bool:
