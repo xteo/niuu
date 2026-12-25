@@ -25,6 +25,7 @@ import json
 from typing import Any
 
 from niuu.domain.conversation_timeline import timeline
+from niuu.domain.json_text import json_text_safe
 from niuu.domain.text_projection import projection_revision
 from niuu.domain.transcript_reducer import TOOL_ENDED_AT
 from skuld.tool_images import image_metadata
@@ -47,14 +48,22 @@ a 14x reduction) since that floor is dominated by the tool *calls*, not returns.
 """
 
 
+def _utf8_size(text: str) -> int:
+    """Bytes of ``text`` on the wire, where half a surrogate pair is replaced."""
+    try:
+        return len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        return len(json_text_safe(text).encode("utf-8"))
+
+
 def _content_byte_size(content: Any) -> int:
     """Return the UTF-8 byte size of a tool_result ``content`` (str or block list)."""
     if isinstance(content, str):
-        return len(content.encode("utf-8"))
+        return _utf8_size(content)
     try:
-        return len(json.dumps(content, ensure_ascii=False).encode("utf-8"))
+        return _utf8_size(json.dumps(content, ensure_ascii=False))
     except (TypeError, ValueError):
-        return len(str(content).encode("utf-8"))
+        return _utf8_size(str(content))
 
 
 def _content_preview(content: Any) -> str:
@@ -324,7 +333,7 @@ def elide_turns(turns: Any, *, inline_limit: int = INLINE_BYTE_LIMIT) -> Any:
 
 def _encoded_size(value: Any) -> int:
     """Compact UTF-8 JSON size, as a history page encodes it."""
-    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    return _utf8_size(json.dumps(value, separators=(",", ":"), ensure_ascii=False))
 
 
 def elide_part_deep(block: Any) -> Any:

@@ -12,10 +12,13 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
+from niuu.domain.json_text import json_text_safe
 from skuld.broker import ConversationTurn, app, broker
 from skuld.conversation_shallow import (
     INLINE_BYTE_LIMIT,
+    _content_byte_size,
     _content_image_info,
+    elide_part_deep,
     elide_tool_result_block,
     elide_turns,
     is_elided_block,
@@ -493,3 +496,15 @@ class TestToolTimingSurvivesElision:
             assert result["truncated"] is True and result["ended_at"] == ENDED
         finally:
             broker._conversation_turns = []
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["\ud800" + "x" * 2000, [{"type": "text", "text": "x" * 2000 + "\udc00"}]],
+)
+def test_a_heavy_result_that_is_not_valid_unicode_is_elided_with_its_size_on_the_wire(content):
+    """Half a surrogate pair is legal in JSON but has no UTF-8 form; it is sent as U+FFFD."""
+    block = {"type": "tool_result", "tool_use_id": "t", "content": content}
+    size = _content_byte_size(json_text_safe(content))
+    assert elide_tool_result_block(block)["byte_size"] == size > 2000
+    assert elide_part_deep(block)["truncated"] is True
